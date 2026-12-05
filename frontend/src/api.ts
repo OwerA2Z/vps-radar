@@ -1,5 +1,7 @@
 import type {
   AdminAuthStatus,
+  AdminFxSettingsResponse,
+  AdminNonVpsKeywordsResponse,
   AdminOpsStatusResponse,
   AdminVendorConfig,
   AdminVendorCreatePayload,
@@ -8,17 +10,41 @@ import type {
   AISettingsUpdatePayload,
   AITestPayload,
   AITestResponse,
+  AIUsageResponse,
   AlertItem,
+  CalculatorMetaResponse,
   DataMode,
+  DigestPeriodType,
+  DigestPushResponse,
+  DigestSettingsResponse,
+  DigestSettingsUpdatePayload,
+  MarketDigestItem,
+  NotifyLogItem,
+  NotifySettingsResponse,
+  NotifySettingsUpdatePayload,
+  NotifyTestPayload,
+  NotifyTestResponse,
   OverviewResponse,
+  ParserIssueScope,
+  ParserQualityResponse,
+  ParserTestPayload,
+  ParserTestResponse,
   PriceMetric,
+  ReparseRequestOptions,
   ReparseResponse,
+  SkuCompareResponse,
   SkuSummary,
   SkuTrendResponse,
   TraderItem,
+  TradersQueryParams,
+  TradersResponse,
+  TrendDays,
   UserProfileResponse,
   UserSearchItem,
   VendorMeta,
+  WatchlistImportMode,
+  WatchlistImportResponse,
+  WatchlistResponse,
 } from "./types";
 
 const ADMIN_TOKEN_KEY = "vps_radar_admin_token";
@@ -234,6 +260,161 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
   }
 }
 
+export const TRADER_CREATOR_BATCH_MAX_COUNT = 50;
+export const TRADER_CREATOR_QUERY_MAX_BYTES = 1800;
+
+export interface BatchedTradersResult {
+  items: TraderItem[];
+  failedBatches: number;
+  totalBatches: number;
+  firstError: string | null;
+}
+
+/**
+ * 将关注用户名列表按双重约束安全分批：
+ * - 单批人数 <= maxCount（默认 50）
+ * - 单批 URL 编码后的 query 总字节数 <= maxQueryBytes（默认 1800 字节）
+ */
+export function splitCreatorBatches(
+  creators: string[],
+  maxCount = TRADER_CREATOR_BATCH_MAX_COUNT,
+  maxQueryBytes = TRADER_CREATOR_QUERY_MAX_BYTES,
+  baseQueryBytes = 0
+): string[][] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of creators) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+  }
+  const effectiveBudget = Math.max(128, maxQueryBytes - Math.max(0, baseQueryBytes));
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = 0;
+
+  for (const name of unique) {
+    const segment = new URLSearchParams([["creator", name]]).toString();
+    const segmentBytes = segment.length + 1; // 含前置 '&'
+    if (
+      current.length > 0 &&
+      (current.length >= maxCount || currentBytes + segmentBytes > effectiveBudget)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(name);
+    currentBytes += segmentBytes;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+/**
+ * 复用分批策略拉取指定用户名集合的人物评分：
+ * - 任一批次失败时不丢弃其余成功批次的结果，返回 failedBatches/totalBatches 供调用方局部提示。
+ */
+export async function queryTradersByCreatorsBatched(
+  params: Omit<TradersQueryParams, "creators" | "page" | "page_size"> & {
+    creators: string[];
+  },
+  signal?: AbortSignal
+): Promise<BatchedTradersResult> {
+  const baseQs = new URLSearchParams({
+    mode: params.mode,
+    only_watched: String(Boolean(params.only_watched)),
+  });
+  if (params.q && params.q.trim()) baseQs.set("q", params.q.trim());
+  if (params.risk_level && params.risk_level !== "all") baseQs.set("risk_level", params.risk_level);
+  if (params.sort && params.sort !== "score_desc") baseQs.set("sort", params.sort);
+
+  const batches = splitCreatorBatches(
+    params.creators,
+    TRADER_CREATOR_BATCH_MAX_COUNT,
+    TRADER_CREATOR_QUERY_MAX_BYTES,
+    baseQs.toString().length
+  );
+  if (batches.length === 0) {
+    return { items: [], failedBatches: 0, totalBatches: 0, firstError: null };
+  }
+
+  // 限制分批查询并发度为 3，防止大关注列表瞬间发出过多并发请求触发限流
+  const MAX_BATCH_CONCURRENCY = 3;
+  const settled: PromiseSettledResult<TradersResponse>[] = new Array(batches.length);
+  let nextIdx = 0;
+
+  const runWorker = async () => {
+    while (nextIdx < batches.length) {
+      if (signal?.aborted) {
+        return;
+      }
+      const curIdx = nextIdx;
+      nextIdx += 1;
+      try {
+        const value = await api.queryTraders(
+          {
+            mode: params.mode,
+            only_watched: params.only_watched,
+            q: params.q,
+            risk_level: params.risk_level,
+            sort: params.sort,
+            creators: batches[curIdx],
+          },
+          signal
+        );
+        settled[curIdx] = { status: "fulfilled", value };
+      } catch (reason) {
+        settled[curIdx] = { status: "rejected", reason };
+        if (isAbortError(reason)) {
+          return;
+        }
+      }
+    }
+  };
+
+  const workerCount = Math.min(MAX_BATCH_CONCURRENCY, batches.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const merged: TraderItem[] = [];
+  const seen = new Set<string>();
+  let failedBatches = 0;
+  let firstError: string | null = null;
+
+  for (const res of settled) {
+    if (res.status === "fulfilled") {
+      for (const item of res.value.items || []) {
+        if (!seen.has(item.creator)) {
+          seen.add(item.creator);
+          merged.push(item);
+        }
+      }
+    } else {
+      if (isAbortError(res.reason)) {
+        throw res.reason;
+      }
+      failedBatches += 1;
+      if (firstError === null) {
+        firstError = res.reason instanceof Error ? res.reason.message : "加载关注用户评分失败";
+      }
+    }
+  }
+
+  return {
+    items: merged,
+    failedBatches,
+    totalBatches: batches.length,
+    firstError,
+  };
+}
+
 export const api = {
   getOverview(mode: DataMode, signal?: AbortSignal): Promise<OverviewResponse> {
     return requestJson(`/api/overview?mode=${encodeURIComponent(mode)}`, { signal });
@@ -290,19 +471,40 @@ export const api = {
     return requestJson("/api/vendors", { signal });
   },
 
+  getCalculatorMeta(signal?: AbortSignal): Promise<CalculatorMetaResponse> {
+    return requestJson("/api/calculator/meta", { signal });
+  },
+
   getSkus(mode: DataMode, vendor?: string, signal?: AbortSignal): Promise<{ items: SkuSummary[] }> {
     const qs = new URLSearchParams({ mode });
     if (vendor && vendor !== "ALL") qs.set("vendor", vendor);
     return requestJson(`/api/skus?${qs.toString()}`, { signal });
   },
 
+  getSkusCompare(
+    skuKeys: string[],
+    mode: DataMode,
+    metric: PriceMetric,
+    days: TrendDays = 90,
+    signal?: AbortSignal
+  ): Promise<SkuCompareResponse> {
+    const qs = new URLSearchParams({
+      skus: skuKeys.join(","),
+      mode,
+      metric,
+      days: String(days),
+    });
+    return requestJson(`/api/skus/compare?${qs.toString()}`, { signal });
+  },
+
   getSkuTrend(
     skuKey: string,
     mode: DataMode,
     metric: PriceMetric,
+    days: TrendDays = 90,
     signal?: AbortSignal
   ): Promise<SkuTrendResponse> {
-    const qs = new URLSearchParams({ mode, metric });
+    const qs = new URLSearchParams({ mode, metric, days: String(days) });
     return requestJson(`/api/skus/${encodeURIComponent(skuKey)}/trend?${qs.toString()}`, { signal });
   },
 
@@ -311,13 +513,46 @@ export const api = {
     onlyWatched: boolean,
     q = "",
     signal?: AbortSignal
-  ): Promise<{ items: TraderItem[] }> {
+  ): Promise<TradersResponse> {
+    return api.queryTraders({ mode, only_watched: onlyWatched, q }, signal);
+  },
+
+  queryTraders(params: TradersQueryParams, signal?: AbortSignal): Promise<TradersResponse> {
     const qs = new URLSearchParams({
-      mode,
-      only_watched: String(onlyWatched),
+      mode: params.mode,
+      only_watched: String(Boolean(params.only_watched)),
     });
-    if (q.trim()) qs.set("q", q.trim());
+    if (params.q && params.q.trim()) qs.set("q", params.q.trim());
+    if (params.risk_level && params.risk_level !== "all") qs.set("risk_level", params.risk_level);
+    if (params.sort && params.sort !== "score_desc") qs.set("sort", params.sort);
+    if (params.creators && params.creators.length > 0) {
+      for (const name of params.creators) {
+        const trimmed = name.trim();
+        if (trimmed) qs.append("creator", trimmed);
+      }
+    }
+    if (params.page !== undefined) qs.set("page", String(params.page));
+    if (params.page_size !== undefined) qs.set("page_size", String(params.page_size));
     return requestJson(`/api/traders?${qs.toString()}`, { signal });
+  },
+
+  getLatestDigest(
+    period: DigestPeriodType,
+    mode: DataMode,
+    signal?: AbortSignal
+  ): Promise<{ item: MarketDigestItem | null }> {
+    const qs = new URLSearchParams({ period, mode });
+    return requestJson(`/api/digests/latest?${qs.toString()}`, { signal });
+  },
+
+  getDigests(
+    period: "all" | DigestPeriodType,
+    mode: DataMode,
+    limit = 10,
+    signal?: AbortSignal
+  ): Promise<{ items: MarketDigestItem[] }> {
+    const qs = new URLSearchParams({ period, mode, limit: String(limit) });
+    return requestJson(`/api/digests?${qs.toString()}`, { signal });
   },
 
   searchUsers(
@@ -362,6 +597,21 @@ export const api = {
   markAllAlertsRead(mode: DataMode): Promise<{ status: string; updated: number }> {
     return requestJson(`/api/alerts/read-all?mode=${encodeURIComponent(mode)}`, {
       method: "POST",
+    });
+  },
+
+  getWatchlist(signal?: AbortSignal): Promise<WatchlistResponse> {
+    return requestJson("/api/watchlist", { signal });
+  },
+
+  importWatchlist(payload: {
+    mode: WatchlistImportMode;
+    skus?: string[];
+    users?: string[];
+  }): Promise<WatchlistImportResponse> {
+    return requestJson("/api/watchlist/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   },
 
@@ -410,6 +660,36 @@ export const api = {
 
   testAISettings(payload: AITestPayload): Promise<AITestResponse> {
     return requestJson("/api/admin/settings/ai/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+  },
+
+  getAdminAIUsage(days = 7, signal?: AbortSignal): Promise<AIUsageResponse> {
+    const qs = new URLSearchParams({ days: String(days) });
+    return requestJson(`/api/admin/ai/usage?${qs.toString()}`, { signal });
+  },
+
+  getAdminParserQuality(
+    params: {
+      days?: number;
+      isDemo?: number;
+      issue?: ParserIssueScope;
+      limit?: number;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<ParserQualityResponse> {
+    const qs = new URLSearchParams();
+    if (params.days !== undefined) qs.set("days", String(params.days));
+    if (params.isDemo !== undefined) qs.set("is_demo", String(params.isDemo));
+    if (params.issue) qs.set("issue", params.issue);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    return requestJson(`/api/admin/parser/quality?${qs.toString()}`, { signal });
+  },
+
+  testAdminParser(payload: ParserTestPayload): Promise<ParserTestResponse> {
+    return requestJson("/api/admin/parser/test", {
       method: "POST",
       body: JSON.stringify(payload),
       timeoutMs: LONG_TIMEOUT_MS,
@@ -467,16 +747,119 @@ export const api = {
     return requestJson(`/api/admin/ops/status${suffix}`, { signal: options?.signal });
   },
 
-  reparsePosts(allowLlm = false, isDemo = 0, opId?: string): Promise<ReparseResponse> {
+  reparsePosts(
+    allowLlm = false,
+    isDemo = 0,
+    opId?: string,
+    options?: ReparseRequestOptions
+  ): Promise<ReparseResponse> {
     const headers: Record<string, string> = {};
     if (opId) {
       headers["X-Operation-Id"] = opId;
     }
+    const body: Record<string, unknown> = {
+      allow_llm: allowLlm,
+      is_demo: isDemo,
+    };
+    if (options?.scope) body.scope = options.scope;
+    if (options?.days !== undefined) body.days = options.days;
+    if (options?.vendor) body.vendor = options.vendor;
+    if (options?.limit !== undefined) body.limit = options.limit;
     return requestJson("/api/admin/reparse", {
       method: "POST",
       headers,
-      body: JSON.stringify({ allow_llm: allowLlm, is_demo: isDemo }),
+      body: JSON.stringify(body),
       timeoutMs: ADMIN_LONG_TIMEOUT_MS,
+    });
+  },
+
+  getAdminNotifySettings(signal?: AbortSignal): Promise<NotifySettingsResponse> {
+    return requestJson("/api/admin/settings/notify", { signal });
+  },
+
+  saveAdminNotifySettings(payload: NotifySettingsUpdatePayload): Promise<NotifySettingsResponse> {
+    return requestJson("/api/admin/settings/notify", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testAdminNotifyChannel(payload: NotifyTestPayload): Promise<NotifyTestResponse> {
+    return requestJson("/api/admin/settings/notify/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+  },
+
+  getAdminNotifyLogs(limit = 50, signal?: AbortSignal): Promise<{ items: NotifyLogItem[] }> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    return requestJson(`/api/admin/notify/logs?${qs.toString()}`, { signal });
+  },
+
+  getAdminFxSettings(signal?: AbortSignal): Promise<AdminFxSettingsResponse> {
+    return requestJson("/api/admin/settings/fx", { signal });
+  },
+
+  saveAdminFxSettings(rates: Record<string, number>): Promise<AdminFxSettingsResponse> {
+    return requestJson("/api/admin/settings/fx", {
+      method: "PUT",
+      body: JSON.stringify({ rates }),
+    });
+  },
+
+  resetAdminFxSettings(): Promise<AdminFxSettingsResponse> {
+    return requestJson("/api/admin/settings/fx/reset", {
+      method: "POST",
+    });
+  },
+
+  getAdminNonVpsKeywords(signal?: AbortSignal): Promise<AdminNonVpsKeywordsResponse> {
+    return requestJson("/api/admin/settings/non-vps-keywords", { signal });
+  },
+
+  saveAdminNonVpsKeywords(keywords: string[]): Promise<AdminNonVpsKeywordsResponse> {
+    return requestJson("/api/admin/settings/non-vps-keywords", {
+      method: "PUT",
+      body: JSON.stringify({ keywords }),
+    });
+  },
+
+  resetAdminNonVpsKeywords(): Promise<AdminNonVpsKeywordsResponse> {
+    return requestJson("/api/admin/settings/non-vps-keywords/reset", {
+      method: "POST",
+    });
+  },
+
+  getAdminDigestSettings(signal?: AbortSignal): Promise<DigestSettingsResponse> {
+    return requestJson("/api/admin/settings/digest", { signal });
+  },
+
+  saveAdminDigestSettings(payload: DigestSettingsUpdatePayload): Promise<DigestSettingsResponse> {
+    return requestJson("/api/admin/settings/digest", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  generateAdminDigest(payload: {
+    period_type: DigestPeriodType;
+    mode?: "real" | "demo";
+    is_demo?: number;
+    use_ai?: boolean;
+    anchor?: "auto" | "latest_data";
+  }): Promise<{ item: MarketDigestItem }> {
+    return requestJson("/api/admin/digests/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+  },
+
+  pushAdminDigest(digestId: number): Promise<DigestPushResponse> {
+    return requestJson(`/api/admin/digests/${digestId}/push`, {
+      method: "POST",
+      timeoutMs: LONG_TIMEOUT_MS,
     });
   },
 };

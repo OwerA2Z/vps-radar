@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta, timezone, tzinfo
 import ipaddress
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -254,10 +255,13 @@ def get_fx_rates() -> dict[str, float]:
         if val:
             try:
                 parsed = float(val)
-                if parsed > 0:
-                    rates[currency] = parsed
-            except ValueError:
-                pass
+            except (ValueError, OverflowError):
+                logger.warning("环境变量 %s=%r 无法解析为汇率数字，回退默认值", env_key, val)
+                continue
+            if not math.isfinite(parsed) or parsed < 0.001 or parsed > 100.0:
+                logger.warning("环境变量 %s=%r 超出合法汇率范围 [0.001, 100.0]，回退默认值", env_key, val)
+                continue
+            rates[currency] = round(parsed, 4)
     return rates
 
 
@@ -282,6 +286,9 @@ def configure_logging() -> int:
 
     for namespace in ("nodeseek", "app"):
         logging.getLogger(namespace).setLevel(level)
+    # 屏蔽 httpx / httpcore 的 INFO 请求日志，防止 Telegram Bot Token / Bark Key / Webhook Query Token 写入日志
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     return level
 
 
@@ -321,3 +328,52 @@ def get_display_timezone_name(tz: tzinfo | None = None) -> str:
 def get_worker_heartbeat_file() -> Path:
     raw = os.getenv("WORKER_HEARTBEAT_FILE", DEFAULT_WORKER_HEARTBEAT_FILE).strip()
     return Path(raw or DEFAULT_WORKER_HEARTBEAT_FILE).expanduser()
+
+
+def get_notify_allow_private_urls() -> bool:
+    return os.getenv("NOTIFY_ALLOW_PRIVATE_URLS", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_median_window_days() -> int:
+    raw = os.getenv("MEDIAN_WINDOW_DAYS", "30").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 30
+    return max(7, min(365, val))
+
+
+DEFAULT_TRUSTED_PROXY_IPS = "127.0.0.0/8,::1/128"
+
+
+def get_trust_proxy_headers() -> bool:
+    return os.getenv("TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """解析受信任反向代理网段列表（仅当直连对端落入该列表时才解析 X-Forwarded-For / X-Real-IP）。"""
+    raw = os.getenv("TRUSTED_PROXY_IPS", DEFAULT_TRUSTED_PROXY_IPS).strip()
+    if not raw:
+        return ()
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            logger.warning("TRUSTED_PROXY_IPS 包含非法网段 %r，已忽略", token)
+    return tuple(nets)
+
+
+def is_rate_limit_enabled() -> bool:
+    return os.getenv("RATE_LIMIT_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def get_app_secret_key() -> str:
+    return os.getenv("APP_SECRET_KEY", "").strip()
+
+
+def get_app_secret_key_previous() -> str:
+    return os.getenv("APP_SECRET_KEY_PREVIOUS", "").strip()

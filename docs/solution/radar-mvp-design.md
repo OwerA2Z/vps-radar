@@ -1,4 +1,6 @@
-# VPS Radar（VPS 行情雷达）系统设计文档
+# VPS Radar（VPS 行情雷达）系统设计文档（MVP 基线版）
+
+> **导览提示**：本文档记录项目初版 MVP 的核心算法推演与基础设计。当前最新全量架构（含 13 张表、全局锁序、实时多通道推送、LLM 配额与解析质量看板、8 大前端视图、行情简报、静态加密与限流）请优先阅读 [radar-v2-architecture.md](radar-v2-architecture.md)。
 
 ## 1. 目标与范围
 

@@ -1502,3 +1502,528 @@ def test_ai_test_connection_max_tokens_32_and_reasoning_model_omits_temperature(
     assert "reasoning_effort" not in captured_payloads[-1]
     assert "temperature" not in captured_payloads[-1]
     assert "max_tokens" not in captured_payloads[-1]
+
+
+def test_admin_notify_endpoints_auth_and_crud(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch, db_name="admin_notify.db", public_mode="1", admin_token="")
+    _mock_dns(monkeypatch, ["93.184.216.34"])
+
+    with TestClient(app) as client:
+        # 1. 公开模式未配置 ADMIN_TOKEN -> 403
+        assert client.get("/api/admin/settings/notify").status_code == 403
+        assert client.put("/api/admin/settings/notify", json={"enabled": True}).status_code == 403
+        assert client.post("/api/admin/settings/notify/test", json={"channel": "webhook"}).status_code == 403
+        assert client.get("/api/admin/notify/logs").status_code == 403
+
+        # 2. 配置 ADMIN_TOKEN 后无令牌 -> 401，携带正确令牌 -> 200
+        monkeypatch.setenv("ADMIN_TOKEN", "notify-admin-tok")
+        assert client.get("/api/admin/settings/notify").status_code == 401
+        assert client.get("/api/admin/notify/logs").status_code == 401
+
+        headers = {"Authorization": "Bearer notify-admin-tok"}
+        r_get = client.get("/api/admin/settings/notify", headers=headers)
+        assert r_get.status_code == 200
+        assert r_get.json()["enabled"] is False
+
+        # 私网 URL 保存返回 422
+        r_ssrf = client.put(
+            "/api/admin/settings/notify",
+            headers=headers,
+            json={"enabled": True, "channels": {"webhook": {"enabled": True, "url": "http://127.0.0.1:9000/hook"}}},
+        )
+        assert r_ssrf.status_code == 422
+
+        # 正常保存并脱敏返回
+        r_put = client.put(
+            "/api/admin/settings/notify",
+            headers=headers,
+            json={
+                "enabled": True,
+                "channels": {
+                    "webhook": {
+                        "enabled": True,
+                        "url": "https://hooks.example.com/radar",
+                        "bearer_token": "tok-super-secret-4321",
+                    }
+                },
+                "rules": {
+                    "alert_types": ["bargain_drop", "price_spike"],
+                    "min_severity": "medium",
+                    "max_per_round": 8,
+                    "quiet_hours_enabled": False,
+                    "quiet_hours_start": "23:00",
+                    "quiet_hours_end": "08:00",
+                    "custom_subscriptions": [],
+                },
+            },
+        )
+        assert r_put.status_code == 200
+        data = r_put.json()
+        assert data["enabled"] is True
+        assert "url" not in data["channels"]["webhook"]
+        assert data["channels"]["webhook"]["has_url"] is True
+        assert data["channels"]["webhook"]["url_masked"] == "https://hooks.example.com/****"
+        assert data["channels"]["webhook"]["has_bearer_token"] is True
+        assert "tok-super-secret-4321" not in json.dumps(data)
+
+        # 日志接口正常返回
+        r_logs = client.get("/api/admin/notify/logs?limit=20", headers=headers)
+        assert r_logs.status_code == 200
+        assert r_logs.json() == {"items": []}
+
+
+def test_route_b_admin_endpoints_ai_usage_parser_quality_sandbox_and_targeted_reparse(tmp_path, monkeypatch):
+    from sqlalchemy import func
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="route_b_admin.db", public_mode="1", admin_token="route-b-secret")
+    _mock_dns(monkeypatch, ["93.184.216.34"])
+
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "rb1",
+                    "creator": "u1",
+                    "category": "trade",
+                    "pub_date": "2026-06-10T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价120出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-rb1-1",
+                },
+                {
+                    "post_id": "rb2",
+                    "creator": "u2",
+                    "category": "trade",
+                    "pub_date": "2026-06-11T10:00:00+00:00",
+                    "title": "【出】DMIT 未知神秘款 私聊",
+                    "description": "大妈老机器",
+                    "link": "https://www.nodeseek.com/post-rb2-1",
+                },
+                {
+                    "post_id": "rb3",
+                    "creator": "u3",
+                    "category": "trade",
+                    "pub_date": "2026-06-12T10:00:00+00:00",
+                    "title": "【出】极光云 AuroraX1 99元出 VPS小鸡",
+                    "description": "三网直连小鸡",
+                    "link": "https://www.nodeseek.com/post-rb3-1",
+                },
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    headers = {"Authorization": "Bearer route-b-secret"}
+    with TestClient(app) as client:
+        # 1. 新接口全部严格鉴权（未带令牌返回 401）
+        assert client.get("/api/admin/ai/usage").status_code == 401
+        assert client.get("/api/admin/parser/quality").status_code == 401
+        assert client.post("/api/admin/parser/test", json={"title": "test"}).status_code == 401
+
+        # 2. AI 新配置字段（json_mode / max_calls_per_round / max_calls_per_day）保存与校验 + 清除降级缓存
+        admin_store.mark_llm_json_mode_unsupported("https://api.example.com/v1", "gpt-4o-mini")
+        assert admin_store.is_llm_json_mode_unsupported("https://api.example.com/v1", "gpt-4o-mini") is True
+
+        r_ai_put = client.put(
+            "/api/admin/settings/ai",
+            headers=headers,
+            json={
+                "enabled": True,
+                "base_url": "https://api.example.com/v1",
+                "api_key": "sk-route-b-9999",
+                "model": "gpt-4o-mini",
+                "timeout_seconds": 18,
+                "json_mode": "on",
+                "max_calls_per_round": 15,
+                "max_calls_per_day": 150,
+            },
+        )
+        assert r_ai_put.status_code == 200
+        ai_data = r_ai_put.json()
+        assert ai_data["json_mode"] == "on"
+        assert ai_data["max_calls_per_round"] == 15
+        assert ai_data["max_calls_per_day"] == 150
+        # save_ai_settings 后进程内 JSON Mode 降级缓存已清除
+        assert admin_store.is_llm_json_mode_unsupported("https://api.example.com/v1", "gpt-4o-mini") is False
+
+        # 非法配额/枚举拦截 422
+        assert (
+            client.put(
+                "/api/admin/settings/ai",
+                headers=headers,
+                json={"enabled": True, "json_mode": "invalid"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.put(
+                "/api/admin/settings/ai",
+                headers=headers,
+                json={"enabled": True, "max_calls_per_round": 999},
+            ).status_code
+            == 422
+        )
+
+        # 3. GET /api/admin/ai/usage
+        r_usage = client.get("/api/admin/ai/usage?days=7", headers=headers)
+        assert r_usage.status_code == 200
+        u_data = r_usage.json()
+        assert u_data["days"] == 7
+        assert u_data["limits"]["json_mode"] == "on"
+        assert u_data["limits"]["max_calls_per_round"] == 15
+        assert u_data["limits"]["max_calls_per_day"] == 150
+        assert len(u_data["daily"]) == 7
+
+        # 4. GET /api/admin/parser/quality
+        r_q = client.get("/api/admin/parser/quality?days=30&is_demo=0&issue=all&limit=20", headers=headers)
+        assert r_q.status_code == 200
+        q_data = r_q.json()
+        assert q_data["funnel"]["total_posts"] == 3
+        assert q_data["quality"]["concrete_sku_count"] == 1
+        assert q_data["quality"]["general_count"] == 1
+        assert q_data["quality"]["unknown_sku_count"] == 1
+        assert {s["post_id"] for s in q_data["samples"]} == {"rb2", "rb3"}
+
+        # 5. POST /api/admin/parser/test（空白标题 422；正常测试纯只读无副作用）
+        assert client.post("/api/admin/parser/test", headers=headers, json={"title": "   "}).status_code == 422
+        r_sb = client.post(
+            "/api/admin/parser/test",
+            headers=headers,
+            json={
+                "title": "【已出】DMIT LAX.EB.WEE 溢价130",
+                "description": "",
+                "category": "trade",
+                "allow_llm": False,
+            },
+        )
+        assert r_sb.status_code == 200
+        sb_data = r_sb.json()
+        assert sb_data["is_trade_post"] is True
+        assert sb_data["result"]["sku_key"] == "dmit:lax-eb-wee"
+        assert sb_data["result"]["direction"] == "sell"
+        assert sb_data["result"]["trade_status"] == "closed"
+        assert sb_data["trace"]["vendor"]["matched"] == "DMIT"
+        # 验证沙箱未往 raw_posts / trade_records 写入新记录
+        with get_conn(db_path) as conn:
+            assert conn.execute(select(func.count()).select_from(trade_records)).scalar_one() == 3
+
+        # 6. POST /api/admin/reparse 定向参数透传（scope="unknown" 仅扫 rb3）
+        r_rep = client.post(
+            "/api/admin/reparse",
+            headers=headers,
+            json={"allow_llm": False, "is_demo": 0, "scope": "unknown", "days": 30, "limit": 10},
+        )
+        assert r_rep.status_code == 200
+        rep_data = r_rep.json()
+        assert rep_data["scope"] == "unknown"
+        assert rep_data["total"] == 1
+        assert rep_data["applied"] == 1
+
+
+def test_admin_dynamic_fx_and_non_vps_keywords_lifecycle(tmp_path, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app import admin_store as admin_store_mod
+    from app.admin_store import (
+        FX_SETTINGS_KEY,
+        NON_VPS_KEYWORDS_KEY,
+        get_effective_vendor_catalog_with_revision,
+        invalidate_fx_rates_cache,
+        invalidate_vendor_catalog_cache,
+    )
+    from app.db import app_settings, dialect_insert
+    from app.parser import parse_trade_post
+
+    db_path = tmp_path / "admin_fx_nvk.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "secret-token-c2")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    headers = {"Authorization": "Bearer secret-token-c2"}
+
+    with TestClient(app) as client:
+        # 1. 未鉴权拒绝
+        assert client.get("/api/admin/settings/fx").status_code == 401
+        assert client.get("/api/admin/settings/non-vps-keywords").status_code == 401
+
+        # 2. 初始默认汇率与过滤词读取
+        r_fx0 = client.get("/api/admin/settings/fx", headers=headers)
+        assert r_fx0.status_code == 200
+        fx0 = r_fx0.json()
+        assert fx0["source"] in {"default", "env"}
+        assert fx0["rates"]["CNY"] == 1.0
+
+        rev_before, _ = get_effective_vendor_catalog_with_revision(db_path=db_path)
+
+        # 3. 汇率参数边界校验（bool / 未知币种 / 超出范围 / 修改 CNY != 1 均 422）
+        bad_payloads = [
+            {"rates": {"USD": True, "CAD": 5.2, "EUR": 7.8, "HKD": 0.9, "JPY": 0.05}},
+            {"rates": {"USD": 7.0, "CAD": 5.2, "EUR": 7.8, "HKD": 0.9, "JPY": 0.05, "BTC": 50.0}},
+            {"rates": {"USD": 0.0001, "CAD": 5.2, "EUR": 7.8, "HKD": 0.9, "JPY": 0.05}},
+            {"rates": {"USD": 150.0, "CAD": 5.2, "EUR": 7.8, "HKD": 0.9, "JPY": 0.05}},
+            {"rates": {"CNY": 2.0, "USD": 7.0, "CAD": 5.2, "EUR": 7.8, "HKD": 0.9, "JPY": 0.05}},
+        ]
+        for bp in bad_payloads:
+            assert client.put("/api/admin/settings/fx", headers=headers, json=bp).status_code == 422
+
+        # 4. 保存自定义汇率 -> revision 递增且 parse_trade_post 立即按新汇率换算
+        r_fx_save = client.put(
+            "/api/admin/settings/fx",
+            headers=headers,
+            json={"rates": {"USD": 8.0, "CAD": 5.5, "EUR": 8.5, "HKD": 0.95, "JPY": 0.05}},
+        )
+        assert r_fx_save.status_code == 200
+        assert r_fx_save.json()["source"] == "db"
+        assert r_fx_save.json()["rates"]["USD"] == 8.0
+
+        rev_after_fx, _ = get_effective_vendor_catalog_with_revision(db_path=db_path)
+        assert rev_after_fx > rev_before
+
+        parsed_usd = parse_trade_post(
+            {
+                "post_id": "fx-live-1",
+                "creator": "seller_fx",
+                "category": "trade",
+                "pub_date": "2026-04-01T00:00:00+00:00",
+                "title": "【出】DMIT LAX.EB.WEE 溢价10刀出",
+                "description": "",
+            },
+            allow_llm=False,
+            db_path=db_path,
+        )
+        assert parsed_usd is not None
+        assert parsed_usd["net_premium_cny"] == 80.0
+
+        # 5. 一键恢复默认汇率 -> parse_trade_post 回到默认汇率 (7.25)
+        r_fx_reset = client.post("/api/admin/settings/fx/reset", headers=headers)
+        assert r_fx_reset.status_code == 200
+        assert r_fx_reset.json()["source"] in {"default", "env"}
+        parsed_default = parse_trade_post(
+            {
+                "post_id": "fx-live-2",
+                "creator": "seller_fx",
+                "category": "trade",
+                "pub_date": "2026-04-01T00:00:00+00:00",
+                "title": "【出】DMIT LAX.EB.WEE 溢价10刀出",
+                "description": "",
+            },
+            allow_llm=False,
+            db_path=db_path,
+        )
+        assert parsed_default is not None
+        assert parsed_default["net_premium_cny"] == 72.5
+
+        # 6. 非 VPS 过滤词校验边界与热生效（含允许保存空数组 []）
+        assert (
+            client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers=headers,
+                json={"keywords": ["bad\x00word"]},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers=headers,
+                json={"keywords": [f"kw{i}" for i in range(301)]},
+            ).status_code
+            == 422
+        )
+
+        # 保存新自定义非 VPS 过滤词 -> 立即拦截
+        r_nvk_save = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers=headers,
+            json={"keywords": ["  CustomGadget  ", "customgadget", "茶具套装"]},
+        )
+        assert r_nvk_save.status_code == 200
+        assert r_nvk_save.json()["keywords"] == ["customgadget", "茶具套装"]
+        assert r_nvk_save.json()["source"] == "db"
+
+        rec_blocked = parse_trade_post(
+            {
+                "post_id": "nvk-1",
+                "creator": "u_nvk",
+                "category": "trade",
+                "pub_date": "2026-04-01T00:00:00+00:00",
+                "title": "【出】限量茶具套装 明盘300元",
+                "description": "全新未拆",
+            },
+            allow_llm=False,
+            db_path=db_path,
+        )
+        assert rec_blocked is not None
+        assert rec_blocked["asset_type"] == "non_vps"
+
+        # 显式保存空数组 []
+        r_nvk_empty = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers=headers,
+            json={"keywords": []},
+        )
+        assert r_nvk_empty.status_code == 200
+        assert r_nvk_empty.json()["keywords"] == []
+        assert r_nvk_empty.json()["source"] == "db"
+
+        # 一键恢复默认
+        r_nvk_reset = client.post("/api/admin/settings/non-vps-keywords/reset", headers=headers)
+        assert r_nvk_reset.status_code == 200
+        assert r_nvk_reset.json()["source"] == "default"
+        assert len(r_nvk_reset.json()["keywords"]) > 0
+
+        # 7. source="error" 降级测试（损坏 JSON 时安全回退默认且标记 source="error"）
+        with get_conn(db_path) as conn:
+            for k in (FX_SETTINGS_KEY, NON_VPS_KEYWORDS_KEY):
+                stmt = dialect_insert(conn, app_settings).values(
+                    key=k, value_json="{corrupted_json", updated_at="2026-04-01T00:00:00+00:00"
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["key"],
+                    set_={"value_json": stmt.excluded.value_json},
+                )
+                conn.execute(stmt)
+        invalidate_fx_rates_cache()
+        invalidate_vendor_catalog_cache()
+        assert client.get("/api/admin/settings/fx", headers=headers).json()["source"] == "error"
+        assert client.get("/api/admin/settings/non-vps-keywords", headers=headers).json()["source"] == "error"
+
+        # 8. DB 写异常映射为 HTTP 503（不泄内部 SQL 错误）
+        def _boom_write(*args, **kwargs):
+            raise OperationalError("SELECT 1", {}, Exception("sensitive_sql_error"))
+
+        monkeypatch.setattr(admin_store_mod, "get_write_conn", _boom_write)
+        r_503_fx = client.put(
+            "/api/admin/settings/fx",
+            headers=headers,
+            json={"rates": {"USD": 7.3, "CAD": 5.2, "EUR": 7.8, "HKD": 0.93, "JPY": 0.048}},
+        )
+        assert r_503_fx.status_code == 503
+        assert "sensitive_sql_error" not in r_503_fx.text
+
+        r_503_nvk = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers=headers,
+            json={"keywords": ["test"]},
+        )
+        assert r_503_nvk.status_code == 503
+        assert "sensitive_sql_error" not in r_503_nvk.text
+
+
+def test_fx_overflow_env_inf_error_cache_guard_and_readback_status(tmp_path, monkeypatch):
+    """P1-4 & P1-6：超大整数 10**400 校验 422/DB 降级 error、FX_USD_CNY=inf 回退默认、错误不缓存、写成功读回失败返回 write_committed=True。"""
+    from app import admin_store as admin_store_mod
+    from app.admin_store import FX_SETTINGS_KEY, invalidate_fx_rates_cache
+    from app.config import DEFAULT_FX_RATES, get_fx_rates
+    from app.db import app_settings, dialect_insert
+
+    db_path = tmp_path / "fx_p14_p16.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "tok-p14")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "60")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    headers = {"Authorization": "Bearer tok-p14"}
+
+    # 1. 环境变量 inf / nan / 超范围必须安全回退默认值
+    monkeypatch.setenv("FX_USD_CNY", "inf")
+    monkeypatch.setenv("FX_EUR_CNY", "nan")
+    monkeypatch.setenv("FX_CAD_CNY", "999999")
+    rates_env = get_fx_rates()
+    assert rates_env["USD"] == DEFAULT_FX_RATES["USD"]
+    assert rates_env["EUR"] == DEFAULT_FX_RATES["EUR"]
+    assert rates_env["CAD"] == DEFAULT_FX_RATES["CAD"]
+    monkeypatch.delenv("FX_USD_CNY", raising=False)
+    monkeypatch.delenv("FX_EUR_CNY", raising=False)
+    monkeypatch.delenv("FX_CAD_CNY", raising=False)
+
+    with TestClient(app) as client:
+        # 2. 超大整数 10**400 提交返回 422（不抛 OverflowError 500）
+        huge_int = 10**400
+        r_huge = client.put(
+            "/api/admin/settings/fx",
+            headers={**headers, "Content-Type": "application/json"},
+            content=f'{{"rates":{{"USD":{huge_int},"CAD":5.25,"EUR":7.85,"HKD":0.93,"JPY":0.048}}}}',
+        )
+        assert r_huge.status_code == 422
+
+        # 3. DB 存入 10**400 时降级 source="error"，且 /api/calculator/meta 不写入 api_cache
+        with get_conn(db_path) as conn:
+            stmt = dialect_insert(conn, app_settings).values(
+                key=FX_SETTINGS_KEY,
+                value_json=f'{{"rates":{{"USD":{huge_int},"CAD":5.25,"EUR":7.85,"HKD":0.93,"JPY":0.048}}}}',
+                updated_at="2026-06-10T00:00:00+00:00",
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt.excluded.value_json},
+            )
+            conn.execute(stmt)
+        invalidate_fx_rates_cache()
+        api_cache.clear()
+
+        r_err_fx = client.get("/api/admin/settings/fx", headers=headers)
+        assert r_err_fx.status_code == 200
+        assert r_err_fx.json()["source"] == "error"
+
+        r_calc_err = client.get("/api/calculator/meta")
+        assert r_calc_err.status_code == 200
+        assert r_calc_err.json()["fx_source"] == "error"
+        assert len(api_cache) == 0
+
+        # 4. P1-6：写入成功但读回失败返回 HTTP 200 + source="error" + write_committed=True（非 503）
+        monkeypatch.setattr(
+            admin_store_mod,
+            "get_fx_settings_detail",
+            lambda db_path=None: {
+                "rates": dict(DEFAULT_FX_RATES),
+                "defaults": dict(DEFAULT_FX_RATES),
+                "source": "error",
+                "updated_at": None,
+            },
+        )
+        r_rb_fx = client.put(
+            "/api/admin/settings/fx",
+            headers=headers,
+            json={"rates": {"USD": 7.35, "CAD": 5.25, "EUR": 7.85, "HKD": 0.93, "JPY": 0.048}},
+        )
+        assert r_rb_fx.status_code == 200
+        assert r_rb_fx.json()["source"] == "error"
+        assert r_rb_fx.json()["write_committed"] is True
+
+        r_rb_fx_reset = client.post("/api/admin/settings/fx/reset", headers=headers)
+        assert r_rb_fx_reset.status_code == 200
+        assert r_rb_fx_reset.json()["source"] == "error"
+        assert r_rb_fx_reset.json()["write_committed"] is True
+
+        monkeypatch.setattr(
+            admin_store_mod,
+            "get_non_vps_keywords_detail",
+            lambda db_path=None: {
+                "keywords": ["礼品卡"],
+                "defaults": ["礼品卡"],
+                "source": "error",
+                "updated_at": None,
+            },
+        )
+        r_rb_nvk = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers=headers,
+            json={"keywords": ["测试词"]},
+        )
+        assert r_rb_nvk.status_code == 200
+        assert r_rb_nvk.json()["source"] == "error"
+        assert r_rb_nvk.json()["write_committed"] is True
+
+
+
+

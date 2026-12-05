@@ -796,4 +796,452 @@ def test_reparse_existing_posts_skips_modified_content_and_keeps_new_creator(tmp
         assert tr_cre["creator"] == "author_renamed"
 
 
+def test_targeted_reparse_filters_and_trade_status_schema_migration(tmp_path):
+    from sqlalchemy import inspect as sa_inspect, text
+
+    from app.db import get_engine
+
+    # 1. 验证旧表缺少 trade_status 列时，init_db 平滑迁移自动补齐默认 'active'
+    legacy_db = tmp_path / "legacy_trade_status.db"
+    dispose_all_engines()
+    eng = get_engine(legacy_db)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE trade_records (
+                    post_id VARCHAR(120) PRIMARY KEY,
+                    creator VARCHAR(128) NOT NULL,
+                    direction VARCHAR(16) NOT NULL DEFAULT 'unknown',
+                    asset_type VARCHAR(16) NOT NULL DEFAULT 'unknown',
+                    vendor VARCHAR(64) NOT NULL DEFAULT 'Unknown',
+                    sku_key VARCHAR(128) NOT NULL DEFAULT 'unknown',
+                    sku_label VARCHAR(160) NOT NULL DEFAULT '未知机型',
+                    region VARCHAR(32) NOT NULL DEFAULT '',
+                    price_mode VARCHAR(24) NOT NULL DEFAULT 'unknown',
+                    ask_price_cny FLOAT,
+                    renew_price FLOAT,
+                    renew_currency VARCHAR(16),
+                    billing_cycle VARCHAR(24),
+                    expire_date VARCHAR(32),
+                    residual_value_cny FLOAT,
+                    net_premium_cny FLOAT,
+                    transfer_type VARCHAR(64) NOT NULL DEFAULT '',
+                    parse_source VARCHAR(16) NOT NULL DEFAULT 'rules',
+                    confidence FLOAT NOT NULL DEFAULT 0.0,
+                    pub_date VARCHAR(64) NOT NULL,
+                    is_demo INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO trade_records (post_id, creator, pub_date) VALUES ('old1', 'legacy_u', '2026-01-01T00:00:00Z')"
+            )
+        )
+
+    init_db(legacy_db)
+    cols = {c["name"] for c in sa_inspect(get_engine(legacy_db)).get_columns("trade_records")}
+    assert "trade_status" in cols
+    with get_conn(legacy_db) as conn:
+        st = conn.execute(select(trade_records.c.trade_status).where(trade_records.c.post_id == "old1")).scalar_one()
+        assert st == "active"
+
+    # 2. 定向重解析筛选（scope / days / vendor / limit 与全量兼容）
+    db_path = tmp_path / "targeted_reparse.db"
+    dispose_all_engines()
+    init_db(db_path)
+
+    with get_conn(db_path) as conn:
+        collector.upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "tr1",
+                    "creator": "u1",
+                    "category": "trade",
+                    "pub_date": "2026-06-10T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价100出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-tr1-1",
+                },
+                {
+                    "post_id": "tr2",
+                    "creator": "u2",
+                    "category": "trade",
+                    "pub_date": "2026-06-09T10:00:00+00:00",
+                    "title": "【出】DMIT 未收录测试款 私聊",
+                    "description": "大妈老款",
+                    "link": "https://www.nodeseek.com/post-tr2-1",
+                },
+                {
+                    "post_id": "tr3",
+                    "creator": "u3",
+                    "category": "trade",
+                    "pub_date": "2026-06-08T10:00:00+00:00",
+                    "title": "【出】某小厂神秘机 60元出 VPS小鸡",
+                    "description": "三网小鸡",
+                    "link": "https://www.nodeseek.com/post-tr3-1",
+                },
+                {
+                    "post_id": "tr4",
+                    "creator": "u4",
+                    "category": "trade",
+                    "pub_date": "2026-03-01T10:00:00+00:00",
+                    "title": "【出】搬瓦工 老款未知机 50元出",
+                    "description": "瓦工旧款",
+                    "link": "https://www.nodeseek.com/post-tr4-1",
+                },
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    # 全量重解析保持原有 4 条全扫语义
+    r_all = collector.reparse_existing_posts(db_path=db_path, is_demo=0, allow_llm=False)
+    assert r_all["total"] == 4
+    assert r_all["applied"] == 4
+
+    # scope=general 命中 tr2 + tr4
+    r_gen = collector.reparse_existing_posts(db_path=db_path, is_demo=0, scope="general")
+    assert r_gen["total"] == 2
+
+    # scope=general + days=30 排除 100 天前的 tr4，仅命中 tr2
+    r_gen_30 = collector.reparse_existing_posts(db_path=db_path, is_demo=0, scope="general", days=30)
+    assert r_gen_30["total"] == 1
+
+    # scope=unknown 命中 tr3
+    r_unk = collector.reparse_existing_posts(db_path=db_path, is_demo=0, scope="unknown")
+    assert r_unk["total"] == 1
+
+    # scope=missing_price 命中 tr2
+    r_mp = collector.reparse_existing_posts(db_path=db_path, is_demo=0, scope="missing_price")
+    assert r_mp["total"] == 1
+
+    # vendor=DMIT 命中 tr1 + tr2；limit=1 截取 1 条
+    r_v = collector.reparse_existing_posts(db_path=db_path, is_demo=0, vendor="dmit")
+    assert r_v["total"] == 2
+    r_v_lim = collector.reparse_existing_posts(db_path=db_path, is_demo=0, vendor="DMIT", limit=1)
+    assert r_v_lim["total"] == 1
+
+
+def test_legacy_db_upgrade_backfills_trade_status_and_cleans_stale_alerts(tmp_path, monkeypatch):
+    import sqlite3
+
+    from app import notifier, parser as parser_mod
+    from app.db import MIGRATION_TRADE_STATUS_BACKFILLED_KEY, alerts, app_settings, dispose_all_engines
+
+    db_path = tmp_path / "legacy_upgrade_trade_status.db"
+    dispose_all_engines()
+
+    # 用原生 sqlite3 构造一份缺少 trade_status 列的旧版数据库（含已出旧帖与其残留低价预警）
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE raw_posts (
+                post_id VARCHAR(120) PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                category VARCHAR(64) NOT NULL DEFAULT 'unknown',
+                creator VARCHAR(128) NOT NULL DEFAULT 'unknown',
+                link TEXT NOT NULL DEFAULT '',
+                pub_date VARCHAR(64) NOT NULL,
+                fetched_at VARCHAR(64) NOT NULL,
+                is_demo INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE trade_records (
+                post_id VARCHAR(120) PRIMARY KEY,
+                creator VARCHAR(128) NOT NULL,
+                direction VARCHAR(16) NOT NULL,
+                asset_type VARCHAR(16) NOT NULL,
+                vendor VARCHAR(64) NOT NULL,
+                sku_key VARCHAR(128) NOT NULL,
+                sku_label VARCHAR(160) NOT NULL,
+                region VARCHAR(64),
+                price_mode VARCHAR(32) NOT NULL,
+                ask_price_cny FLOAT,
+                renew_price FLOAT,
+                renew_currency VARCHAR(16),
+                billing_cycle VARCHAR(16),
+                expire_date VARCHAR(32),
+                residual_value_cny FLOAT,
+                net_premium_cny FLOAT,
+                transfer_type VARCHAR(32),
+                confidence FLOAT NOT NULL DEFAULT 0.5,
+                parse_source VARCHAR(16) NOT NULL DEFAULT 'rules',
+                pub_date VARCHAR(64) NOT NULL,
+                is_demo INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_key VARCHAR(160) NOT NULL UNIQUE,
+                alert_type VARCHAR(32) NOT NULL,
+                severity VARCHAR(16) NOT NULL,
+                creator VARCHAR(128),
+                sku_key VARCHAR(128),
+                post_id VARCHAR(120),
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at VARCHAR(64) NOT NULL,
+                is_demo INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        rows_raw = [
+            ("leg_1", "【出】DMIT LAX.EB.WEE 溢价130出", "", "trade", "u1", "https://www.nodeseek.com/post-leg_1-1", "2026-06-01T10:00:00+00:00", "2026-06-01T10:00:00+00:00", 0),
+            ("leg_2", "【出】DMIT LAX.EB.WEE 溢价140出", "", "trade", "u2", "https://www.nodeseek.com/post-leg_2-1", "2026-06-02T10:00:00+00:00", "2026-06-02T10:00:00+00:00", 0),
+            ("leg_3", "【出】DMIT LAX.EB.WEE 溢价150出", "", "trade", "u3", "https://www.nodeseek.com/post-leg_3-1", "2026-06-03T10:00:00+00:00", "2026-06-03T10:00:00+00:00", 0),
+            ("leg_closed", "【已出】DMIT LAX.EB.WEE 溢价20", "已出封帖", "trade", "u4", "https://www.nodeseek.com/post-leg_closed-1", "2026-06-04T10:00:00+00:00", "2026-06-04T10:00:00+00:00", 0),
+            ("leg_multi_all_closed", "【已出】DMIT LAX.EB.WEE 两台均已出", "第一台已出，第二台也已出", "trade", "u5", "https://www.nodeseek.com/post-leg_multi_all_closed-1", "2026-06-05T10:00:00+00:00", "2026-06-05T10:00:00+00:00", 0),
+        ]
+        raw_conn.executemany(
+            "INSERT INTO raw_posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows_raw,
+        )
+        rows_tr = [
+            ("leg_1", "u1", "sell", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", None, None, None, None, None, None, 130.0, None, 0.9, "rules", "2026-06-01T10:00:00+00:00", 0),
+            ("leg_2", "u2", "sell", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", None, None, None, None, None, None, 140.0, None, 0.9, "rules", "2026-06-02T10:00:00+00:00", 0),
+            ("leg_3", "u3", "sell", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", None, None, None, None, None, None, 150.0, None, 0.9, "rules", "2026-06-03T10:00:00+00:00", 0),
+            ("leg_closed", "u4", "sell", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", None, None, None, None, None, None, 20.0, None, 0.9, "rules", "2026-06-04T10:00:00+00:00", 0),
+            ("leg_multi_all_closed", "u5", "sell", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", None, None, None, None, None, None, 30.0, None, 0.9, "rules", "2026-06-05T10:00:00+00:00", 0),
+        ]
+        raw_conn.executemany(
+            "INSERT INTO trade_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows_tr,
+        )
+        raw_conn.execute(
+            "INSERT INTO alerts (alert_key, alert_type, severity, creator, sku_key, post_id, title, summary, detail_json, is_read, created_at, is_demo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "bargain_drop:0:leg_closed",
+                "bargain_drop",
+                "high",
+                "u4",
+                "dmit:lax-eb-wee",
+                "leg_closed",
+                "残留低价预警",
+                "旧库升级前残留",
+                "{}",
+                0,
+                "2026-06-04T10:00:00+00:00",
+                0,
+            ),
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    notify_calls: list[int] = []
+    llm_calls: list[int] = []
+    monkeypatch.setattr(notifier, "dispatch_notifications", lambda *a, **kw: notify_calls.append(1))
+    monkeypatch.setattr(parser_mod, "_refine_with_llm", lambda *a, **kw: llm_calls.append(1))
+
+    # 升级 init_db：应自动新增 trade_status 列、纯规则回填 leg_closed=closed、重算清理旧预警，且 0 通知 0 LLM
+    init_db(db_path)
+    assert len(notify_calls) == 0
+    assert len(llm_calls) == 0
+
+    with get_conn(db_path) as conn:
+        trs = {
+            r["post_id"]: r["trade_status"]
+            for r in conn.execute(select(trade_records.c.post_id, trade_records.c.trade_status)).mappings().all()
+        }
+        assert trs["leg_closed"] == "closed"
+        assert trs["leg_multi_all_closed"] == "closed"
+        assert trs["leg_1"] == "active"
+        assert trs["leg_2"] == "active"
+        assert trs["leg_3"] == "active"
+
+        stale_alert = conn.execute(
+            select(alerts).where(alerts.c.alert_key == "bargain_drop:0:leg_closed")
+        ).first()
+        assert stale_alert is None
+
+        marker = conn.execute(
+            select(app_settings.c.value_json).where(app_settings.c.key == MIGRATION_TRADE_STATUS_BACKFILLED_KEY)
+        ).scalar_one_or_none()
+        assert marker is not None
+
+    # 二次调用 init_db 幂等且不重复触发任何副作用
+    init_db(db_path)
+    assert len(notify_calls) == 0
+    assert len(llm_calls) == 0
+
+
+def test_reparse_scope_unknown_matches_quality_report_for_unregistered_and_unparsed_posts(tmp_path):
+    from app.analyzer import get_parser_quality_report
+
+    db_path = tmp_path / "scope_unknown_aligned.db"
+    init_db(db_path)
+
+    ts = "2026-06-10T10:00:00+00:00"
+    with get_conn(db_path) as conn:
+        # 1. 合法注册具体 SKU（不应被 scope=unknown 选中）
+        # 2. general 兜底（不应被 scope=unknown 选中）
+        # 3. 字面 unknown（应命中）
+        # 4. 遗留未注册具体 SKU dmit:unregistered-legacy（应同时命中看板 issue=unknown 与重解析 scope=unknown，且重解析后修复为 dmit:lax-eb-wee）
+        # 5. 遗留大写兜底 dmit:GENERAL（SQLite LIKE 大小写不敏感不得将其误排除，看板与 scope=unknown 均应覆盖并修复）
+        # 6. 尚未解析的 trade 帖（无 trade_records，应被 scope=unknown 选中并补解析）
+        raw_rows = [
+            ("u_concrete", "【出】DMIT LAX.EB.WEE 溢价120出", "", "trade", "a1", "https://www.nodeseek.com/post-1-1", ts, ts, 0),
+            ("u_general", "【出】DMIT 未收录款 私聊", "", "trade", "a2", "https://www.nodeseek.com/post-2-1", ts, ts, 0),
+            ("u_literal", "【出】某未知小厂机 80元出 VPS小鸡", "", "trade", "a3", "https://www.nodeseek.com/post-3-1", ts, ts, 0),
+            ("u_legacy_unreg", "【出】DMIT LAX.EB.WEE 溢价110出 原油", "", "trade", "a4", "https://www.nodeseek.com/post-4-1", ts, ts, 0),
+            ("u_upper_general", "【出】DMIT LAX.EB.WEE 溢价115出 原油", "", "trade", "a5", "https://www.nodeseek.com/post-5-1", ts, ts, 0),
+            ("u_unparsed", "【出】DMIT LAX.EB.WEE 溢价130出", "", "trade", "a6", "https://www.nodeseek.com/post-6-1", ts, ts, 0),
+        ]
+        for pid, title, desc, cat, creator, link, pub, fetched, demo in raw_rows:
+            conn.execute(
+                raw_posts.insert().values(
+                    post_id=pid,
+                    title=title,
+                    description=desc,
+                    category=cat,
+                    creator=creator,
+                    link=link,
+                    pub_date=pub,
+                    fetched_at=fetched,
+                    is_demo=demo,
+                )
+            )
+
+        tr_rows = [
+            ("u_concrete", "a1", "sell", "active", "vps", "DMIT", "dmit:lax-eb-wee", "DMIT LAX.EB.WEE", "LAX", "premium", 120.0),
+            ("u_general", "a2", "sell", "active", "vps", "DMIT", "dmit:general", "DMIT 通用机型", "", "unknown", None),
+            ("u_literal", "a3", "sell", "active", "vps", "Unknown", "unknown", "未知机型", "", "total", None),
+            ("u_legacy_unreg", "a4", "sell", "active", "vps", "DMIT", "dmit:unregistered-legacy", "DMIT Legacy", "LAX", "premium", 110.0),
+            ("u_upper_general", "a5", "sell", "active", "vps", "DMIT", "dmit:GENERAL", "DMIT Upper", "", "premium", 115.0),
+        ]
+        for pid, creator, direction, st, asset, vendor, sk, sl, reg, pmode, prem in tr_rows:
+            conn.execute(
+                trade_records.insert().values(
+                    post_id=pid,
+                    creator=creator,
+                    direction=direction,
+                    trade_status=st,
+                    asset_type=asset,
+                    vendor=vendor,
+                    sku_key=sk,
+                    sku_label=sl,
+                    region=reg,
+                    price_mode=pmode,
+                    net_premium_cny=prem,
+                    confidence=0.9,
+                    parse_source="rules",
+                    pub_date=ts,
+                    is_demo=0,
+                )
+            )
+
+        rep = get_parser_quality_report(days=30, is_demo=0, issue="unknown", limit=20, conn=conn)
+        assert {s["post_id"] for s in rep["samples"]} == {"u_literal", "u_legacy_unreg", "u_upper_general"}
+
+    # 执行 scope="unknown" 定向重解析：必须选中 u_literal + u_legacy_unreg + u_upper_general + u_unparsed 共 4 条
+    res = collector.reparse_existing_posts(db_path=db_path, is_demo=0, scope="unknown", allow_llm=False)
+    assert res["total"] == 4
+    assert res["applied"] == 4
+
+    with get_conn(db_path) as conn:
+        fixed_legacy = conn.execute(
+            select(trade_records.c.sku_key).where(trade_records.c.post_id == "u_legacy_unreg")
+        ).scalar_one()
+        fixed_upper = conn.execute(
+            select(trade_records.c.sku_key).where(trade_records.c.post_id == "u_upper_general")
+        ).scalar_one()
+        fixed_unparsed = conn.execute(
+            select(trade_records.c.sku_key).where(trade_records.c.post_id == "u_unparsed")
+        ).scalar_one()
+        assert fixed_legacy == "dmit:lax-eb-wee"
+        assert fixed_upper == "dmit:lax-eb-wee"
+        assert fixed_unparsed == "dmit:lax-eb-wee"
+
+
+def test_missing_pub_date_preserves_fetched_at_on_metadata_only_update(tmp_path):
+    """路线 A 边缘清零：缺日期帖仅元数据（link/creator）变更时保留首次 fetched_at，重解析不漂移相对到期日与残值。"""
+    db_path = tmp_path / "missing_pub_meta.db"
+    init_db(db_path)
+
+    t1 = "2026-04-01T00:00:00+00:00"
+    t2 = "2026-04-11T00:00:00+00:00"
+
+    # 1. 首次采集：无 pub_date，含「剩余30天」与「年付39.9USD 一口价150元」
+    with get_conn(db_path) as conn:
+        collector.upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "nodate_meta_1",
+                    "creator": "orig_author",
+                    "category": "trade",
+                    "pub_date": "",
+                    "fetched_at": t1,
+                    "title": "【出】DMIT LAX.EB.WEE 年付39.9USD 剩余30天 150元出",
+                    "description": "自带原油",
+                    "link": "https://www.nodeseek.com/post-nodate_meta_1-1",
+                }
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    with get_conn(db_path) as conn:
+        tr1 = conn.execute(
+            select(trade_records).where(trade_records.c.post_id == "nodate_meta_1")
+        ).mappings().one()
+        rp1 = conn.execute(
+            select(raw_posts).where(raw_posts.c.post_id == "nodate_meta_1")
+        ).mappings().one()
+        assert rp1["fetched_at"] == t1
+        assert tr1["expire_date"] == "2026-05-01"
+        orig_res = tr1["residual_value_cny"]
+        orig_prem = tr1["net_premium_cny"]
+        assert orig_res is not None and orig_prem is not None
+
+    # 2. 10 天后仅修改 creator 与 link 同步：必须保留首次 fetched_at == t1
+    with get_conn(db_path) as conn:
+        stats = collector.upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "nodate_meta_1",
+                    "creator": "renamed_author",
+                    "category": "trade",
+                    "pub_date": "",
+                    "fetched_at": t2,
+                    "title": "【出】DMIT LAX.EB.WEE 年付39.9USD 剩余30天 150元出",
+                    "description": "自带原油",
+                    "link": "https://www.nodeseek.com/post-nodate_meta_1-2",
+                }
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+        assert stats["metadata_updated"] == 1
+
+    with get_conn(db_path) as conn:
+        rp2 = conn.execute(
+            select(raw_posts).where(raw_posts.c.post_id == "nodate_meta_1")
+        ).mappings().one()
+        assert rp2["fetched_at"] == t1
+        assert rp2["creator"] == "renamed_author"
+        assert rp2["link"] == "https://www.nodeseek.com/post-nodate_meta_1-2"
+
+    # 3. 执行历史重解析：到期日、残值与净溢价完全不漂移
+    collector.reparse_existing_posts(db_path=db_path, is_demo=0, allow_llm=False)
+    with get_conn(db_path) as conn:
+        tr2 = conn.execute(
+            select(trade_records).where(trade_records.c.post_id == "nodate_meta_1")
+        ).mappings().one()
+        assert tr2["expire_date"] == "2026-05-01"
+        assert tr2["residual_value_cny"] == orig_res
+        assert tr2["net_premium_cny"] == orig_prem
+
+
+
+
+
+
 

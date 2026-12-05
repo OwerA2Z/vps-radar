@@ -25,6 +25,7 @@ from sqlalchemy import (
     literal,
     select,
     text,
+    update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -38,6 +39,9 @@ ADVISORY_LOCK_INIT_DB = 742001
 ADVISORY_LOCK_ANALYTICS_REAL = 742010
 ADVISORY_LOCK_ANALYTICS_DEMO = 742011
 ADVISORY_LOCK_ADMIN = 742020
+ADVISORY_LOCK_NOTIFY = 742030
+ADVISORY_LOCK_LLM_USAGE = 742040
+ADVISORY_LOCK_DIGEST = 742050
 
 metadata = MetaData()
 
@@ -64,6 +68,7 @@ trade_records = Table(
     Column("post_id", String(120), primary_key=True),
     Column("creator", String(128), nullable=False),
     Column("direction", String(16), nullable=False, server_default="unknown"),
+    Column("trade_status", String(16), nullable=False, server_default="active"),
     Column("asset_type", String(16), nullable=False, server_default="unknown"),
     Column("vendor", String(64), nullable=False, server_default="Unknown"),
     Column("sku_key", String(128), nullable=False, server_default="unknown"),
@@ -93,6 +98,14 @@ idx_trade_demo_asset_dir_pub = Index(
     trade_records.c.is_demo,
     trade_records.c.asset_type,
     trade_records.c.direction,
+    trade_records.c.pub_date,
+)
+
+idx_trade_demo_asset_status_pub = Index(
+    "idx_trade_demo_asset_status_pub",
+    trade_records.c.is_demo,
+    trade_records.c.asset_type,
+    trade_records.c.trade_status,
     trade_records.c.pub_date,
 )
 
@@ -217,6 +230,66 @@ vendor_catalog = Table(
     Column("updated_at", String(64), nullable=False),
 )
 
+alert_deliveries = Table(
+    "alert_deliveries",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("alert_key", String(255), nullable=False),
+    Column("channel_id", String(64), nullable=False),
+    Column("channel_type", String(32), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("error_message", Text, nullable=True),
+    Column("attempt_count", Integer, nullable=False, server_default="0", default=0),
+    Column("next_retry_at", String(64), nullable=True),
+    Column("payload_json", Text, nullable=True),
+    Column("created_at", String(64), nullable=False),
+    Column("updated_at", String(64), nullable=True),
+    UniqueConstraint("alert_key", "channel_id", name="uq_alert_deliveries_key_channel"),
+    Index("ix_alert_deliveries_created_at", "created_at"),
+)
+
+llm_usage_daily = Table(
+    "llm_usage_daily",
+    metadata,
+    Column("day", String(10), primary_key=True),
+    Column("calls", Integer, nullable=False, server_default="0", default=0),
+    Column("success_calls", Integer, nullable=False, server_default="0", default=0),
+    Column("failed_calls", Integer, nullable=False, server_default="0", default=0),
+    Column("json_fallback_calls", Integer, nullable=False, server_default="0", default=0),
+    Column("quota_skipped", Integer, nullable=False, server_default="0", default=0),
+    Column("prompt_tokens", Integer, nullable=False, server_default="0", default=0),
+    Column("completion_tokens", Integer, nullable=False, server_default="0", default=0),
+    Column("total_tokens", Integer, nullable=False, server_default="0", default=0),
+    Column("total_latency_ms", Integer, nullable=False, server_default="0", default=0),
+    Column("updated_at", String(64), nullable=False),
+)
+
+market_digests = Table(
+    "market_digests",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("digest_key", String(120), nullable=False, unique=True),
+    Column("period_type", String(16), nullable=False),
+    Column("is_demo", Integer, nullable=False, server_default="0", default=0),
+    Column("period_start", String(64), nullable=False),
+    Column("period_end", String(64), nullable=False),
+    Column("title", Text, nullable=False),
+    Column("summary_md", Text, nullable=False),
+    Column("stats_json", Text, nullable=False, server_default="{}", default="{}"),
+    Column("source", String(16), nullable=False, server_default="rules", default="rules"),
+    Column("ai_model", String(128), nullable=True),
+    Column("status", String(16), nullable=False, server_default="ready", default="ready"),
+    Column("push_status", String(16), nullable=False, server_default="idle", default="idle"),
+    Column("content_version", Integer, nullable=False, server_default="1", default=1),
+    Column("push_attempt_count", Integer, nullable=False, server_default="0", default=0),
+    Column("push_generation", Integer, nullable=False, server_default="0", default=0),
+    Column("next_push_retry_at", String(64), nullable=True),
+    Column("pushed_at", String(64), nullable=True),
+    Column("created_at", String(64), nullable=False),
+    Column("updated_at", String(64), nullable=True),
+    Index("idx_digests_period_demo_created", "period_type", "is_demo", "created_at"),
+)
+
 _ENGINES_LOCK = threading.Lock()
 _ENGINES: dict[str, Engine] = {}
 _SQLITE_LOCKS_GUARD = threading.Lock()
@@ -284,6 +357,7 @@ def get_engine(db_path: Path | None = None, database_url: str | URL | None = Non
             engine = create_engine(
                 target,
                 future=True,
+                hide_parameters=True,
                 connect_args={"check_same_thread": False, "timeout": 30.0},
             )
 
@@ -299,6 +373,7 @@ def get_engine(db_path: Path | None = None, database_url: str | URL | None = Non
             engine = create_engine(
                 target,
                 future=True,
+                hide_parameters=True,
                 pool_size=10,
                 max_overflow=20,
                 pool_pre_ping=True,
@@ -436,6 +511,132 @@ def _seed_default_vendors_if_empty(conn: Connection) -> None:
     conn.execute(rev_init)
 
 
+MIGRATION_TRADE_STATUS_BACKFILLED_KEY = "migration_trade_status_backfilled"
+
+
+def _ensure_trade_records_columns(conn: Connection) -> bool:
+    """兼容已有旧表结构，幂等补齐 trade_records 增量列（SQLite / PostgreSQL 通用）；返回本次是否新增了 trade_status 列。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns("trade_records")}
+    if "trade_status" not in existing_cols:
+        conn.execute(text("ALTER TABLE trade_records ADD COLUMN trade_status VARCHAR(16) NOT NULL DEFAULT 'active'"))
+        return True
+    return False
+
+
+def _backfill_legacy_trade_status(
+    *,
+    db_path: Path | None = None,
+    database_url: str | URL | None = None,
+) -> None:
+    """
+    旧库升级补齐 trade_status 列后，一次性纯规则、无 LLM、无推送回填存量完结帖状态：
+    - 使用独立 ANALYTICS 写域锁（避免与 ADVISORY_LOCK_INIT_DB 产生锁序冲突）；
+    - 若有存量记录由 active 回填为 closed，自动按域重算分析表（collect_new_alerts=None，绝不触发推送）清理残留活跃价格预警；
+    - 完成后写入幂等标记 app_settings['migration_trade_status_backfilled']。
+    """
+    from app.analyzer import recompute_analytics
+    from app.parser import _detect_trade_status, strip_html
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_write_conn(
+        db_path=db_path,
+        database_url=database_url,
+        lock_id=ADVISORY_LOCK_ANALYTICS_REAL,
+        extra_lock_ids=(ADVISORY_LOCK_ANALYTICS_DEMO,),
+    ) as conn:
+        already = conn.execute(
+            select(app_settings.c.key).where(app_settings.c.key == MIGRATION_TRADE_STATUS_BACKFILLED_KEY)
+        ).first()
+        if already is not None:
+            return
+
+        rows = conn.execute(
+            select(
+                trade_records.c.post_id,
+                trade_records.c.is_demo,
+                raw_posts.c.title,
+                raw_posts.c.description,
+            )
+            .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+            .where(trade_records.c.trade_status == "active")
+        ).mappings().all()
+
+        closed_ids: list[str] = []
+        affected_domains: set[int] = set()
+        for r in rows:
+            title_str = str(r["title"] or "")
+            desc_str = strip_html(str(r["description"] or ""))
+            status, _reason = _detect_trade_status(title_str, desc_str)
+            if status == "closed":
+                closed_ids.append(str(r["post_id"]))
+                affected_domains.add(int(r["is_demo"]))
+
+        for i in range(0, len(closed_ids), 500):
+            chunk = closed_ids[i : i + 500]
+            conn.execute(
+                update(trade_records)
+                .where(trade_records.c.post_id.in_(chunk))
+                .values(trade_status="closed")
+            )
+
+        for domain in sorted(affected_domains):
+            recompute_analytics(conn, is_demo=domain, collect_new_alerts=None)
+
+        marker_stmt = (
+            dialect_insert(conn, app_settings)
+            .values(
+                key=MIGRATION_TRADE_STATUS_BACKFILLED_KEY,
+                value_json="true",
+                updated_at=now_iso,
+            )
+            .on_conflict_do_nothing(index_elements=["key"])
+        )
+        conn.execute(marker_stmt)
+        if closed_ids:
+            logger.info(
+                "旧库升级已完成 trade_status 存量回填：标记 %s 条完结帖并清理域 %s 残留活跃预警",
+                len(closed_ids),
+                sorted(affected_domains),
+            )
+
+
+def _ensure_alert_deliveries_columns(conn: Connection) -> None:
+    """兼容已有旧表结构，幂等补齐 alert_deliveries 增量列（SQLite / PostgreSQL 通用）。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns("alert_deliveries")}
+    migrations = [
+        ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_retry_at", "VARCHAR(64)"),
+        ("payload_json", "TEXT"),
+        ("updated_at", "VARCHAR(64)"),
+    ]
+    for col_name, col_ddl in migrations:
+        if col_name not in existing_cols:
+            conn.execute(text(f"ALTER TABLE alert_deliveries ADD COLUMN {col_name} {col_ddl}"))
+
+
+def _ensure_market_digests_columns(conn: Connection) -> None:
+    """兼容已有旧表结构，幂等补齐 market_digests 增量列（SQLite / PostgreSQL 通用）。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns("market_digests")}
+    migrations = [
+        ("status", "VARCHAR(16) NOT NULL DEFAULT 'ready'"),
+        ("push_status", "VARCHAR(16) NOT NULL DEFAULT 'idle'"),
+        ("updated_at", "VARCHAR(64)"),
+        ("content_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("push_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("push_generation", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_push_retry_at", "VARCHAR(64)"),
+    ]
+    for col_name, col_ddl in migrations:
+        if col_name not in existing_cols:
+            conn.execute(text(f"ALTER TABLE market_digests ADD COLUMN {col_name} {col_ddl}"))
+
+
 def init_db(
     db_path: Path | None = None,
     database_url: str | URL | None = None,
@@ -447,13 +648,18 @@ def init_db(
 
     for attempt in range(1, max_attempts + 1):
         try:
+            needs_trade_status_backfill = False
             with get_write_conn(
                 db_path=db_path,
                 database_url=database_url,
                 lock_id=ADVISORY_LOCK_INIT_DB,
             ) as conn:
                 metadata.create_all(bind=conn)
+                added_trade_status = _ensure_trade_records_columns(conn)
+                _ensure_alert_deliveries_columns(conn)
+                _ensure_market_digests_columns(conn)
                 idx_trade_demo_asset_dir_pub.create(bind=conn, checkfirst=True)
+                idx_trade_demo_asset_status_pub.create(bind=conn, checkfirst=True)
                 stmt = (
                     dialect_insert(conn, sync_meta)
                     .values(
@@ -468,6 +674,33 @@ def init_db(
                 )
                 conn.execute(stmt)
                 _seed_default_vendors_if_empty(conn)
+
+                has_marker = (
+                    conn.execute(
+                        select(app_settings.c.key).where(
+                            app_settings.c.key == MIGRATION_TRADE_STATUS_BACKFILLED_KEY
+                        )
+                    ).first()
+                    is not None
+                )
+                if not has_marker:
+                    existing_trades = int(
+                        conn.execute(select(func.count()).select_from(trade_records)).scalar_one()
+                    )
+                    if added_trade_status or existing_trades > 0:
+                        needs_trade_status_backfill = True
+                    else:
+                        conn.execute(
+                            dialect_insert(conn, app_settings)
+                            .values(
+                                key=MIGRATION_TRADE_STATUS_BACKFILLED_KEY,
+                                value_json="true",
+                                updated_at=datetime.now(timezone.utc).isoformat(),
+                            )
+                            .on_conflict_do_nothing(index_elements=["key"])
+                        )
+            if needs_trade_status_backfill:
+                _backfill_legacy_trade_status(db_path=db_path, database_url=database_url)
             return
         except Exception as exc:
             last_exc = exc

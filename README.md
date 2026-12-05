@@ -1,36 +1,48 @@
 # VPS Radar（VPS 行情雷达）
 
-面向 NodeSeek VPS 二手交易场景的行情监控、净溢价趋势分析与交易特征观测雷达。支持 **Docker + PostgreSQL 公开开放部署**（免登录查看）以及 **本地 SQLite 零配置运行**。
+面向 NodeSeek VPS 二手交易场景的行情监控、净溢价趋势分析、倒手特征观测与多通道实时推送雷达。支持 **Docker + PostgreSQL 公开开放部署**（免登录查看）以及 **本地 SQLite 零配置运行**。
 
 - **重点优先追踪商家**：**DMIT（大妈）**、**BandwagonHost（搬瓦工）**、**VMISS**
-- **兼容常见主机圈商家**：ClawCloud（爪云）、Neburst（奶爸）、GreenCloud（绿云）、WAWO、RackNerd、V.PS、Alice（支持在管理后台自定义扩展）
-- **数据来源**：仅使用 NodeSeek 官方公开 RSS（`https://rss.nodeseek.com/`），不触碰或绕过任何站点反爬/验证机制。
+- **兼容常见主机圈商家**：ClawCloud（爪云）、Neburst（奶爸）、GreenCloud（绿云）、WAWO、RackNerd、V.PS、Alice（均支持在管理后台动态扩展、停用、修改 SKU 匹配与负向排除规则）
+- **数据来源**：仅消费 NodeSeek 官方公开 RSS（`https://rss.nodeseek.com/`），支持条件请求（ETag / Last-Modified）与防陈旧水位覆写，不触碰或绕过任何站点反爬/验证机制。
+
+---
 
 ## 核心特性
 
-1. **总览 & 预警中心**：三大重点商家行情快捷卡、监控指标卡、自动生成的四类 Web 预警（同机低收高出 / 高频出货 / 高溢价偏离 / 低价漏油），支持按类型/级别/已读筛选与一键跳转。
-2. **VPS 价格趋势**：按商家与 SKU 查看 ECharts **Ask（挂单）vs Bid（求购）散点 + 按展示时区（默认北京时间 `Asia/Shanghai`）聚合的日中位数双折线**，支持「净溢价 / 一口总价」口径切换与原始交易记录回溯。
-3. **倒手特征雷达榜**：物化预计算四维可解释特征分（同机低收高出闭环、交易帖占比、近 30 天出货频次、相对同 SKU 溢价偏离度），零全表扫描秒开。
-4. **查人时间线**：搜索任意 NodeSeek 用户名，查看四维特征拆解、全站板块发帖成分环形图、同机低收高出记录与完整发帖时间轴。
-5. **管理后台（`/?tab=admin` 或页面顶部入口）**：
-   - **AI 提纯配置**：可视化配置 OpenAI 兼容 API（Base URL / Model / Key / 超时）并支持一键连通性测试；
-   - **厂家与机型词典**：支持新增/编辑/启停/删除商家及 SKU 匹配规则、一键合并或重置默认词典；
-   - **运维操作**：手动触发 RSS 同步、按最新词典对历史帖子执行重解析、演示数据加载/清空与跨进程持久化任务状态查询。
-   - **统一鉴权策略**：
-     - 只要配置了 `ADMIN_TOKEN`（无论 `PUBLIC_MODE=0` 还是 `1`），全部受保护管理接口（`/api/admin/*`、`/api/sync`、`/api/demo*`）均需提供 `X-Admin-Token` 或 `Authorization: Bearer <token>`；
-     - 未配置 `ADMIN_TOKEN` 时：`PUBLIC_MODE=1` 彻底关闭公网管理写接口（返回 403），`PUBLIC_MODE=0` 本地免登录直通；
-     - 例外：`GET /api/admin/auth/status` 为登录页所需的公开只读布尔状态探针（仅返回 `public_mode` / `admin_token_configured` / `authenticated`，绝不泄露任何密钥或配置值）。
-6. **公开开放模式（免登录）与工程化基线**：
-   - PostgreSQL 连接池 + 独立后台 RSS 采集 Worker（带心跳探活）+ 多 Worker FastAPI + 30s 只读 TTL 缓存；
-   - 访客的「关注用户/机型」与「预警已读状态」独立保存在各自浏览器 `localStorage`，互不干扰；
-   - 容器采用锁版本依赖（`npm ci` + `uv sync --frozen`）、非 root 用户运行，并通过 `GET /api/healthz` 与 `python -m app.worker --healthcheck` 分别提供 Web 与 Worker 健康探活。
+### 1. 七大前端视图（浅/深双主题 + 响应式移动端适配 + URL 路由双向同步）
+1. **总览 & 预警中心**：三大重点商家行情快捷卡、监控 KPI 卡、**行情日报/周报摘要卡**（支持历史期次查看与手动触发）、四类 Web 预警（同机低收高出 / 高频出货 / 高溢价偏离 / 低价漏油），支持按类型/级别/已读筛选、一键全读与快捷跳转。
+2. **VPS 价格趋势**：ECharts **Ask（挂单）vs Bid（求购）散点 + 按展示时区（默认 `Asia/Shanghai`）聚合的日中位数双折线**，支持 `7D / 30D / 90D / 全部` 时间窗、**`dataZoom` 缩放滑块**、**多 SKU 同屏对比**（最多 4 款机型叠加）、净溢价 / 一口总价口径切换以及「仅在明细中隐藏已完结」筛选，明细行支持一键带入残值计算器。
+3. **倒手特征雷达榜**：基于物化表预计算的四维可解释特征分（0–100），支持服务端分页、搜索、风险等级筛选与 5 种排序（特征分 / 闭环次数 / 近 30 天出货量 / 溢价偏离 / 最近活跃），支持公开模式本地关注列表限并发分批拉取。
+4. **查人时间线**：搜索任意 NodeSeek 用户名，查看四维特征拆解、全站板块发帖成分环形图、同机低收高出记录与完整发帖时间轴（清晰标识「已出 / 已收 / 已完结」状态）。
+5. **我的关注（含导入导出）**：统一管理关注的机型与用户；公开模式下独立持久化在浏览器 `localStorage`（v2 原子存储，无缝迁移 v1），支持 JSON 备份导出（超 256 KB 自动从最旧已读记录裁剪，保留最新已读）与安全校验导入（支持合并/覆盖模式、防原型污染）。
+6. **残值与溢价计算器**：支持 SKU 预设一键填入官方续费价与周期、动态对接后台自定义汇率与精确十进制 `ROUND_HALF_UP` 分币舍入（与后端解析器 100% 分毫不差）、严格日历日期校验、市场基准溢价评级（捡漏 / 合理 / 偏高），以及一键复制原生兼容后端往返解析的标准挂单文案（含过期明盘 `¥0 / ¥130 / ¥2026`）。
+7. **管理后台（`/?tab=admin` 或顶部入口，4 分段子导航）**：
+   - **基础配置与运维**：8 家 AI 一键预设（DeepSeek、智谱 BigModel、通义千问百炼、硅基流动、OpenAI、Gemini、OpenRouter、自定义/中转站）+ JSON Mode 自动降级策略 + 单轮/每日调用配额与近 7 日用量统计条 + 连通性测试；动态汇率与非 VPS 过滤词在线维护；行情日报/周报自动定时与手动生成/推送；RSS 同步、定向/全量历史重解析与演示数据管理。
+   - **推送通知与订阅**：支持 **Telegram / Bark / 飞书卡片 / 通用 Webhook** 四大推送通道配置与草稿连通性测试，支持自定义低价/折扣订阅规则、静默时段、每轮限流与溢出汇总、指数退避自动重试与投递审计日志。
+   - **厂家与机型词典**：在线增删改查商家与 SKU 正则规则（含线性安全正则校验）、一键合并或覆盖恢复默认词典。
+   - **解析质量与调试**：解析漏斗与精确 SKU 命中率看板、高频未命中词统计、异常样本一键「带入沙箱」、不写帖子库的在线规则/AI 试跑沙箱与一键定向重解析。
+
+### 2. 解析准确度与行情引擎升级
+- **动态词典注入 + JSON Mode + 配额熔断**：LLM 提纯动态注入当前启用词典（命中商家置顶，严格 `<= 2500` 字且不截断 `sku_key`）；自动适配 `json_object` 并在上游返回 400/422 时降级重试与进程内缓存；支持单轮配额（`ContextVar`）与每日配额（DB 原子预占，存储异常或库缺失时 fail-closed 熔断）。
+- **帖子生命周期与短窗去重**：精准识别 `active / closed`（支持多段「更新：…」独立切分取最新状态、全量完结与多台剩余库存守卫、否定与将来条件守卫），完结帖自动跳过/清理活跃价格预警并取消已排队重试推送；同用户 7 天内同具体 SKU 连续同向发帖自动去重（遇反向交易重置窗口）。
+- **滑动窗口 + IQR 去极值基准**：统一按域内最新有效 UTC 日期锚点与滑动窗口（默认 30 天，自动降级 90 天 / 全历史）+ IQR 去极值计算基准中位数，全链路安全差值窗口比较（免疫极小/坏日期溢出）。
+
+### 3. 安全基线与工程化保障
+- **出站 SSRF 防护与 TLS 池隔离**：AI 与推送出站共用 DNS 校验与 IP 绑定直连（保留原始 `Host` 与 TLS SNI，严格校验证书主机名、`follow_redirects=False`、`trust_env=False`、流式响应字节上限与 15 秒全链路总预算，覆盖 DNS、建连、响应头与读流，超预算准时返回超时并拦截晚到响应）；AI 连接池按目标隔离。
+- **凭据静态加密（可选）**：配置 `APP_SECRET_KEY` 后自动采用 Fernet 加密数据库中保存的 AI API Key 与推送通道密钥，支持 `APP_SECRET_KEY_PREVIOUS` 平滑密钥轮换。
+- **限流与反代头安全**：内置服务端滑动窗口限流（保护登录校验与高频公开查询）；Uvicorn 显式 `--no-proxy-headers`，仅由应用层在校验 `TRUST_PROXY_HEADERS=1` 且直连源命中 `TRUSTED_PROXY_IPS` 白名单时单次解析代理头，杜绝伪造绕过。
+- **统一鉴权策略**：
+  - 只要配置了 `ADMIN_TOKEN`（无论 `PUBLIC_MODE=0` 还是 `1`），全部管理接口（`/api/admin/*`、`/api/sync`、`/api/demo*`）均需 `X-Admin-Token` 或 `Authorization: Bearer <token>`；
+  - 未配置 `ADMIN_TOKEN` 时：`PUBLIC_MODE=1` 彻底关闭公网管理写接口（返回 403），`PUBLIC_MODE=0` 本地免登录直通；
+  - `GET /api/admin/auth/status` 为登录页公开只读布尔探针，绝不泄露任何密钥或配置值。
 
 ---
 
 ## 方式一：Docker Compose 公开部署（推荐）
 
 ```bash
-# 1. 复制配置模板并修改 POSTGRES_PASSWORD（可选设置 ADMIN_TOKEN / CORS_ALLOW_ORIGINS）
+# 1. 复制配置模板并修改 POSTGRES_PASSWORD（生产建议同时设置 ADMIN_TOKEN 与 APP_SECRET_KEY）
 cp .env.example .env
 
 # 2. 一键构建共享镜像并启动 PostgreSQL + 独立 RSS Worker + 多 Worker Web 服务
@@ -41,17 +53,17 @@ docker compose ps
 docker compose logs -f worker
 ```
 
-- **端口绑定**：默认仅绑定 `127.0.0.1:8000`（由 `WEB_BIND_HOST` / `WEB_PORT` 控制），避免直接将服务裸露到公网；推荐前置 Caddy（参考 [Caddyfile.example](Caddyfile.example)）或 Nginx 提供 HTTPS 与限流。
-- **数据库连接**：Compose 使用 `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` 独立参数，后端通过 `SQLAlchemy URL.create` 安全构造连接串，密码中包含 `@:/#%?` 等特殊字符不会解析异常。
+- **端口绑定**：默认仅绑定 `127.0.0.1:8000`（由 `WEB_BIND_HOST` / `WEB_PORT` 控制），推荐前置 Caddy（参考 [Caddyfile.example](Caddyfile.example)）或 Nginx 提供 HTTPS；若启用反代透传真实客户端 IP，请设置 `TRUST_PROXY_HEADERS=1` 并将反代网段加入 `TRUSTED_PROXY_IPS`。
+- **数据库连接**：Compose 使用 `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` 独立参数，后端通过 `SQLAlchemy URL.create` 安全构造连接串，密码支持 `@:/#%?` 等特殊字符。
 - **健康探活**：
-  - Web 服务：`GET /api/healthz` 执行轻量 `SELECT 1` 探活（正常返回 `200 {"status": "ok"}`，数据库不可用时返回结构化 `503`）；原有 `GET /api/health` 保留用于查看详细运行指标。
-  - Worker 服务：周期性原子更新心跳文件（`WORKER_HEARTBEAT_FILE`，默认 `/tmp/vps-radar-worker.heartbeat`），容器 `healthcheck` 调用 `python -m app.worker --healthcheck` 校验心跳未超时。
+  - Web 服务：`GET /api/healthz` 执行轻量 `SELECT 1` 探活（正常 `200 {"status": "ok"}`，数据库不可用返回 `503`）；`GET /api/health` 查看详细运行指标。
+  - Worker 服务：周期性原子更新心跳文件（`WORKER_HEARTBEAT_FILE`），容器 `healthcheck` 调用 `python -m app.worker --healthcheck` 校验心跳未超时。
 
 ---
 
 ## 方式二：本地单机开发 / 快速体验（SQLite）
 
-前置环境：`uv`（Python 3.12+）与 `Node.js`（v20+）。
+前置环境：`uv`（Python 3.12+）与 `Node.js`（22.12+）。
 
 ```bash
 cp .env.example .env
@@ -63,34 +75,51 @@ cp .env.example .env
 
 ---
 
-## 常用环境变量（`.env.example`）
+## 环境变量速查表（`.env.example`）
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `POSTGRES_HOST` | 本地留空（Docker 中为 `postgres`） | PostgreSQL 主机地址；与 `DATABASE_URL` 均留空时自动回退本地 SQLite |
-| `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` | `5432` / `radar` / `radar` | PostgreSQL 端口、库名与用户名（已有默认值，启用 `POSTGRES_HOST` 时生效） |
-| `POSTGRES_PASSWORD` | `change_me_strong_password`（示例占位） | PostgreSQL 密码（经 `URL.create` 安全编码，支持 `@:/#%?` 等特殊字符；生产部署务必修改） |
-| `WEB_BIND_HOST` / `WEB_PORT` / `WEB_WORKERS` | `127.0.0.1` / `8000` / `2` | Docker Web 容器宿主机绑定地址、端口与 Uvicorn worker 数 |
-| `PUBLIC_MODE` | Docker `1` / 本地 `0` | 公开模式开关（免登录开放查看，访客偏好存浏览器本地） |
-| `ADMIN_TOKEN` | 空 | 管理员令牌；配置后保护全部受保护管理接口与 `/?tab=admin` 后台 |
-| `DISPLAY_TIMEZONE` | `Asia/Shanghai` | 价格趋势按日聚合与正午点位所使用的展示时区（非法值自动安全回退北京时间） |
-| `LOG_LEVEL` | `INFO` | 服务端与 Worker 统一日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
-| `SYNC_INTERVAL_SECONDS` | `120` | RSS 定时同步间隔（秒） |
-| `WORKER_HEARTBEAT_FILE` | `/tmp/vps-radar-worker.heartbeat` | 独立 Worker 心跳文件路径 |
+| 分类 | 变量 | 默认值 | 说明 |
+|---|---|---|---|
+| 数据库 | `POSTGRES_HOST` | 本地留空（Docker 中为 `postgres`） | PostgreSQL 主机地址；与 `DATABASE_URL` 均留空时回退本地 SQLite |
+| 数据库 | `POSTGRES_PORT` / `POSTGRES_DB` / `POSTGRES_USER` | `5432` / `radar` / `radar` | PostgreSQL 端口、库名与用户名 |
+| 数据库 | `POSTGRES_PASSWORD` | `change_me_strong_password` | PostgreSQL 密码（`URL.create` 安全编码，生产务必修改） |
+| 数据库 | `DATABASE_URL` | 空（可选） | 显式数据库连接串，优先级高于 `POSTGRES_*` |
+| Web 服务 | `WEB_BIND_HOST` / `WEB_PORT` / `WEB_WORKERS` | `127.0.0.1` / `8000` / `2` | Docker Web 容器绑定地址、端口与 Uvicorn worker 数 |
+| 安全鉴权 | `PUBLIC_MODE` | Docker `1` / 本地 `0` | 公开模式开关（免登录开放查看，访客偏好存浏览器本地） |
+| 安全鉴权 | `ADMIN_TOKEN` | 空 | 管理员令牌；配置后保护全部受保护管理接口与 `/?tab=admin` 后台 |
+| 安全鉴权 | `APP_SECRET_KEY` / `APP_SECRET_KEY_PREVIOUS` | 空 | 可选 Fernet 静态加密主密钥与轮换期旧主密钥，用于加密库内 AI/推送凭据 |
+| 安全限流 | `CORS_ALLOW_ORIGINS` | `*` | 允许跨域来源白名单（逗号分隔） |
+| 安全限流 | `RATE_LIMIT_ENABLED` | `1` | 是否启用服务端滑动窗口限流 |
+| 安全限流 | `TRUST_PROXY_HEADERS` / `TRUSTED_PROXY_IPS` | `0` / `127.0.0.0/8,::1/128` | 是否由应用层信任反代 `X-Forwarded-For` / `X-Real-IP` 及可信反代 CIDR 白名单 |
+| 缓存与时区 | `API_CACHE_TTL_SECONDS` / `DISPLAY_TIMEZONE` | `30` / `Asia/Shanghai` | 只读接口有界 LRU+TTL 缓存秒数与趋势日聚合/简报期次展示时区 |
+| 采集调度 | `NODESEEK_RSS_URL` / `SYNC_INTERVAL_SECONDS` | `https://rss.nodeseek.com/` / `120` | 官方 RSS 地址与采集间隔（秒） |
+| 采集调度 | `ENABLE_SCHEDULER` / `WORKER_HEARTBEAT_FILE` | `1`（Docker web `0`） / `/tmp/vps-radar-worker.heartbeat` | 是否在 Web 进程内启调度器、独立 Worker 心跳文件路径 |
+| 日志 | `LOG_LEVEL` | `INFO` | 服务端与 Worker 统一日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
+| 行情与推送 | `MEDIAN_WINDOW_DAYS` / `NOTIFY_ALLOW_PRIVATE_URLS` | `30` / `0` | 基准中位数滑动窗口天数（7~365）；是否允许向内网/本机推送（防 SSRF 默认关） |
+| AI 提纯 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_TIMEOUT_SECONDS` | 空 / 空 / 空 / `15` | 可选环境变量级 OpenAI 兼容配置（后台数据库配置优先） |
+| 默认汇率 | `FX_USD_CNY` / `FX_CAD_CNY` / `FX_EUR_CNY` / `FX_HKD_CNY` / `FX_JPY_CNY` | `7.25` / `5.25` / `7.85` / `0.93` / `0.048` | 各币种对人民币默认汇率（管理后台可动态覆盖与重置） |
 
 ---
 
 ## 测试与构建
 
 ```bash
-# 后端单元测试（61 项，覆盖解析/净溢价/物化评分/时区聚合/管理后台与跨进程租约防重/探活/安全加固）
+# 后端全量单元测试（143 项，覆盖解析/生命周期/净溢价/物化评分/推送重试/简报/安全加密与限流/管理后台）
 cd backend && uv run pytest -v
 
-# 前端类型检查与按需拆包构建（React.lazy + ECharts 按需引入）
-cd frontend && npx tsc --noEmit && npm run build
+# 前端单元测试（Vitest：本地存储迁移与 256KB 裁剪 / 残值计算器精确舍入与文案 / 主题持久化）
+cd frontend && npm test
+
+# 前端类型检查与生产构建（tsc -b && vite build，React.lazy + ECharts 按需拆包）
+cd frontend && npm run build
 
 # 校验 Docker Compose 配置渲染
 docker compose --env-file .env.example config -q
 ```
 
-详细架构与算法说明见 [docs/solution/radar-mvp-design.md](docs/solution/radar-mvp-design.md)。
+---
+
+## 架构与设计文档
+
+- **当前完整系统架构（推荐阅读）**：[docs/solution/radar-v2-architecture.md](docs/solution/radar-v2-architecture.md)
+- **初版 MVP 核心算法设计**：[docs/solution/radar-mvp-design.md](docs/solution/radar-mvp-design.md)
+- **历史工程体检与核销记录**：[docs/analysis/project-audit.md](docs/analysis/project-audit.md)

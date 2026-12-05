@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -20,34 +21,66 @@ from sqlalchemy import and_, delete, desc, func, select, text
 from app.admin_store import (
     AdminConflictError,
     AdminNotFoundError,
+    AdminStorageError,
     AdminValidationError,
+    bump_watchlist_revision_in_conn,
     create_admin_vendor,
     delete_admin_vendor,
     finish_op,
+    get_digest_settings,
     get_effective_ai_config,
+    get_fx_settings_detail,
+    get_llm_usage_summary,
+    get_non_vps_keywords_detail,
     get_ops_status,
+    get_persisted_catalog_revision,
+    get_persisted_digest_revision,
+    get_persisted_watchlist_revision,
     get_public_ai_settings,
+    get_public_notify_settings,
     list_admin_vendors,
     renew_op_heartbeat,
     reset_default_vendors,
+    reset_fx_settings,
+    reset_non_vps_keywords,
     reset_ops_state,
     save_ai_settings,
+    save_digest_settings,
+    save_fx_settings,
+    save_non_vps_keywords,
+    save_notify_settings,
     test_ai_connection,
     try_acquire_op,
     update_admin_vendor,
 )
+from app.notifier import list_notify_logs, push_market_digest, test_notify_channel
 from app.analyzer import (
+    _escape_like,
     compute_trader_scores,
     get_overview,
+    get_parser_quality_report,
     get_sku_trend,
+    get_skus_compare,
     get_user_profile,
     list_skus,
+    list_traders,
     mark_alert_read,
     mark_all_alerts_read,
     query_alerts,
 )
 from app.cache import api_cache
 from app.collector import reparse_existing_posts, sync_rss_once
+from app.digest import (
+    generate_market_digest,
+    get_latest_market_digest,
+    get_market_digest_by_id,
+    list_market_digests,
+)
+from app.rate_limit import (
+    check_admin_auth_rate_limit,
+    rate_limit_dep,
+    record_admin_auth_failure,
+)
 from app.config import (
     FRONTEND_DIST_DIR,
     configure_logging,
@@ -61,16 +94,18 @@ from app.config import (
     is_scheduler_enabled,
 )
 from app.db import (
+    ADVISORY_LOCK_ADMIN,
     dialect_insert,
     dispose_all_engines,
     get_conn,
+    get_write_conn,
     init_db,
     mode_condition,
     raw_posts,
     sync_meta,
     watchlist,
 )
-from app.parser import close_llm_client, load_vendor_catalog
+from app.parser import close_llm_client, debug_parse_trade_post, load_vendor_catalog
 from app.seed import clear_demo_data, load_demo_data
 
 configure_logging()
@@ -79,6 +114,10 @@ PUBLIC_SYNC_ERROR_PLACEHOLDER = "最近一次同步失败，详情请查看服�
 INDEX_CACHE_CONTROL = "no-cache"
 ASSETS_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _OP_HEARTBEAT_RENEW_INTERVAL_SECONDS = 20.0
+
+_RL_PUBLIC_COMPARE = rate_limit_dep("public_compare", max_requests=120, window_seconds=60)
+_RL_PUBLIC_USER_SEARCH = rate_limit_dep("public_user_search", max_requests=120, window_seconds=60)
+_RL_PUBLIC_TRADERS = rate_limit_dep("public_traders", max_requests=120, window_seconds=60)
 
 
 def _begin_admin_op(op_name: Literal["sync", "reparse"], op_id: str | None = None) -> str:
@@ -163,6 +202,12 @@ class WatchlistCreateBody(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
+class WatchlistImportBody(BaseModel):
+    mode: Literal["merge", "replace"] = "merge"
+    skus: list[str] | None = None
+    users: list[str] | None = None
+
+
 class AISettingsUpdateBody(BaseModel):
     enabled: bool = True
     base_url: str = ""
@@ -170,6 +215,9 @@ class AISettingsUpdateBody(BaseModel):
     clear_api_key: bool = False
     model: str = ""
     timeout_seconds: float = 15.0
+    json_mode: Literal["auto", "on", "off"] = "auto"
+    max_calls_per_round: int = Field(default=20, ge=0, le=500)
+    max_calls_per_day: int = Field(default=200, ge=0, le=50000)
 
 
 class AITestBody(BaseModel):
@@ -177,6 +225,18 @@ class AITestBody(BaseModel):
     api_key: str | None = None
     model: str | None = None
     timeout_seconds: float | None = None
+
+
+class NotifySettingsUpdateBody(BaseModel):
+    enabled: bool = False
+    channels: dict[str, Any] = Field(default_factory=dict)
+    rules: dict[str, Any] = Field(default_factory=dict)
+
+
+class NotifyTestBody(BaseModel):
+    channel: str
+    config: dict[str, Any] | None = None
+    override_config: dict[str, Any] | None = None
 
 
 class AdminSkuBody(BaseModel):
@@ -217,6 +277,44 @@ class VendorResetDefaultsBody(BaseModel):
 class AdminReparseBody(BaseModel):
     allow_llm: bool = False
     is_demo: int = Field(default=0, ge=0, le=1)
+    scope: Literal["all", "unknown", "general", "low_confidence", "missing_price"] = "all"
+    days: int = Field(default=0, ge=0, le=3650)
+    vendor: str | None = Field(default=None, max_length=64)
+    limit: int = Field(default=0, ge=0, le=5000)
+
+
+class AdminParserTestBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=300)
+    description: str = Field(default="", max_length=10000)
+    category: str = Field(default="trade", max_length=64)
+    pub_date: str | None = Field(default=None, max_length=64)
+    allow_llm: bool = False
+
+
+class FxSettingsUpdateBody(BaseModel):
+    rates: dict[str, Any] = Field(default_factory=dict)
+
+
+class NonVpsKeywordsUpdateBody(BaseModel):
+    keywords: list[Any] = Field(default_factory=list)
+
+
+class DigestGenerateBody(BaseModel):
+    period_type: Literal["daily", "weekly"] = "daily"
+    mode: Literal["real", "demo"] | None = None
+    is_demo: int | None = Field(default=None, ge=0, le=1)
+    use_ai: bool = True
+    anchor: Literal["auto", "latest_data"] = "auto"
+
+
+class DigestSettingsUpdateBody(BaseModel):
+    auto_daily_enabled: bool = False
+    daily_hour: int = Field(default=21, ge=0, le=23)
+    auto_weekly_enabled: bool = False
+    weekly_weekday: int = Field(default=6, ge=0, le=6)
+    weekly_hour: int = Field(default=21, ge=0, le=23)
+    auto_use_ai: bool = True
+    auto_push: bool = False
 
 
 def _extract_admin_token(
@@ -238,20 +336,28 @@ def _tokens_match(provided: str, expected: str) -> bool:
 
 
 def _require_admin(
+    request: Request = None,  # type: ignore[assignment]
     x_admin_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> None:
     """
     统一管理员鉴权（适用于全部受保护管理与写接口：/api/admin/*、/api/sync、/api/demo*）：
-    - 若配置了 ADMIN_TOKEN（无论 PUBLIC_MODE=0 还是 1）：必须校验令牌，缺失或错误返回 401；
+    - 若配置了 ADMIN_TOKEN（无论 PUBLIC_MODE=0 还是 1）：先检查共享防爆破封锁，再校验令牌；
+      携带错误令牌（或访问 /api/admin/auth/verify 鉴权失败）计入统一失败桶并返回 401（超限返回 429 + Retry-After）；
     - 若未配置 ADMIN_TOKEN：
       * PUBLIC_MODE=1 → 禁止管理/写入，返回 403；
       * PUBLIC_MODE=0 → 本地免登录直通。
     """
     expected = get_admin_token()
     if expected:
+        if request is not None:
+            check_admin_auth_rate_limit(request)
         provided = _extract_admin_token(x_admin_token, authorization)
         if not _tokens_match(provided, expected):
+            if request is not None and (
+                provided or request.url.path == "/api/admin/auth/verify"
+            ):
+                record_admin_auth_failure(request)
             raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
         return
 
@@ -413,7 +519,8 @@ def api_health():
 def api_overview(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    cache_key = f"overview:{effective_mode}:{public}"
+    cat_rev = get_persisted_catalog_revision()
+    cache_key = f"overview:{effective_mode}:{public}:rev={cat_rev}"
 
     def _load() -> dict[str, Any]:
         llm_cfg = get_effective_ai_config()
@@ -489,6 +596,62 @@ def api_demo_clear() -> dict[str, Any]:
     return {"status": "ok", **stats}
 
 
+_CALCULATOR_BILLING_CYCLES = [
+    {"key": "monthly", "label": "月付", "days": 30},
+    {"key": "quarterly", "label": "季付", "days": 90},
+    {"key": "semi_annual", "label": "半年付", "days": 180},
+    {"key": "yearly", "label": "年付", "days": 365},
+    {"key": "biennial", "label": "两年付", "days": 730},
+    {"key": "triennial", "label": "三年付", "days": 1095},
+]
+
+
+@app.get("/api/calculator/meta")
+def api_calculator_meta() -> dict[str, Any]:
+    public = is_public_mode()
+    cat_rev = get_persisted_catalog_revision()
+    cache_key = f"calc_meta:{public}:rev={cat_rev}"
+
+    def _load() -> dict[str, Any]:
+        fx_detail = get_fx_settings_detail()
+        catalog = load_vendor_catalog(include_disabled=False)
+        vendors = sorted(
+            catalog.get("vendors", []),
+            key=lambda v: (int(v.get("priority", 2)), str(v.get("name") or "")),
+        )
+        sku_presets: list[dict[str, Any]] = []
+        for v in vendors:
+            vname = str(v.get("name") or "")
+            for s in v.get("skus", []):
+                sk = str(s.get("sku_key") or "").strip()
+                if not sk or sk == "unknown" or sk.endswith(":general"):
+                    continue
+                sku_presets.append(
+                    {
+                        "sku_key": sk,
+                        "vendor": vname,
+                        "label": str(s.get("label") or sk),
+                        "region": str(s.get("region") or ""),
+                        "default_renew_price": s.get("default_renew_price"),
+                        "default_renew_currency": s.get("default_renew_currency"),
+                        "default_billing_cycle": s.get("default_billing_cycle"),
+                    }
+                )
+        return {
+            "fx_rates": fx_detail["rates"],
+            "fx_source": fx_detail["source"],
+            "fx_updated_at": fx_detail["updated_at"],
+            "billing_cycles": list(_CALCULATOR_BILLING_CYCLES),
+            "sku_presets": sku_presets,
+        }
+
+    return api_cache.get_or_set(
+        cache_key,
+        _load,
+        cache_if=lambda d: d.get("fx_source") != "error",
+    )
+
+
 @app.get("/api/vendors")
 def api_vendors() -> dict[str, Any]:
     catalog = load_vendor_catalog(include_disabled=False)
@@ -511,20 +674,28 @@ def api_vendors() -> dict[str, Any]:
 
 @app.get("/api/admin/auth/status")
 def api_admin_auth_status(
+    request: Request,
     x_admin_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """
     登录页所需的公开只读布尔状态探针：
     仅返回 public_mode / admin_token_configured / authenticated 三个布尔标志，
-    绝不泄露任何令牌、AI 密钥、数据库或服务端敏感配置值。
+    绝不泄露任何令牌、AI 密钥、数据库或服务端敏感配置值；
+    当携带令牌验证且令牌错误时，与 _require_admin 共享同一防爆破失败限流桶。
     """
     public = is_public_mode()
     expected = get_admin_token()
     configured = bool(expected)
     if configured:
         provided = _extract_admin_token(x_admin_token, authorization)
-        authenticated = _tokens_match(provided, expected)
+        if provided:
+            check_admin_auth_rate_limit(request)
+            authenticated = _tokens_match(provided, expected)
+            if not authenticated:
+                record_admin_auth_failure(request)
+        else:
+            authenticated = False
     else:
         authenticated = not public
     return {
@@ -534,7 +705,10 @@ def api_admin_auth_status(
     }
 
 
-@app.post("/api/admin/auth/verify", dependencies=[Depends(_require_admin)])
+@app.post(
+    "/api/admin/auth/verify",
+    dependencies=[Depends(_require_admin)],
+)
 def api_admin_auth_verify() -> dict[str, Any]:
     return {"authenticated": True}
 
@@ -550,6 +724,8 @@ def api_admin_update_ai_settings(body: AISettingsUpdateBody) -> dict[str, Any]:
         return save_ai_settings(body.model_dump())
     except AdminValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/admin/settings/ai/test", dependencies=[Depends(_require_admin)])
@@ -559,6 +735,163 @@ async def api_admin_test_ai_settings(body: AITestBody | None = None) -> dict[str
         return await run_in_threadpool(test_ai_connection, payload)
     except AdminValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/ai/usage", dependencies=[Depends(_require_admin)])
+def api_admin_ai_usage(days: int = Query(7, ge=1, le=90)) -> dict[str, Any]:
+    return get_llm_usage_summary(days=days)
+
+
+@app.get("/api/admin/parser/quality", dependencies=[Depends(_require_admin)])
+def api_admin_parser_quality(
+    days: int = Query(30, ge=0, le=3650),
+    is_demo: int = Query(0, ge=0, le=1),
+    issue: Literal["all", "unknown", "general", "low_confidence", "missing_price"] = Query("all"),
+    limit: int = Query(30, ge=1, le=100),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        return get_parser_quality_report(
+            days=days,
+            is_demo=is_demo,
+            issue=issue,
+            limit=limit,
+            conn=conn,
+        )
+
+
+@app.post("/api/admin/parser/test", dependencies=[Depends(_require_admin)])
+async def api_admin_parser_test(body: AdminParserTestBody) -> dict[str, Any]:
+    title_clean = body.title.strip()
+    if not title_clean:
+        raise HTTPException(status_code=422, detail="title 不能为空白字符")
+    post_payload = {
+        "title": title_clean,
+        "description": body.description,
+        "category": body.category.strip() or "trade",
+        "pub_date": body.pub_date.strip() if body.pub_date else None,
+    }
+    return await run_in_threadpool(
+        debug_parse_trade_post,
+        post_payload,
+        allow_llm=body.allow_llm,
+    )
+
+
+@app.get("/api/admin/settings/notify", dependencies=[Depends(_require_admin)])
+def api_admin_get_notify_settings() -> dict[str, Any]:
+    return get_public_notify_settings()
+
+
+@app.put("/api/admin/settings/notify", dependencies=[Depends(_require_admin)])
+def api_admin_update_notify_settings(body: NotifySettingsUpdateBody) -> dict[str, Any]:
+    try:
+        return save_notify_settings(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/admin/settings/notify/test", dependencies=[Depends(_require_admin)])
+async def api_admin_test_notify_channel(body: NotifyTestBody) -> dict[str, Any]:
+    try:
+        override = body.config if body.config is not None else body.override_config
+        return await run_in_threadpool(test_notify_channel, body.channel, override)
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/settings/fx", dependencies=[Depends(_require_admin)])
+def api_admin_get_fx_settings() -> dict[str, Any]:
+    return get_fx_settings_detail()
+
+
+@app.put("/api/admin/settings/fx", dependencies=[Depends(_require_admin)])
+def api_admin_update_fx_settings(body: FxSettingsUpdateBody) -> dict[str, Any]:
+    try:
+        return save_fx_settings(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/admin/settings/fx/reset", dependencies=[Depends(_require_admin)])
+def api_admin_reset_fx_settings() -> dict[str, Any]:
+    try:
+        return reset_fx_settings()
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.get("/api/admin/settings/non-vps-keywords", dependencies=[Depends(_require_admin)])
+def api_admin_get_non_vps_keywords() -> dict[str, Any]:
+    return get_non_vps_keywords_detail()
+
+
+@app.put("/api/admin/settings/non-vps-keywords", dependencies=[Depends(_require_admin)])
+def api_admin_update_non_vps_keywords(body: NonVpsKeywordsUpdateBody) -> dict[str, Any]:
+    try:
+        return save_non_vps_keywords(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/admin/settings/non-vps-keywords/reset", dependencies=[Depends(_require_admin)])
+def api_admin_reset_non_vps_keywords() -> dict[str, Any]:
+    try:
+        return reset_non_vps_keywords()
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.get("/api/admin/notify/logs", dependencies=[Depends(_require_admin)])
+def api_admin_notify_logs(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    return {"items": list_notify_logs(limit=limit)}
+
+
+@app.get("/api/admin/settings/digest", dependencies=[Depends(_require_admin)])
+def api_admin_get_digest_settings() -> dict[str, Any]:
+    return get_digest_settings()
+
+
+@app.put("/api/admin/settings/digest", dependencies=[Depends(_require_admin)])
+def api_admin_update_digest_settings(body: DigestSettingsUpdateBody) -> dict[str, Any]:
+    try:
+        return save_digest_settings(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/digests/generate", dependencies=[Depends(_require_admin)])
+async def api_admin_generate_digest(body: DigestGenerateBody) -> dict[str, Any]:
+    if body.is_demo is not None:
+        target_demo = int(body.is_demo)
+    elif body.mode is not None:
+        target_demo = 1 if body.mode == "demo" else 0
+    else:
+        target_demo = 0
+    item = await run_in_threadpool(
+        generate_market_digest,
+        body.period_type,
+        is_demo=target_demo,
+        use_ai=body.use_ai,
+        anchor=body.anchor,
+    )
+    return {"item": item}
+
+
+@app.post("/api/admin/digests/{digest_id}/push", dependencies=[Depends(_require_admin)])
+async def api_admin_push_digest(digest_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        digest = get_market_digest_by_id(conn, digest_id)
+    if digest is None:
+        raise HTTPException(status_code=404, detail="未找到指定行情简报")
+    return await run_in_threadpool(push_market_digest, digest, respect_quiet_hours=False)
 
 
 @app.get("/api/admin/vendors", dependencies=[Depends(_require_admin)])
@@ -624,21 +957,38 @@ async def api_admin_reparse(
 ) -> dict[str, Any]:
     allow_llm = body.allow_llm if body is not None else False
     is_demo = body.is_demo if body is not None else 0
+    scope = body.scope if body is not None else "all"
+    days = body.days if body is not None else 0
+    vendor = (body.vendor.strip() or None) if (body is not None and body.vendor is not None) else None
+    limit = body.limit if body is not None else 0
+
     op_id = await run_in_threadpool(_begin_admin_op, "reparse", x_operation_id)
     hb_stop, hb_thread = _start_op_heartbeat_renewer("reparse", op_id)
     op_status: Literal["ok", "error"] = "error"
     op_message = "历史重解析失败"
     op_result: dict[str, Any] | None = None
     try:
-        if _supports_op_guard(reparse_existing_posts):
-            stats = await run_in_threadpool(
-                reparse_existing_posts,
-                is_demo=is_demo,
-                allow_llm=allow_llm,
-                op_guard=("reparse", op_id),
+        candidate_kwargs: dict[str, Any] = {
+            "is_demo": is_demo,
+            "allow_llm": allow_llm,
+            "op_guard": ("reparse", op_id),
+            "scope": scope,
+            "days": days,
+            "vendor": vendor,
+            "limit": limit,
+        }
+        try:
+            sig = inspect.signature(reparse_existing_posts)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            call_kwargs = (
+                candidate_kwargs
+                if has_var_kw
+                else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
             )
-        else:
-            stats = await run_in_threadpool(reparse_existing_posts, is_demo=is_demo, allow_llm=allow_llm)
+        except (TypeError, ValueError):
+            call_kwargs = {"is_demo": is_demo, "allow_llm": allow_llm}
+
+        stats = await run_in_threadpool(reparse_existing_posts, **call_kwargs)
         if not stats.get("lease_lost"):
             api_cache.clear()
         payload = {"status": "ok", "op_id": op_id, **stats}
@@ -656,6 +1006,10 @@ async def api_admin_reparse(
             )
         op_result = dict(payload)
         return payload
+    except AdminValidationError as exc:
+        op_status = "error"
+        op_message = f"重解析参数校验失败：{exc}"
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         op_status = "error"
         op_message = "历史重解析异常，请查看服务端日志" if is_public_mode() else f"历史重解析异常：{exc}"
@@ -681,7 +1035,9 @@ def api_skus(
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
     vendor_clean = vendor.strip() if vendor else None
-    cache_key = f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}"
+    cat_rev = get_persisted_catalog_revision()
+    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    cache_key = f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:cr={cat_rev}:wr={wl_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -689,6 +1045,86 @@ def api_skus(
         return {"items": items}
 
     return api_cache.get_or_set(cache_key, _load, cache_if=lambda data: bool(data.get("items")))
+
+
+_COMPARE_SKU_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_WATCHLIST_FORBIDDEN_CHARS = set("<>\"'")
+
+
+def _contains_forbidden_text(val: str, *, forbid_html_quotes: bool = False) -> bool:
+    if "\x00" in val:
+        return True
+    for ch in val:
+        code = ord(ch)
+        if code < 32 or code == 127 or (0xD800 <= code <= 0xDFFF):
+            return True
+        if forbid_html_quotes and ch in _WATCHLIST_FORBIDDEN_CHARS:
+            return True
+    return False
+
+
+@app.get("/api/skus/compare", dependencies=[Depends(_RL_PUBLIC_COMPARE)])
+def api_skus_compare(
+    skus: str = Query(..., min_length=1, max_length=600),
+    mode: str = Query("all", pattern="^(all|real|demo)$"),
+    metric: str = Query("net_premium", pattern="^(net_premium|ask_price)$"),
+    days: int = Query(90, ge=0, le=3650),
+) -> dict[str, Any]:
+    sku_list: list[str] = []
+    seen: set[str] = set()
+    for part in skus.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 128 or _contains_forbidden_text(cleaned, forbid_html_quotes=True):
+            raise HTTPException(status_code=422, detail="skus 包含非法或超长的 sku_key")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            sku_list.append(cleaned)
+
+    if len(sku_list) < 2 or len(sku_list) > 4:
+        raise HTTPException(status_code=422, detail="skus 需包含 2~4 个去重后的有效 SKU")
+
+    public = is_public_mode()
+    effective_mode = "real" if public and mode == "all" else mode
+    tz_name = get_display_timezone_name(get_display_timezone())
+    skus_sorted = sorted(sku_list)
+    wl_rev = 0 if public else get_persisted_watchlist_revision()
+
+    def _load() -> dict[str, Any]:
+        with get_conn() as conn:
+            return get_skus_compare(
+                conn,
+                sku_keys=skus_sorted,
+                mode=effective_mode,
+                metric=metric,
+                days=days,
+                public_mode=public,
+            )
+
+    if days in (0, 7, 30, 90):
+        cache_key = (
+            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:{tz_name}:wr={wl_rev}"
+        )
+        cached = api_cache.get_or_set(
+            cache_key,
+            _load,
+            cache_if=lambda data: (
+                len(data.get("series") or []) >= 2
+                and all(int(s.get("total_count", 0)) > 0 for s in (data.get("series") or []))
+            ),
+        )
+    else:
+        cached = _load()
+
+    by_key = {str(s["sku_key"]): s for s in cached.get("series", [])}
+    ordered_series = [by_key[sk] for sk in sku_list if sk in by_key]
+    return {
+        "metric": cached["metric"],
+        "days": cached["days"],
+        "timezone": cached["timezone"],
+        "series": ordered_series,
+    }
 
 
 @app.get("/api/skus/{sku_key:path}/trend")
@@ -702,7 +1138,8 @@ def api_sku_trend(
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
     tz_name = get_display_timezone_name(get_display_timezone())
-    cache_key = f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:{tz_name}"
+    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    cache_key = f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:{tz_name}:wr={wl_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -723,35 +1160,124 @@ def api_sku_trend(
     )
 
 
-@app.get("/api/traders")
+@app.get("/api/traders", dependencies=[Depends(_RL_PUBLIC_TRADERS)])
 def api_traders(
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     only_watched: bool = Query(False),
     q: str = Query("", max_length=120),
+    risk_level: str = Query("all", pattern="^(all|high|medium|low)$"),
+    sort: str = Query("score_desc", pattern="^(score_desc|flip_desc|sells_desc|premium_desc|active_desc)$"),
+    creator: list[str] | None = Query(None),
+    creators: str | None = Query(None, max_length=4000),
+    page: int | None = Query(None, ge=1, le=500),
+    page_size: int | None = Query(None, ge=1, le=200),
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    # 公开模式不在服务端按全局 watchlist 过滤，由前端 localStorage 过滤
     server_only_watched = only_watched and not public
-    cache_key = f"traders:{effective_mode}:{server_only_watched}:{public}"
 
-    def _load() -> list[dict[str, Any]]:
+    creator_list: list[str] | None = None
+    if creator is not None or creators is not None:
+        parsed_creators: list[str] = []
+        seen_c: set[str] = set()
+        if creator is not None:
+            for raw_item in creator:
+                cleaned = raw_item.strip()
+                if not cleaned:
+                    continue
+                if len(cleaned) > 128:
+                    raise HTTPException(status_code=422, detail="creator 包含超长用户名")
+                if cleaned not in seen_c:
+                    seen_c.add(cleaned)
+                    parsed_creators.append(cleaned)
+        if creators is not None:
+            for part in creators.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if len(cleaned) > 128:
+                    raise HTTPException(status_code=422, detail="creators 包含超长用户名")
+                if cleaned not in seen_c:
+                    seen_c.add(cleaned)
+                    parsed_creators.append(cleaned)
+        if len(parsed_creators) > 200:
+            raise HTTPException(status_code=422, detail="creator / creators 最多允许传入 200 个用户名")
+        creator_list = parsed_creators
+
+    q_clean = q.strip()
+    wl_rev = 0 if public else get_persisted_watchlist_revision()
+
+    def _load() -> dict[str, Any]:
         with get_conn() as conn:
-            return compute_trader_scores(
+            return list_traders(
                 conn,
                 mode=effective_mode,
                 only_watched=server_only_watched,
                 public_mode=public,
+                q=q_clean,
+                risk_level=risk_level,
+                sort=sort,
+                creators=creator_list,
+                page=page,
+                page_size=page_size,
             )
 
-    items = api_cache.get_or_set(cache_key, _load)
-    q_clean = q.strip().lower()
-    if q_clean:
-        items = [it for it in items if q_clean in it["creator"].lower()]
-    return {"items": items}
+    use_cache = (
+        creator_list is None
+        and q_clean == ""
+        and (page is None or page <= 3)
+        and (page_size is None or page_size in (20, 30, 50))
+    )
+    if not use_cache:
+        return _load()
+
+    cache_key = (
+        f"traders:{effective_mode}:{server_only_watched}:{risk_level}:{sort}:"
+        f"p={page}:ps={page_size}:{public}:wr={wl_rev}"
+    )
+    return api_cache.get_or_set(cache_key, _load)
 
 
-@app.get("/api/users/search")
+@app.get("/api/digests/latest")
+def api_digests_latest(
+    period: str = Query("daily", pattern="^(daily|weekly)$"),
+    mode: str = Query("all", pattern="^(all|real|demo)$"),
+) -> dict[str, Any]:
+    public = is_public_mode()
+    effective_mode = "real" if public and mode == "all" else mode
+    d_rev = get_persisted_digest_revision()
+    cache_key = f"digests:latest:{period}:{effective_mode}:{public}:dr={d_rev}"
+
+    def _load() -> dict[str, Any]:
+        with get_conn() as conn:
+            item = get_latest_market_digest(conn, period=period, mode=effective_mode)
+        return {"item": item}
+
+    return api_cache.get_or_set(cache_key, _load, cache_if=lambda d: d.get("item") is not None)
+
+
+@app.get("/api/digests")
+def api_digests_list(
+    period: str = Query("all", pattern="^(all|daily|weekly)$"),
+    mode: str = Query("all", pattern="^(all|real|demo)$"),
+    limit: int = Query(10, ge=1, le=50),
+) -> dict[str, Any]:
+    public = is_public_mode()
+    effective_mode = "real" if public and mode == "all" else mode
+    d_rev = get_persisted_digest_revision()
+
+    def _load() -> dict[str, Any]:
+        with get_conn() as conn:
+            items = list_market_digests(conn, period=period, mode=effective_mode, limit=limit)
+        return {"items": items}
+
+    if limit not in (10, 20):
+        return _load()
+    cache_key = f"digests:list:{period}:{effective_mode}:{limit}:{public}:dr={d_rev}"
+    return api_cache.get_or_set(cache_key, _load, cache_if=lambda d: bool(d.get("items")))
+
+
+@app.get("/api/users/search", dependencies=[Depends(_RL_PUBLIC_USER_SEARCH)])
 def api_users_search(
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     q: str = Query("", max_length=120),
@@ -761,7 +1287,8 @@ def api_users_search(
     conditions = [mode_condition(effective_mode, raw_posts.c.is_demo)]
     q_clean = q.strip()
     if q_clean:
-        conditions.append(raw_posts.c.creator.ilike(f"%{q_clean}%"))
+        escaped_q = _escape_like(q_clean)
+        conditions.append(raw_posts.c.creator.ilike(f"%{escaped_q}%", escape="\\"))
 
     with get_conn() as conn:
         rows = conn.execute(
@@ -795,7 +1322,8 @@ def api_user_profile(
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    cache_key = f"user:{creator}:{effective_mode}:{public}"
+    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    cache_key = f"user:{creator}:{effective_mode}:{public}:wr={wl_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -876,7 +1404,7 @@ def api_watchlist_list() -> dict[str, Any]:
 def api_watchlist_add(body: WatchlistCreateBody) -> dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     val = body.target_value.strip()
-    with get_conn() as conn:
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
         stmt = dialect_insert(conn, watchlist).values(
             target_type=body.target_type,
             target_value=val,
@@ -888,6 +1416,7 @@ def api_watchlist_add(body: WatchlistCreateBody) -> dict[str, Any]:
             set_={"note": stmt.excluded.note},
         )
         conn.execute(stmt)
+        bump_watchlist_revision_in_conn(conn, now_iso)
         row = conn.execute(
             select(watchlist).where(
                 and_(watchlist.c.target_type == body.target_type, watchlist.c.target_value == val)
@@ -897,13 +1426,88 @@ def api_watchlist_add(body: WatchlistCreateBody) -> dict[str, Any]:
     return {"status": "ok", "item": dict(row) if row else None}
 
 
+@app.post("/api/watchlist/import", dependencies=[Depends(require_local_state_write)])
+def api_watchlist_import(body: WatchlistImportBody) -> dict[str, Any]:
+    if body.mode == "replace" and (body.skus is None or body.users is None):
+        raise HTTPException(
+            status_code=422,
+            detail="覆盖导入（replace）模式必须显式提供 skus 和 users 字段（如需清空请显式传 []）",
+        )
+
+    skus_in = body.skus if body.skus is not None else []
+    users_in = body.users if body.users is not None else []
+
+    if len(skus_in) > 200:
+        raise HTTPException(status_code=422, detail="skus 最多允许导入 200 项")
+    if len(users_in) > 200:
+        raise HTTPException(status_code=422, detail="users 最多允许导入 200 项")
+
+    clean_skus: list[str] = []
+    seen_skus: set[str] = set()
+    for idx, raw in enumerate(skus_in):
+        if _contains_forbidden_text(raw, forbid_html_quotes=True):
+            raise HTTPException(status_code=422, detail=f"skus[{idx}] 包含非法字符")
+        val = raw.strip()
+        if not val or len(val) > 120:
+            raise HTTPException(status_code=422, detail=f"skus[{idx}] 长度须在 1~120 之间")
+        if not _COMPARE_SKU_KEY_RE.fullmatch(val):
+            raise HTTPException(status_code=422, detail=f"skus[{idx}] 仅允许字母、数字及 . _ : - 字符")
+        if val not in seen_skus:
+            seen_skus.add(val)
+            clean_skus.append(val)
+
+    clean_users: list[str] = []
+    seen_users: set[str] = set()
+    for idx, raw in enumerate(users_in):
+        if _contains_forbidden_text(raw, forbid_html_quotes=True):
+            raise HTTPException(status_code=422, detail=f"users[{idx}] 包含非法字符")
+        val = raw.strip()
+        if not val or len(val) > 120:
+            raise HTTPException(status_code=422, detail=f"users[{idx}] 长度须在 1~120 之间")
+        if val not in seen_users:
+            seen_users.add(val)
+            clean_users.append(val)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    to_insert = [
+        {"target_type": "sku", "target_value": sk, "note": "", "created_at": now_iso}
+        for sk in clean_skus
+    ] + [
+        {"target_type": "user", "target_value": u, "note": "", "created_at": now_iso}
+        for u in clean_users
+    ]
+
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
+        if body.mode == "replace":
+            conn.execute(delete(watchlist))
+        if to_insert:
+            for i in range(0, len(to_insert), 100):
+                chunk = to_insert[i : i + 100]
+                stmt = (
+                    dialect_insert(conn, watchlist)
+                    .values(chunk)
+                    .on_conflict_do_nothing(index_elements=["target_type", "target_value"])
+                )
+                conn.execute(stmt)
+        bump_watchlist_revision_in_conn(conn, now_iso)
+        rows = conn.execute(select(watchlist).order_by(desc(watchlist.c.created_at))).mappings().all()
+
+    api_cache.clear()
+    return {
+        "items": [dict(r) for r in rows],
+        "storage": "server",
+        "imported_skus": len(clean_skus),
+        "imported_users": len(clean_users),
+    }
+
+
 @app.delete("/api/watchlist", dependencies=[Depends(require_local_state_write)])
 def api_watchlist_delete(
     target_type: str | None = Query(None, pattern="^(user|sku)$"),
     target_value: str | None = Query(None),
     item_id: int | None = Query(None, alias="id"),
 ) -> dict[str, Any]:
-    with get_conn() as conn:
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
         if item_id is not None:
             res = conn.execute(delete(watchlist).where(watchlist.c.id == item_id))
         elif target_type and target_value:
@@ -917,6 +1521,7 @@ def api_watchlist_delete(
             )
         else:
             raise HTTPException(status_code=400, detail="请提供 id 或 target_type + target_value")
+        bump_watchlist_revision_in_conn(conn)
     api_cache.clear()
     return {"status": "ok", "deleted": int(res.rowcount or 0)}
 

@@ -242,6 +242,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while not _STOP:
             ok, _ = run_sync_iteration()
+            try:
+                from app.digest import maybe_run_scheduled_digests
+
+                maybe_run_scheduled_digests()
+            except Exception:
+                logger.warning("Worker 定时行情简报检查异常（已隔离，不影响心跳）", exc_info=True)
             _safe_write_heartbeat(heartbeat_path)
             if ok:
                 consecutive_failures = 0

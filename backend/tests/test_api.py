@@ -599,3 +599,454 @@ def test_healthz_and_health_db_failure_returns_structured_503(tmp_path, monkeypa
         assert "supersecret" not in r_h_err.text
 
 
+def test_skus_and_trend_api_expose_baseline_metadata_with_days_param(tmp_path, monkeypatch):
+    db_path = tmp_path / "trend_baseline_api.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "b1",
+                    "creator": "s1",
+                    "category": "trade",
+                    "pub_date": "2026-05-01T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价100出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-b1-1",
+                },
+                {
+                    "post_id": "b2",
+                    "creator": "s2",
+                    "category": "trade",
+                    "pub_date": "2026-05-10T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价110出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-b2-1",
+                },
+                {
+                    "post_id": "b3",
+                    "creator": "s3",
+                    "category": "trade",
+                    "pub_date": "2026-05-15T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价120出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-b3-1",
+                },
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    with TestClient(app) as client:
+        skus = client.get("/api/skus?mode=real").json()["items"]
+        dmit = next(s for s in skus if s["sku_key"] == "dmit:lax-eb-wee")
+        assert dmit["baseline_window_days"] == 30
+        assert dmit["baseline_sample_count"] == 3
+        assert dmit["outliers_removed"] == 0
+
+        # 即使图表选择 days=7，baseline_median_cny 仍反映完整 30D 基准
+        t7 = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=real&metric=net_premium&days=7").json()
+        assert len(t7["ask_points"]) == 2
+        assert t7["sku"]["baseline_median_cny"] == 110.0
+        assert t7["sku"]["baseline_window_days"] == 30
+        assert t7["sku"]["baseline_sample_count"] == 3
+
+
+def test_skus_compare_route_validation_cache_and_alignment(tmp_path, monkeypatch):
+    db_path = tmp_path / "compare_test.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "60")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "c1",
+                    "creator": "u1",
+                    "category": "trade",
+                    "pub_date": "2026-06-01T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价100出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-c1-1",
+                },
+                {
+                    "post_id": "c2",
+                    "creator": "u2",
+                    "category": "trade",
+                    "pub_date": "2026-06-05T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价140出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-c2-1",
+                },
+                {
+                    "post_id": "c3",
+                    "creator": "u3",
+                    "category": "trade",
+                    "pub_date": "2026-06-05T12:00:00+00:00",
+                    "title": "【出】搬瓦工 BiggerBox Pro 溢价90出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-c3-1",
+                },
+                {
+                    "post_id": "c4",
+                    "creator": "u4",
+                    "category": "trade",
+                    "pub_date": "2026-06-06T12:00:00+00:00",
+                    "title": "【收】搬瓦工 BiggerBox Pro 溢价70收",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-c4-1",
+                },
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    with TestClient(app) as client:
+        # 1. 路由冲突验证：/api/skus/compare 与 /api/skus/{sku_key:path}/trend 均正常命中各自路由
+        r_single = client.get("/api/skus/dmit:lax-eb-wee/trend", params={"mode": "real"})
+        assert r_single.status_code == 200
+        assert r_single.json()["sku"]["sku_key"] == "dmit:lax-eb-wee"
+
+        # 2. 数量边界校验（1 个、重复去重剩 1 个、5 个均返回 422）
+        assert client.get("/api/skus/compare", params={"skus": "dmit:lax-eb-wee"}).status_code == 422
+        assert client.get("/api/skus/compare", params={"skus": "dmit:lax-eb-wee,dmit:lax-eb-wee"}).status_code == 422
+        assert (
+            client.get(
+                "/api/skus/compare",
+                params={"skus": "a:1,a:2,a:3,a:4,a:5"},
+            ).status_code
+            == 422
+        )
+
+        # 3. 排序去重缓存复用且保持请求返回顺序
+        api_cache.clear()
+        r_cmp1 = client.get(
+            "/api/skus/compare",
+            params={"skus": "dmit:lax-eb-wee,bwh:biggerbox-pro", "mode": "real", "days": 30},
+        )
+        assert r_cmp1.status_code == 200
+        d1 = r_cmp1.json()
+        assert [s["sku_key"] for s in d1["series"]] == ["dmit:lax-eb-wee", "bwh:biggerbox-pro"]
+        assert d1["series"][0]["ask_median"] == 120.0
+        assert d1["series"][0]["delta_cny"] == 40.0
+        assert d1["series"][1]["ask_median"] == 90.0
+        assert d1["series"][1]["bid_median"] == 70.0
+        assert len(api_cache) == 1
+
+        # 调换顺序命中同一缓存键，且返回顺序按请求顺序重排
+        r_cmp2 = client.get(
+            "/api/skus/compare",
+            params={"skus": "bwh:biggerbox-pro,dmit:lax-eb-wee", "mode": "real", "days": 30},
+        )
+        assert r_cmp2.status_code == 200
+        assert [s["sku_key"] for s in r_cmp2.json()["series"]] == ["bwh:biggerbox-pro", "dmit:lax-eb-wee"]
+        assert len(api_cache) == 1
+
+        # 4. 含不存在 SKU 的混合组合 & 非常规 days=17 均不污染缓存（P1-2）
+        r_partial = client.get(
+            "/api/skus/compare",
+            params={"skus": "dmit:lax-eb-wee,fake:missing-one", "mode": "real", "days": 30},
+        )
+        assert r_partial.status_code == 200
+        assert len(api_cache) == 1
+
+        r_odd_days = client.get(
+            "/api/skus/compare",
+            params={"skus": "dmit:lax-eb-wee,bwh:biggerbox-pro", "mode": "real", "days": 17},
+        )
+        assert r_odd_days.status_code == 200
+        assert len(api_cache) == 1
+
+        r_empty = client.get(
+            "/api/skus/compare",
+            params={"skus": "fake:one,fake:two", "mode": "real"},
+        )
+        assert r_empty.status_code == 200
+        assert len(api_cache) == 1
+
+
+def test_overview_dynamic_featured_vendors_priority_and_empty_catalog(tmp_path, monkeypatch):
+    from sqlalchemy import delete as sa_delete
+    from app.db import vendor_catalog
+    from app.admin_store import invalidate_vendor_catalog_cache
+
+    db_path = tmp_path / "featured_vendors.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    with TestClient(app) as client:
+        # 默认 priority=1 商家包含 DMIT / BandwagonHost / VMISS
+        ov0 = client.get("/api/overview?mode=real").json()
+        names0 = [v["vendor"] for v in ov0["featured_vendors"]]
+        assert {"DMIT", "BandwagonHost", "VMISS"}.issubset(set(names0))
+        assert len(names0) <= 6
+
+        # 停用 DMIT 并将一个新自定义厂家设为 priority=1
+        vendors = client.get("/api/admin/vendors").json()["vendors"]
+        dmit_cfg = next(v for v in vendors if v["vendor_id"] == "dmit")
+        r_dis = client.put(
+            "/api/admin/vendors/dmit",
+            json={
+                "name": dmit_cfg["name"],
+                "display_name": dmit_cfg["display_name"],
+                "priority": 1,
+                "enabled": False,
+                "aliases": dmit_cfg["aliases"],
+                "skus": dmit_cfg["skus"],
+            },
+        )
+        assert r_dis.status_code == 200
+
+        r_new = client.post(
+            "/api/admin/vendors",
+            json={
+                "vendor_id": "customstar",
+                "name": "CustomStar",
+                "display_name": "CustomStar 重点云",
+                "priority": 1,
+                "enabled": True,
+                "aliases": ["customstar"],
+                "skus": [],
+            },
+        )
+        assert r_new.status_code == 200
+
+        ov1 = client.get("/api/overview?mode=real").json()
+        names1 = [v["vendor"] for v in ov1["featured_vendors"]]
+        assert "DMIT" not in names1
+        assert "CustomStar" in names1
+
+        # 清空全部商家时不得报错，且返回空 featured_vendors
+        with get_conn(db_path) as conn:
+            conn.execute(sa_delete(vendor_catalog))
+        invalidate_vendor_catalog_cache()
+        api_cache.clear()
+        ov_empty = client.get("/api/overview?mode=real").json()
+        assert ov_empty["featured_vendors"] == []
+
+
+def test_calculator_meta_and_watchlist_import(tmp_path, monkeypatch):
+    db_path = tmp_path / "calc_watch.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    with TestClient(app) as client:
+        # 1. GET /api/calculator/meta 公开免鉴权返回汇率、6 档周期与启用目录 sku_presets
+        r_meta = client.get("/api/calculator/meta")
+        assert r_meta.status_code == 200
+        meta = r_meta.json()
+        assert meta["fx_rates"]["CNY"] == 1.0
+        assert meta["fx_rates"]["USD"] > 0
+        assert len(meta["billing_cycles"]) == 6
+        assert any(p["sku_key"] == "dmit:lax-eb-wee" for p in meta["sku_presets"])
+
+        # 2. POST /api/watchlist/import 本地模式 merge（幂等去重）
+        r_imp1 = client.post(
+            "/api/watchlist/import",
+            json={
+                "mode": "merge",
+                "skus": ["dmit:lax-eb-wee", "dmit:lax-eb-wee", "bwh:biggerbox-pro"],
+                "users": ["alice", "alice", "bob"],
+            },
+        )
+        assert r_imp1.status_code == 200
+        d_imp1 = r_imp1.json()
+        assert d_imp1["storage"] == "server"
+        assert d_imp1["imported_skus"] == 2
+        assert d_imp1["imported_users"] == 2
+        assert len(d_imp1["items"]) == 4
+
+        # 3. replace 模式覆盖替换旧列表
+        r_imp2 = client.post(
+            "/api/watchlist/import",
+            json={
+                "mode": "replace",
+                "skus": ["vmiss:la-9929"],
+                "users": ["charlie"],
+            },
+        )
+        assert r_imp2.status_code == 200
+        items2 = r_imp2.json()["items"]
+        assert {(i["target_type"], i["target_value"]) for i in items2} == {
+            ("sku", "vmiss:la-9929"),
+            ("user", "charlie"),
+        }
+
+        # 4. 非法参数返回 422（含 HTML 尖括号、非法 sku 格式、超限）
+        assert (
+            client.post(
+                "/api/watchlist/import",
+                json={"mode": "merge", "skus": ["bad<script>"], "users": []},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/watchlist/import",
+                json={"mode": "merge", "skus": [f"v:sku{i}" for i in range(201)], "users": []},
+            ).status_code
+            == 422
+        )
+
+        # 5. replace 模式缺少 skus 或 users 必须返回 422 且绝不清空原库（P1-7）
+        assert (
+            client.post("/api/watchlist/import", json={"mode": "replace", "skus": ["dmit:lax-eb-wee"]}).status_code
+            == 422
+        )
+        assert (
+            client.post("/api/watchlist/import", json={"mode": "replace", "users": ["alice"]}).status_code
+            == 422
+        )
+        wl_intact = client.get("/api/watchlist").json()["items"]
+        assert {(i["target_type"], i["target_value"]) for i in wl_intact} == {
+            ("sku", "vmiss:la-9929"),
+            ("user", "charlie"),
+        }
+
+        # merge 模式省略 users 仅合并 skus，保留原 users
+        r_merge_partial = client.post(
+            "/api/watchlist/import",
+            json={"mode": "merge", "skus": ["dmit:lax-eb-wee"]},
+        )
+        assert r_merge_partial.status_code == 200
+        assert {(i["target_type"], i["target_value"]) for i in r_merge_partial.json()["items"]} == {
+            ("sku", "vmiss:la-9929"),
+            ("sku", "dmit:lax-eb-wee"),
+            ("user", "charlie"),
+        }
+
+        # replace 模式显式传空数组 [] 正常清空
+        r_clear = client.post(
+            "/api/watchlist/import",
+            json={"mode": "replace", "skus": [], "users": []},
+        )
+        assert r_clear.status_code == 200
+        assert r_clear.json()["items"] == []
+
+        # 6. PUBLIC_MODE=1 必须返回 403
+        monkeypatch.setenv("PUBLIC_MODE", "1")
+        r_pub = client.post(
+            "/api/watchlist/import",
+            json={"mode": "merge", "skus": ["dmit:lax-eb-wee"], "users": []},
+        )
+        assert r_pub.status_code == 403
+
+
+def test_cross_process_revision_cache_invalidation_without_clearing_api_cache(tmp_path, monkeypatch):
+    """P1-5：模拟多 Web Worker，不清空进程 B 内存 api_cache，直接经 DB 更新汇率/重点商家/关注后进程 B 立即读到最新值。"""
+    import json as _json
+    from app.admin_store import (
+        FX_SETTINGS_KEY,
+        _bump_catalog_revision,
+        bump_watchlist_revision_in_conn,
+        invalidate_fx_rates_cache,
+        invalidate_vendor_catalog_cache,
+    )
+    from app.db import app_settings, dialect_insert, vendor_catalog
+
+    db_path = tmp_path / "cross_proc_rev.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "300")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db(db_path)
+
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(
+            conn,
+            [
+                {
+                    "post_id": "cp1",
+                    "creator": "cp_user",
+                    "category": "trade",
+                    "pub_date": "2026-06-10T10:00:00+00:00",
+                    "title": "【出】DMIT LAX.EB.WEE 溢价100出",
+                    "description": "",
+                    "link": "https://www.nodeseek.com/post-cp1-1",
+                }
+            ],
+            is_demo=0,
+            allow_llm=False,
+        )
+
+    with TestClient(app) as client:
+        # 进程 B 预热缓存
+        meta0 = client.get("/api/calculator/meta").json()
+        ov0 = client.get("/api/overview?mode=real").json()
+        skus0 = client.get("/api/skus?mode=real").json()["items"]
+        assert meta0["fx_rates"]["USD"] == 7.25
+        assert any(v["vendor"] == "DMIT" for v in ov0["featured_vendors"])
+        assert next(s for s in skus0 if s["sku_key"] == "dmit:lax-eb-wee")["is_watched"] is False
+
+        # 模拟进程 A 直接写库：改汇率 + 停用 DMIT + 写入关注 + 递增持久化 revision（严禁清进程 B 的 api_cache！）
+        with get_conn(db_path) as conn:
+            stmt_fx = dialect_insert(conn, app_settings).values(
+                key=FX_SETTINGS_KEY,
+                value_json=_json.dumps({"rates": {"USD": 7.88, "CAD": 5.25, "EUR": 7.85, "HKD": 0.93, "JPY": 0.048}}),
+                updated_at="2026-06-10T12:00:00+00:00",
+            )
+            stmt_fx = stmt_fx.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt_fx.excluded.value_json, "updated_at": stmt_fx.excluded.updated_at},
+            )
+            conn.execute(stmt_fx)
+            conn.execute(update(vendor_catalog).where(vendor_catalog.c.vendor_id == "dmit").values(enabled=0))
+            _bump_catalog_revision(conn, "2026-06-10T12:00:00+00:00")
+
+            conn.execute(
+                dialect_insert(conn, watchlist)
+                .values(
+                    target_type="sku",
+                    target_value="dmit:lax-eb-wee",
+                    note="",
+                    created_at="2026-06-10T12:00:00+00:00",
+                )
+                .on_conflict_do_nothing(index_elements=["target_type", "target_value"])
+            )
+            bump_watchlist_revision_in_conn(conn, "2026-06-10T12:00:00+00:00")
+
+        # 注意：未调用 api_cache.clear()，进程 B 应凭持久化 revision 立即绕过旧缓存返回新值
+        meta1 = client.get("/api/calculator/meta").json()
+        ov1 = client.get("/api/overview?mode=real").json()
+        skus1 = client.get("/api/skus?mode=real").json()["items"]
+        assert meta1["fx_rates"]["USD"] == 7.88
+        assert not any(v["vendor"] == "DMIT" for v in ov1["featured_vendors"])
+        assert next(s for s in skus1 if s["sku_key"] == "dmit:lax-eb-wee")["is_watched"] is True
+        # 清理避免影响其它测试
+        invalidate_fx_rates_cache()
+        invalidate_vendor_catalog_cache()
+
+
+
+
+

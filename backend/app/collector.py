@@ -1,26 +1,29 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import feedparser
 import httpx
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from app.admin_store import (
+    AdminValidationError,
     active_db_path,
+    get_effective_ai_config,
     get_vendor_catalog_revision_from_conn,
     is_op_owner,
     pinned_vendor_catalog,
     read_vendor_catalog_with_revision_from_conn,
 )
-from app.analyzer import recompute_analytics
+from app.analyzer import _is_within_window, classify_trade_sku, recompute_analytics
 from app.cache import api_cache
 from app.config import get_rss_url
 from app.db import (
@@ -39,7 +42,9 @@ from app.db import (
     sync_meta,
     trade_records,
 )
-from app.parser import PARSER_VERSION, parse_trade_post
+from app.parser import PARSER_VERSION, _try_parse_iso_datetime, llm_round_budget, parse_trade_post
+
+VALID_REPARSE_SCOPES = ("all", "unknown", "general", "low_confidence", "missing_price")
 
 logger = logging.getLogger(__name__)
 
@@ -68,16 +73,46 @@ def _extract_post_id(entry: dict[str, Any]) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", fallback)[:80] or "unknown"
 
 
+def _parse_strict_date_text(raw: str) -> str:
+    """严格解析 RFC 2822 或 ISO-8601 日期字符串（校验合法年月日），失败返回空串。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        pass
+    try:
+        iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return ""
+
+
 def _parse_entry_pub_date(entry: dict[str, Any]) -> str:
-    raw = entry.get("published") or entry.get("updated") or ""
-    if raw:
-        try:
-            dt = parsedate_to_datetime(raw)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc).isoformat()
-        except Exception:
-            pass
+    """
+    解析 RSS 条目发布时间并规范化为 UTC ISO 字符串：
+    - 若 RSS 原始日期文本字段（published / updated / pubDate）存在非空值，则只对其执行严格
+      RFC 2822 / ISO-8601 解析；一旦严格解析失败直接返回 ""，严禁回退使用 feedparser 宽松
+      进位生成的 published_parsed / updated_parsed（例如 2026-02-30 -> 2026-03-02）；
+    - 仅当所有文本字段均缺失为空时，才检查 *_parsed 元组并做严格 datetime(...) 校验；
+    - 缺失或格式非法时一律返回空串 ""（绝不伪造当前采集时间污染行情滑动基准锚点）。
+    """
+    raw_text = ""
+    for key in ("published", "updated", "pubDate"):
+        val = entry.get(key)
+        if val is not None and str(val).strip():
+            raw_text = str(val).strip()
+            break
+    if raw_text:
+        return _parse_strict_date_text(raw_text)
+
     parsed_tuple = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed_tuple:
         try:
@@ -85,7 +120,7 @@ def _parse_entry_pub_date(entry: dict[str, Any]) -> str:
             return dt.isoformat()
         except Exception:
             pass
-    return datetime.now(timezone.utc).isoformat()
+    return ""
 
 
 def _extract_category(entry: dict[str, Any]) -> str:
@@ -116,7 +151,7 @@ def _normalize_post_fields(item: dict[str, Any], default_now_iso: str) -> dict[s
         "category": _strip_nul(item.get("category", ""))[:64],
         "creator": (_strip_nul(item.get("creator", "unknown")) or "unknown")[:128],
         "link": _strip_nul(item.get("link", "")),
-        "pub_date": _strip_nul(item.get("pub_date") or default_now_iso)[:64],
+        "pub_date": _strip_nul(item.get("pub_date") or "")[:64],
         "fetched_at": _strip_nul(item.get("fetched_at") or default_now_iso)[:64],
     }
 
@@ -288,14 +323,17 @@ def _update_sync_meta_if_newer(
 
 
 def _upsert_trade_record(conn: Connection, record: dict[str, Any]) -> None:
-    # 兼容 trade_records.region NOT NULL 列约束：解析层降级置 None 时安全落库为空串
-    db_record = {**record, "region": record.get("region") or ""}
+    # 兼容 trade_records.region NOT NULL 列约束与 trade_status 合法枚举规范化
+    raw_status = str(record.get("trade_status") or "active").strip().lower()
+    norm_status = raw_status if raw_status in {"active", "closed"} else "active"
+    db_record = {**record, "region": record.get("region") or "", "trade_status": norm_status}
     tr_stmt = dialect_insert(conn, trade_records).values(**db_record)
     tr_stmt = tr_stmt.on_conflict_do_update(
         index_elements=["post_id"],
         set_={
             "creator": tr_stmt.excluded.creator,
             "direction": tr_stmt.excluded.direction,
+            "trade_status": tr_stmt.excluded.trade_status,
             "asset_type": tr_stmt.excluded.asset_type,
             "vendor": tr_stmt.excluded.vendor,
             "sku_key": tr_stmt.excluded.sku_key,
@@ -357,6 +395,43 @@ def _fetch_rss_response(
     raise RuntimeError("RSS 请求重试耗尽")
 
 
+def _call_parse_trade_post(
+    post: dict[str, Any],
+    *,
+    allow_llm: bool,
+    fetched_at: str | None = None,
+) -> dict[str, Any] | None:
+    """兼容仅接收 (post, allow_llm=...) 的测试桩函数，同时向真实 parse_trade_post 显式传入 fetched_at。"""
+    if fetched_at is not None:
+        try:
+            sig = inspect.signature(parse_trade_post)
+            if "fetched_at" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return parse_trade_post(post, allow_llm=allow_llm, fetched_at=fetched_at)
+        except (TypeError, ValueError):
+            pass
+    return parse_trade_post(post, allow_llm=allow_llm)
+
+
+def _call_recompute_analytics(
+    conn: Connection,
+    is_demo: int,
+    collect_new_alerts: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """兼容仅接收 (conn, is_demo) 的测试桩函数，同时向真实 recompute_analytics 透传 collect_new_alerts。"""
+    if collect_new_alerts is not None:
+        try:
+            sig = inspect.signature(recompute_analytics)
+            if "collect_new_alerts" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return recompute_analytics(conn, is_demo=is_demo, collect_new_alerts=collect_new_alerts)
+        except (TypeError, ValueError):
+            pass
+    return recompute_analytics(conn, is_demo=is_demo)
+
+
 def upsert_posts_and_analyze(
     conn: Connection,
     posts: list[dict[str, Any]],
@@ -368,6 +443,8 @@ def upsert_posts_and_analyze(
     allow_in_tx_llm: bool = True,
     clear_cache: bool = True,
     fetch_started_at: str | None = None,
+    collect_new_alerts: list[dict[str, Any]] | None = None,
+    collect_new_trades: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """
     将标准化帖子列表按 post_id 幂等入库（兼容 PostgreSQL / SQLite）：
@@ -415,6 +492,9 @@ def upsert_posts_and_analyze(
                 updated += 1
                 if not needs_reparse:
                     metadata_updated += 1
+                    # 缺日期帖在仅元数据（link / creator）变更时保留首次 fetched_at，避免重解析相对到期日漂移
+                    if norm["pub_date"] == "" and prev.get("fetched_at"):
+                        norm = {**norm, "fetched_at": prev["fetched_at"]}
 
             raw_stmt = dialect_insert(conn, raw_posts).values(
                 post_id=post_id,
@@ -453,6 +533,28 @@ def upsert_posts_and_analyze(
                 if record is not None:
                     parsed_trades += 1
                     _upsert_trade_record(conn, record)
+                    rec_status = str(record.get("trade_status") or "active").strip().lower()
+                    if (
+                        collect_new_trades is not None
+                        and record.get("asset_type") == "vps"
+                        and rec_status != "closed"
+                    ):
+                        collect_new_trades.append(
+                            {
+                                "post_id": post_id,
+                                "sku_key": record.get("sku_key"),
+                                "vendor": record.get("vendor"),
+                                "sku_label": record.get("sku_label"),
+                                "direction": record.get("direction"),
+                                "trade_status": rec_status,
+                                "net_premium_cny": record.get("net_premium_cny"),
+                                "ask_price_cny": record.get("ask_price_cny"),
+                                "title": norm["title"],
+                                "creator": norm["creator"],
+                                "link": norm["link"],
+                                "pub_date": norm["pub_date"],
+                            }
+                        )
                 elif prev is not None:
                     conn.execute(delete(trade_records).where(trade_records.c.post_id == post_id))
             else:
@@ -467,7 +569,11 @@ def upsert_posts_and_analyze(
             known[post_id] = norm
 
         if added > 0 or updated > 0 or force_recompute:
-            analytics = recompute_analytics(conn, is_demo=is_demo)
+            analytics = _call_recompute_analytics(
+                conn,
+                is_demo=is_demo,
+                collect_new_alerts=collect_new_alerts if not force_recompute else None,
+            )
             if clear_cache:
                 api_cache.clear()
             recomputed = 1
@@ -504,42 +610,214 @@ def reparse_existing_posts(
     allow_llm: bool = False,
     post_ids: list[str] | None = None,
     op_guard: tuple[str, str] | None = None,
+    scope: str = "all",
+    days: int = 0,
+    vendor: str | None = None,
+    limit: int = 0,
 ) -> dict[str, Any]:
     """
     规则/词典升级后对历史 raw_posts 执行事务外全量或定向重解析，再在写锁事务内复核原帖仍存在、
     is_demo 一致且解析字段未变化（以及可选 op_guard 租约仍归属当前执行者）后再写回 trade_records 与分析物化表。
+    - 当 scope == "all" 且 vendor 为空且 days <= 0 且 limit <= 0 时，严格保持原仅扫描 raw_posts 的全量语义；
+    - 定向筛选支持 scope（unknown / general / low_confidence / missing_price）、days、vendor、limit，
+      且严禁触发实时推送。
     """
+    norm_scope = (scope or "all").strip().lower()
+    if norm_scope not in VALID_REPARSE_SCOPES:
+        raise AdminValidationError(f"不支持的重解析范围: {scope}")
+    eff_days = max(0, int(days or 0))
+    eff_limit = max(0, int(limit or 0))
+    vendor_clean = (vendor or "").strip() or None
+
     engine = get_engine(db_path=db_path)
-    conds = [raw_posts.c.is_demo == is_demo]
-    if post_ids:
-        conds.append(raw_posts.c.post_id.in_([str(pid) for pid in post_ids]))
+    is_targeted = (
+        norm_scope != "all"
+        or vendor_clean is not None
+        or eff_days > 0
+        or eff_limit > 0
+    )
 
     with engine.connect() as rconn:
         catalog_revision, catalog_snapshot = read_vendor_catalog_with_revision_from_conn(
             rconn, include_disabled=False
         )
-        rows = rconn.execute(
-            select(
-                raw_posts.c.post_id,
-                raw_posts.c.title,
-                raw_posts.c.description,
-                raw_posts.c.category,
-                raw_posts.c.creator,
-                raw_posts.c.link,
-                raw_posts.c.pub_date,
-                raw_posts.c.is_demo,
-            ).where(and_(*conds))
-        ).mappings().all()
+        if not is_targeted:
+            conds = [raw_posts.c.is_demo == is_demo]
+            if post_ids:
+                conds.append(raw_posts.c.post_id.in_([str(pid) for pid in post_ids]))
+            rows = rconn.execute(
+                select(
+                    raw_posts.c.post_id,
+                    raw_posts.c.title,
+                    raw_posts.c.description,
+                    raw_posts.c.category,
+                    raw_posts.c.creator,
+                    raw_posts.c.link,
+                    raw_posts.c.pub_date,
+                    raw_posts.c.fetched_at,
+                    raw_posts.c.is_demo,
+                ).where(and_(*conds))
+            ).mappings().all()
+        else:
+            conds = [raw_posts.c.is_demo == is_demo]
+            if post_ids:
+                conds.append(raw_posts.c.post_id.in_([str(pid) for pid in post_ids]))
 
-    # 完全在 DB 事务外解析，固定同一份词典快照并记录每条原帖的快照签名供写锁内一致性复核
+            active_sku_catalog: dict[str, dict[str, str]] = {}
+            for v_item in catalog_snapshot.get("vendors", []):
+                vname = str(v_item["name"])
+                vid = str(v_item["id"])
+                for s_item in v_item.get("skus", []):
+                    sk = str(s_item["sku_key"])
+                    if sk and sk != "unknown" and not sk.endswith(":general"):
+                        active_sku_catalog[sk] = {
+                            "vendor": vname,
+                            "vendor_id": vid,
+                            "label": str(s_item.get("label") or sk),
+                            "region": str(s_item.get("region") or ""),
+                        }
+
+            if norm_scope == "unknown":
+                # 与解析质量看板 issue="unknown" 严格统一口径：
+                # 不在 SQL 层使用大小写行为依赖方言的 NOT LIKE '%:general' 预筛（防止遗漏 dmit:GENERAL 等大写遗留记录），
+                # 统一拉取未解析 trade 帖与 vps/unknown 交易记录，由共享 classify_trade_sku 精准裁决。
+                conds.append(
+                    or_(
+                        and_(
+                            trade_records.c.post_id.is_(None),
+                            raw_posts.c.category == "trade",
+                        ),
+                        and_(
+                            trade_records.c.post_id.is_not(None),
+                            trade_records.c.asset_type.in_(["vps", "unknown"]),
+                        ),
+                    )
+                )
+            elif norm_scope == "general":
+                conds.extend(
+                    [
+                        trade_records.c.post_id.is_not(None),
+                        trade_records.c.asset_type.in_(["vps", "unknown"]),
+                        trade_records.c.sku_key.like("%:general"),
+                    ]
+                )
+            elif norm_scope == "low_confidence":
+                conds.extend(
+                    [
+                        trade_records.c.post_id.is_not(None),
+                        trade_records.c.asset_type.in_(["vps", "unknown"]),
+                        trade_records.c.confidence < 0.78,
+                    ]
+                )
+            elif norm_scope == "missing_price":
+                conds.extend(
+                    [
+                        trade_records.c.post_id.is_not(None),
+                        trade_records.c.asset_type.in_(["vps", "unknown"]),
+                        trade_records.c.net_premium_cny.is_(None),
+                        trade_records.c.ask_price_cny.is_(None),
+                    ]
+                )
+
+            resolved_vendor: str | None = None
+            if vendor_clean is not None:
+                v_low = vendor_clean.lower()
+                resolved_vendor = vendor_clean
+                for v_item in catalog_snapshot.get("vendors", []):
+                    if (
+                        str(v_item.get("id") or "").lower() == v_low
+                        or str(v_item.get("name") or "").lower() == v_low
+                    ):
+                        resolved_vendor = str(v_item["name"])
+                        break
+                conds.extend(
+                    [
+                        trade_records.c.post_id.is_not(None),
+                        trade_records.c.vendor == resolved_vendor,
+                    ]
+                )
+
+            ref_dt: datetime | None = None
+            if eff_days > 0:
+                pub_rows = rconn.execute(
+                    select(raw_posts.c.pub_date).where(raw_posts.c.is_demo == is_demo)
+                ).all()
+                valid_dts = [
+                    dt for (p_raw,) in pub_rows if (dt := _try_parse_iso_datetime(str(p_raw or ""))) is not None
+                ]
+                ref_dt = max(valid_dts) if valid_dts else None
+
+            if eff_days > 0 and ref_dt is None:
+                # 有限时间窗下域内无任何有效 UTC 日期锚点，严格返回空集（与质量看板口径一致）
+                rows = []
+            else:
+                raw_candidates = rconn.execute(
+                    select(
+                        raw_posts.c.post_id,
+                        raw_posts.c.title,
+                        raw_posts.c.description,
+                        raw_posts.c.category,
+                        raw_posts.c.creator,
+                        raw_posts.c.link,
+                        raw_posts.c.pub_date,
+                        raw_posts.c.fetched_at,
+                        raw_posts.c.is_demo,
+                        trade_records.c.post_id.label("tr_post_id"),
+                        trade_records.c.sku_key.label("tr_sku_key"),
+                        trade_records.c.vendor.label("tr_vendor"),
+                    )
+                    .select_from(raw_posts.outerjoin(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
+                    .where(and_(*conds))
+                ).mappings().all()
+
+                epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+                paired: list[tuple[datetime | None, Any]] = []
+                for cand in raw_candidates:
+                    if norm_scope == "unknown" and cand["tr_post_id"] is not None:
+                        if (
+                            classify_trade_sku(
+                                cand["tr_sku_key"],
+                                cand["tr_vendor"],
+                                sku_catalog=active_sku_catalog,
+                            )
+                            != "unknown"
+                        ):
+                            continue
+                    dt = _try_parse_iso_datetime(str(cand["pub_date"] or ""))
+                    if eff_days > 0 and not _is_within_window(dt, ref_dt, eff_days):
+                        continue
+                    paired.append((dt, cand))
+
+                def _pid_key(pid_raw: Any) -> tuple[int, int, str]:
+                    s = str(pid_raw or "")
+                    return (1, int(s), s) if s.isdigit() else (0, 0, s)
+
+                paired.sort(key=lambda pair: (pair[0] or epoch_min, _pid_key(pair[1]["post_id"])), reverse=True)
+                if eff_limit > 0:
+                    paired = paired[:eff_limit]
+                rows = [pair[1] for pair in paired]
+
+    # 完全在 DB 事务外解析，固定同一份词典快照并注入本轮 LLM 配额上下文
     now_iso = _now_iso()
+    max_calls_per_round = int(get_effective_ai_config(db_path=db_path).get("max_calls_per_round", 20))
     snapshots: dict[str, tuple[tuple[str, str, str, str], dict[str, Any] | None]] = {}
-    with active_db_path(db_path), pinned_vendor_catalog(catalog_snapshot):
+    with (
+        active_db_path(db_path),
+        pinned_vendor_catalog(catalog_snapshot),
+        llm_round_budget(max_calls_per_round),
+    ):
         for r in rows:
             item = dict(r)
             norm = _normalize_post_fields(item, now_iso)
             pid = norm["post_id"]
-            snapshots[pid] = (_parse_sig(norm), parse_trade_post(item, allow_llm=allow_llm))
+            snapshots[pid] = (
+                _parse_sig(norm),
+                _call_parse_trade_post(
+                    item,
+                    allow_llm=allow_llm,
+                    fetched_at=str(item.get("fetched_at") or ""),
+                ),
+            )
 
     parsed_trades = 0
     removed_trades = 0
@@ -598,6 +876,7 @@ def reparse_existing_posts(
                             raw_posts.c.creator,
                             raw_posts.c.link,
                             raw_posts.c.pub_date,
+                            raw_posts.c.fetched_at,
                             raw_posts.c.is_demo,
                         ).where(and_(raw_posts.c.post_id.in_(chunk), raw_posts.c.is_demo == is_demo))
                     ).mappings().all()
@@ -646,6 +925,10 @@ def reparse_existing_posts(
         api_cache.clear()
     return {
         "parser_version": PARSER_VERSION,
+        "scope": norm_scope,
+        "days": eff_days,
+        "vendor": vendor_clean,
+        "limit": eff_limit,
         "total": len(rows),
         "applied": applied,
         "updated_trades": parsed_trades,
@@ -784,6 +1067,15 @@ def sync_rss_once(
 
             if recomputed and not lease_lost:
                 api_cache.clear()
+
+            if not stale_skipped and not lease_lost and not force_recompute:
+                try:
+                    from app.notifier import retry_due_notifications
+
+                    retry_due_notifications(db_path=db_path)
+                except Exception:
+                    logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
+
             return {
                 "status": "ok",
                 "not_modified": True,
@@ -830,7 +1122,8 @@ def sync_rss_once(
             existing_rows = _fetch_existing_post_rows(rconn, post_ids)
 
         preparsed_records: dict[str, dict[str, Any] | None] = {}
-        with active_db_path(db_path):
+        max_calls_per_round = int(get_effective_ai_config(db_path=db_path).get("max_calls_per_round", 20))
+        with active_db_path(db_path), llm_round_budget(max_calls_per_round):
             for item in deduped_posts:
                 norm = _normalize_post_fields(item, fetch_started_at)
                 pid = norm["post_id"]
@@ -846,6 +1139,9 @@ def sync_rss_once(
         # 4. 带写域锁短写事务入库 + 租约校验 + 单调水位校验 + 条件重算 + 保存 ETag/sync_meta
         stale_skipped = False
         lease_lost = False
+        cold_start = False
+        new_alerts_collected: list[dict[str, Any]] = []
+        new_trades_collected: list[dict[str, Any]] = []
         with _open_sync_write_conn() as conn:
             if op_guard is not None and not is_op_owner(conn, op_guard[0], op_guard[1]):
                 lease_lost = True
@@ -895,6 +1191,14 @@ def sync_rss_once(
                     "recomputed": 0,
                 }
             else:
+                meta_last_at = _get_sync_meta_last_at(conn)
+                existing_real_cnt = int(
+                    conn.execute(
+                        select(func.count()).select_from(raw_posts).where(raw_posts.c.is_demo == 0)
+                    ).scalar_one()
+                )
+                cold_start = (meta_last_at is None) or (existing_real_cnt == 0)
+
                 stats = upsert_posts_and_analyze(
                     conn,
                     posts,
@@ -906,6 +1210,8 @@ def sync_rss_once(
                     allow_in_tx_llm=False,
                     clear_cache=False,
                     fetch_started_at=fetch_started_at,
+                    collect_new_alerts=new_alerts_collected,
+                    collect_new_trades=new_trades_collected,
                 )
                 _update_http_fetch_state(
                     conn,
@@ -930,6 +1236,45 @@ def sync_rss_once(
         # 在写事务提交完成后清理缓存，防止并发读写入旧快照
         if stats.get("recomputed") and not lease_lost:
             api_cache.clear()
+
+        # 严格在写事务提交后、非冷启动且非重算模式下执行实时推送与到期/过期重试（共享每通道单轮限流预算）
+        if not cold_start and not force_recompute and not stale_skipped and not lease_lost:
+            remaining_budget: dict[str, int] | None = None
+            skip_retry_unknown_budget = False
+            if (stats.get("added", 0) > 0 or stats.get("updated", 0) > 0) and (
+                new_alerts_collected or new_trades_collected
+            ):
+                try:
+                    from app.notifier import dispatch_notifications
+
+                    dispatch_res = dispatch_notifications(
+                        new_alerts_collected,
+                        new_trades_collected,
+                        is_demo=False,
+                        db_path=db_path,
+                    )
+                    if isinstance(dispatch_res, dict) and isinstance(
+                        dispatch_res.get("remaining_budget_by_channel"), dict
+                    ):
+                        remaining_budget = dispatch_res["remaining_budget_by_channel"]
+                    elif isinstance(dispatch_res, dict) and dispatch_res.get("error"):
+                        skip_retry_unknown_budget = True
+                except Exception:
+                    skip_retry_unknown_budget = True
+                    logger.warning("实时通知分发异常（已忽略，不影响采集结果）", exc_info=True)
+            if not skip_retry_unknown_budget:
+                try:
+                    from app.notifier import retry_due_notifications
+
+                    if remaining_budget is not None:
+                        retry_due_notifications(
+                            db_path=db_path,
+                            remaining_budget_by_channel=remaining_budget,
+                        )
+                    else:
+                        retry_due_notifications(db_path=db_path)
+                except Exception:
+                    logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
 
         return {
             "status": "ok",

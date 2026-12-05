@@ -21,5 +21,10 @@ radar.example.com {
         # Strict-Transport-Security "max-age=31536000; includeSubDomains"
     }
 
-    reverse_proxy 127.0.0.1:8000
+    reverse_proxy 127.0.0.1:8000 {
+        # 配合后端 TRUST_PROXY_HEADERS=1 与 TRUSTED_PROXY_IPS 使用（Uvicorn 已启用 --no-proxy-headers，由应用层单次解析）：
+        # - 本机回环反代（127.0.0.1）可直接沿用默认 TRUSTED_PROXY_IPS=127.0.0.0/8,::1/128；
+        # - 若 Caddy 与后端跨容器/跨主机部署，必须在后端 TRUSTED_PROXY_IPS 中显式追加反代出口 IP/网段。
+        header_up X-Real-IP {remote_host}
+    }
 }

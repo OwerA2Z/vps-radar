@@ -30,4 +30,4 @@ fi
 
 echo "[3/3] 启动 VPS 行情雷达服务 -> http://${HOST}:${PORT}"
 cd "$BACKEND_DIR"
-exec uv run uvicorn app.main:app --host "$HOST" --port "$PORT"
+exec uv run uvicorn app.main:app --host "$HOST" --port "$PORT" --no-proxy-headers

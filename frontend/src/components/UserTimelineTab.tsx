@@ -3,6 +3,7 @@ import { ArrowRight, ExternalLink, Repeat, Search, Star, User } from "lucide-rea
 import { api, formatCny, formatDateTime, formatShortDate, isAbortError, priceModeLabel } from "../api";
 import { getTraderTagBadgeClass, RISK_LABEL } from "../constants";
 import { localPrefs } from "../storage";
+import { getChartThemePalette, type ThemeMode } from "../theme";
 import type { DataMode, UserProfileResponse, UserSearchItem } from "../types";
 import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
 import { EChartBox, type RadarChartOption } from "./EChartBox";
@@ -10,6 +11,7 @@ import { EChartBox, type RadarChartOption } from "./EChartBox";
 interface UserTimelineTabProps {
   mode: DataMode;
   publicMode: boolean;
+  theme: ThemeMode;
   selectedUser: string;
   refreshKey: number;
   onSelectUser: (creator: string, historyMode?: "push" | "replace") => void;
@@ -20,6 +22,7 @@ interface UserTimelineTabProps {
 export function UserTimelineTab({
   mode,
   publicMode,
+  theme,
   selectedUser,
   refreshKey,
   onSelectUser,
@@ -127,9 +130,13 @@ export function UserTimelineTab({
     const creator = activeData.profile.creator;
 
     if (publicMode) {
-      const nextWatched = localPrefs.toggleWatchedUser(creator);
-      setWatchedUsers(localPrefs.getWatchedUsers());
-      onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
+      try {
+        const nextWatched = localPrefs.toggleWatchedUser(creator);
+        setWatchedUsers(localPrefs.getWatchedUsers());
+        onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "保存用户关注状态失败（本地存储异常）", true);
+      }
       return;
     }
 
@@ -156,13 +163,14 @@ export function UserTimelineTab({
 
   const donutOption: RadarChartOption = useMemo(() => {
     const items = activeData?.category_breakdown ?? [];
+    const pal = getChartThemePalette(theme);
     return {
       backgroundColor: "transparent",
       tooltip: {
         trigger: "item",
-        backgroundColor: "#111824",
-        borderColor: "#2e435f",
-        textStyle: { color: "#e6eef8", fontSize: 12 },
+        backgroundColor: pal.tooltipBg,
+        borderColor: pal.tooltipBorder,
+        textStyle: { color: pal.tooltipText, fontSize: 12 },
         formatter: (params: unknown) => {
           const p = params as { name?: unknown; value?: unknown; percent?: unknown };
           return `${escapeHtml(p.name)}: ${escapeHtml(p.value)} 帖 (${escapeHtml(p.percent)}%)`;
@@ -170,22 +178,22 @@ export function UserTimelineTab({
       },
       legend: {
         bottom: 0,
-        textStyle: { color: "#93a6be", fontSize: 11 },
+        textStyle: { color: pal.legendText, fontSize: 11 },
       },
-      color: ["#ef4444", "#38bdf8", "#10b981", "#f59e0b", "#a78bfa", "#64748b"],
+      color: [...pal.piePalette],
       series: [
         {
           name: "板块成分",
           type: "pie",
           radius: ["48%", "74%"],
           center: ["50%", "44%"],
-          itemStyle: { borderColor: "#111824", borderWidth: 2 },
+          itemStyle: { borderColor: pal.pieBorder, borderWidth: 2 },
           label: { show: false },
           data: items.map((c) => ({ name: c.label, value: c.count })),
         },
       ],
     };
-  }, [activeData]);
+  }, [activeData, theme]);
 
   const profile = activeData?.profile;
 
@@ -274,7 +282,7 @@ export function UserTimelineTab({
             <div className="panel">
               <div className="panel-header">
                 <div className="panel-title">
-                  <User size={16} color="#38bdf8" />
+                  <User size={16} color="var(--accent-cyan)" />
                   {profile.creator}
                   <span className={`badge badge-${profile.risk_level}`}>{RISK_LABEL[profile.risk_level]}</span>
                 </div>
@@ -285,8 +293,8 @@ export function UserTimelineTab({
                 >
                   <Star
                     size={13}
-                    fill={isWatched ? "#f59e0b" : "none"}
-                    color={isWatched ? "#f59e0b" : "currentColor"}
+                    fill={isWatched ? "var(--accent-amber)" : "none"}
+                    color={isWatched ? "var(--accent-amber)" : "currentColor"}
                   />
                   {isWatched ? "已关注" : "关注用户"}
                 </button>
@@ -357,12 +365,12 @@ export function UserTimelineTab({
           <div className="panel" style={{ marginBottom: 16 }}>
             <div className="panel-header">
               <div className="panel-title">
-                <Repeat size={16} color="#ef4444" />
+                <Repeat size={16} color="var(--accent-rose)" />
                 同机低收高出配对记录
                 <span className="badge badge-high mono">{activeData.flip_pairs.length} 组</span>
               </div>
               {profile.est_profit_cny > 0 && (
-                <span className="mono" style={{ fontSize: 13, color: "#fca5a5", fontWeight: 700 }}>
+                <span className="mono" style={{ fontSize: 13, color: "var(--status-danger-text)", fontWeight: 700 }}>
                   累计估算净价差：+{formatCny(profile.est_profit_cny)}
                 </span>
               )}
@@ -454,8 +462,21 @@ export function UserTimelineTab({
                         </span>
                         <span className="badge badge-neutral">{item.category_label}</span>
                         {item.asset_type === "vps" && item.direction && (
-                          <span className={`badge ${item.direction === "sell" ? "badge-sell" : "badge-buy"}`}>
+                          <span
+                            className={`badge ${
+                              item.direction === "sell"
+                                ? "badge-sell"
+                                : item.direction === "buy"
+                                  ? "badge-buy"
+                                  : "badge-neutral"
+                            }`}
+                          >
                             {item.direction === "sell" ? "出 Ask" : item.direction === "buy" ? "收 Bid" : "交易"}
+                          </span>
+                        )}
+                        {item.trade_status === "closed" && (
+                          <span className="badge badge-closed">
+                            {item.direction === "buy" ? "已收" : item.direction === "sell" ? "已出" : "已完结"}
                           </span>
                         )}
                         {item.sku_label && item.sku_key && item.sku_key !== "unknown" && item.sku_key !== "non_vps" && (

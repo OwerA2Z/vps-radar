@@ -1,6 +1,15 @@
 export type DataMode = "all" | "real" | "demo";
-export type TabId = "overview" | "trends" | "traders" | "timeline" | "admin";
+export type TabId =
+  | "overview"
+  | "trends"
+  | "traders"
+  | "timeline"
+  | "watchlist"
+  | "calculator"
+  | "admin";
 export type PriceMetric = "net_premium" | "ask_price";
+export type TrendDays = 7 | 30 | 90 | 0;
+export type SkuSortKey = "count" | "latest" | "premium_desc" | "premium_asc";
 
 export interface SyncMeta {
   last_sync_at: string | null;
@@ -35,6 +44,8 @@ export interface OverviewResponse {
     demo_posts: number;
   };
   alert_keys?: string[];
+  alert_keys_total?: number;
+  alert_keys_truncated?: boolean;
   featured_vendors: FeaturedVendorCard[];
   sync_meta: SyncMeta;
   llm_enabled: boolean;
@@ -64,9 +75,15 @@ export interface SkuSummary {
   median_ask_premium_cny: number | null;
   median_bid_premium_cny: number | null;
   median_ask_price_cny: number | null;
+  baseline_window_days?: number | null;
+  baseline_sample_count?: number;
+  baseline_fallback?: string | null;
+  outliers_removed?: number;
   latest_pub_date: string;
   is_watched: boolean;
 }
+
+export type TradeStatus = "active" | "closed";
 
 export interface TrendPoint {
   date: string;
@@ -76,6 +93,7 @@ export interface TrendPoint {
   title: string;
   creator: string;
   link: string;
+  trade_status?: TradeStatus;
   price_mode: string;
   ask_price_cny: number | null;
   net_premium_cny: number | null;
@@ -97,6 +115,7 @@ export interface TradeRecordItem {
   link: string;
   creator: string;
   direction: string;
+  trade_status?: TradeStatus;
   price_mode: string;
   ask_price_cny: number | null;
   net_premium_cny: number | null;
@@ -123,10 +142,18 @@ export interface SkuTrendResponse {
     bid_median: number | null;
     latest_ask: number | null;
     delta_cny: number | null;
+    baseline_median_cny?: number | null;
+    baseline_window_days?: number | null;
+    baseline_sample_count?: number;
+    baseline_fallback?: string | null;
+    outliers_removed?: number;
     is_watched: boolean;
   };
   metric: PriceMetric;
   timezone?: string;
+  total_records_in_window?: number;
+  returned_records?: number;
+  truncated?: boolean;
   ask_points: TrendPoint[];
   bid_points: TrendPoint[];
   ask_daily_median: DailyMedianPoint[];
@@ -190,6 +217,7 @@ export interface TimelinePostItem {
   pub_date: string;
   is_demo: boolean;
   direction: string | null;
+  trade_status?: TradeStatus | null;
   asset_type: string | null;
   vendor: string | null;
   sku_key: string | null;
@@ -236,11 +264,16 @@ export interface AdminAuthStatus {
   authenticated: boolean;
 }
 
+export type AIJsonMode = "auto" | "on" | "off";
+
 export interface AISettingsResponse {
   enabled: boolean;
   base_url: string;
   model: string;
   timeout_seconds: number;
+  json_mode?: AIJsonMode;
+  max_calls_per_round?: number;
+  max_calls_per_day?: number;
   has_api_key: boolean;
   api_key_masked: string;
   source: "db" | "env" | "none" | "error";
@@ -254,6 +287,42 @@ export interface AISettingsUpdatePayload {
   clear_api_key?: boolean;
   model: string;
   timeout_seconds: number;
+  json_mode?: AIJsonMode;
+  max_calls_per_round?: number;
+  max_calls_per_day?: number;
+}
+
+export interface AIUsageMetrics {
+  calls: number;
+  success_calls: number;
+  failed_calls: number;
+  json_fallback_calls: number;
+  quota_skipped: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  success_rate: number;
+  avg_latency_ms: number;
+}
+
+export interface AIUsageDayItem extends AIUsageMetrics {
+  day: string;
+}
+
+export interface AIUsageResponse {
+  timezone: string;
+  days: number;
+  limits: {
+    json_mode: AIJsonMode;
+    max_calls_per_round: number;
+    max_calls_per_day: number;
+  };
+  today: AIUsageDayItem & {
+    remaining_calls_today: number | null;
+  };
+  summary: AIUsageMetrics;
+  daily: AIUsageDayItem[];
 }
 
 export interface AITestPayload {
@@ -312,10 +381,23 @@ export interface AdminVendorUpdatePayload {
   skus: AdminSkuConfig[];
 }
 
+export type ParserIssueScope = "all" | "unknown" | "general" | "low_confidence" | "missing_price";
+
+export interface ReparseRequestOptions {
+  scope?: ParserIssueScope;
+  days?: number;
+  vendor?: string | null;
+  limit?: number;
+}
+
 export interface ReparseResponse {
   status: string;
   op_id?: string;
   parser_version: string;
+  scope?: ParserIssueScope;
+  days?: number;
+  vendor?: string | null;
+  limit?: number;
   total: number;
   applied: number;
   updated_trades?: number;
@@ -328,6 +410,116 @@ export interface ReparseResponse {
   flip_pairs: number;
   alerts: number;
   traders?: number;
+}
+
+export interface ParserUnmatchedTerm {
+  term: string;
+  count: number;
+  sample_titles: string[];
+}
+
+export interface ParserQualitySample {
+  post_id: string;
+  title: string;
+  description_snippet: string;
+  link: string;
+  creator: string;
+  pub_date: string;
+  vendor: string;
+  sku_key: string;
+  direction: string;
+  trade_status: TradeStatus;
+  price_mode: string;
+  net_premium_cny: number | null;
+  ask_price_cny: number | null;
+  confidence: number;
+  parse_source: "rules" | "llm" | string;
+}
+
+export interface ParserQualityResponse {
+  days: number;
+  is_demo: number;
+  issue: ParserIssueScope;
+  target_posts: number;
+  funnel: {
+    total_posts: number;
+    trade_posts: number;
+    vps_posts: number;
+    non_vps_posts: number;
+    unknown_asset_posts: number;
+    closed_posts: number;
+  };
+  quality: {
+    concrete_sku_count: number;
+    concrete_sku_rate: number;
+    general_count: number;
+    general_rate: number;
+    unknown_sku_count: number;
+    unknown_sku_rate: number;
+    missing_price_count: number;
+    missing_price_rate: number;
+    low_confidence_count: number;
+    low_confidence_rate: number;
+  };
+  by_source: {
+    rules: { count: number; rate: number; avg_confidence: number };
+    llm: { count: number; rate: number; avg_confidence: number };
+  };
+  top_unmatched_terms: ParserUnmatchedTerm[];
+  samples: ParserQualitySample[];
+}
+
+export interface ParserTestPayload {
+  title: string;
+  description?: string;
+  category?: string;
+  pub_date?: string | null;
+  allow_llm?: boolean;
+}
+
+export interface ParserTestTrace {
+  is_trade_post: { matched: boolean; reason: string };
+  vendor: {
+    matched: string;
+    vendor_id: string | null;
+    alias: string | null;
+    location: string | null;
+  };
+  sku: {
+    sku_key: string;
+    sku_label: string;
+    match_type: string;
+    matched_pattern: string | null;
+    location: string | null;
+    excluded_skus: { sku_key: string; negative_pattern: string }[];
+  };
+  asset_type: { value: string; reason: string };
+  direction: { value: string; reason: string };
+  trade_status: { value: string; reason: string };
+  pricing: {
+    price_mode: string;
+    matched_rule: string;
+    renew_price: number | null;
+    renew_currency: string | null;
+    billing_cycle: string | null;
+    used_default_renew: boolean;
+    expire_date: string | null;
+    residual_value_cny: number | null;
+    ask_price_cny: number | null;
+    net_premium_cny: number | null;
+  } | null;
+  needs_llm: boolean;
+  needs_llm_reasons: string[];
+  llm_called: boolean;
+  llm_status: string | null;
+  llm_json_fallback?: boolean;
+  latency_ms: number;
+}
+
+export interface ParserTestResponse {
+  is_trade_post: boolean;
+  result: Record<string, unknown> | null;
+  trace: ParserTestTrace;
 }
 
 export interface AdminTrackedOpState {
@@ -356,4 +548,393 @@ export interface AdminOpState {
 export interface AdminOpsStatusResponse {
   sync: AdminOpState;
   reparse: AdminOpState;
+}
+
+export type NotifyChannelId = "telegram" | "bark" | "feishu" | "webhook";
+export type NotifyAlertType = "bargain_drop" | "price_spike" | "flip_loop" | "high_freq_trader";
+export type NotifyMinSeverity = "info" | "medium" | "high";
+export type NotifySubDirection = "sell" | "buy" | "any";
+
+export interface NotifyCustomSubscription {
+  id: string;
+  name: string;
+  enabled: boolean;
+  sku_key: string;
+  direction: NotifySubDirection;
+  max_net_premium_cny: number | null;
+  min_discount_below_median_cny: number | null;
+}
+
+export interface NotifyRulesConfig {
+  alert_types: NotifyAlertType[];
+  min_severity: NotifyMinSeverity;
+  max_per_round: number;
+  quiet_hours_enabled: boolean;
+  quiet_hours_start: string;
+  quiet_hours_end: string;
+  custom_subscriptions: NotifyCustomSubscription[];
+}
+
+export interface NotifyTelegramPublicConfig {
+  enabled: boolean;
+  api_base: string;
+  chat_id: string;
+  has_bot_token: boolean;
+  bot_token_masked: string;
+}
+
+export interface NotifyBarkPublicConfig {
+  enabled: boolean;
+  server_url: string;
+  group: string;
+  sound: string;
+  has_device_key: boolean;
+  device_key_masked: string;
+}
+
+export interface NotifyFeishuPublicConfig {
+  enabled: boolean;
+  has_webhook_url: boolean;
+  webhook_url_masked: string;
+  has_secret: boolean;
+  secret_masked: string;
+}
+
+export interface NotifyWebhookPublicConfig {
+  enabled: boolean;
+  has_url: boolean;
+  url_masked: string;
+  has_bearer_token: boolean;
+  bearer_token_masked: string;
+}
+
+export interface NotifySettingsResponse {
+  enabled: boolean;
+  source: "db" | "default" | "error";
+  updated_at: string | null;
+  notify_allow_private_urls?: boolean;
+  channels: {
+    telegram: NotifyTelegramPublicConfig;
+    bark: NotifyBarkPublicConfig;
+    feishu: NotifyFeishuPublicConfig;
+    webhook: NotifyWebhookPublicConfig;
+  };
+  rules: NotifyRulesConfig;
+}
+
+export interface NotifySettingsUpdatePayload {
+  enabled: boolean;
+  channels: {
+    telegram?: {
+      enabled: boolean;
+      api_base: string;
+      chat_id: string;
+      bot_token?: string | null;
+      clear_bot_token?: boolean;
+    };
+    bark?: {
+      enabled: boolean;
+      server_url: string;
+      group: string;
+      sound: string;
+      device_key?: string | null;
+      clear_device_key?: boolean;
+    };
+    feishu?: {
+      enabled: boolean;
+      webhook_url?: string | null;
+      clear_webhook_url?: boolean;
+      secret?: string | null;
+      clear_secret?: boolean;
+    };
+    webhook?: {
+      enabled: boolean;
+      url?: string | null;
+      clear_url?: boolean;
+      bearer_token?: string | null;
+      clear_bearer_token?: boolean;
+    };
+  };
+  rules: NotifyRulesConfig;
+}
+
+export interface NotifyTestPayload {
+  channel: NotifyChannelId;
+  config?: Record<string, unknown>;
+}
+
+export interface NotifyTestResponse {
+  ok: boolean;
+  channel: NotifyChannelId;
+  latency_ms: number;
+  message: string;
+}
+
+export interface NotifyLogItem {
+  id: number;
+  alert_key: string;
+  channel_id: string;
+  channel_type: string;
+  status: "sent" | "failed" | "pending" | string;
+  error_message: string | null;
+  attempt_count?: number;
+  next_retry_at?: string | null;
+  created_at: string;
+}
+
+// ==================== 残值计算器与动态汇率/非 VPS 过滤词 ====================
+
+export type BillingCycleKey =
+  | "monthly"
+  | "quarterly"
+  | "semi_annual"
+  | "yearly"
+  | "biennial"
+  | "triennial";
+
+export interface BillingCycleOption {
+  key: BillingCycleKey;
+  label: string;
+  days: number;
+}
+
+export interface CalculatorSkuPreset {
+  sku_key: string;
+  vendor: string;
+  label: string;
+  region: string;
+  default_renew_price: number | null;
+  default_renew_currency: string | null;
+  default_billing_cycle: string | null;
+}
+
+export interface CalculatorMetaResponse {
+  fx_rates: Record<string, number>;
+  fx_source: "db" | "env" | "default" | "error";
+  fx_updated_at: string | null;
+  billing_cycles: BillingCycleOption[];
+  sku_presets: CalculatorSkuPreset[];
+}
+
+export interface CalculatorPrefill {
+  sku_key?: string | null;
+  ask_price_cny?: number | null;
+  expire_date?: string | null;
+  renew_price?: number | null;
+  renew_currency?: string | null;
+  billing_cycle?: string | null;
+  title?: string | null;
+}
+
+export interface AdminFxSettingsResponse {
+  rates: Record<string, number>;
+  defaults: Record<string, number>;
+  source: "db" | "env" | "default" | "error";
+  updated_at: string | null;
+  write_committed?: boolean;
+}
+
+export interface AdminNonVpsKeywordsResponse {
+  keywords: string[];
+  defaults: string[];
+  source: "db" | "default" | "error";
+  updated_at: string | null;
+  write_committed?: boolean;
+}
+
+// ==================== C-3：我的关注与多 SKU 走势对比 ====================
+
+export interface WatchlistRecord {
+  id?: number;
+  target_type: "user" | "sku";
+  target_value: string;
+  note: string;
+  created_at: string;
+}
+
+export interface WatchlistResponse {
+  items: WatchlistRecord[];
+  storage: "server" | "browser_local";
+}
+
+export type WatchlistImportMode = "merge" | "replace";
+
+export interface WatchlistImportResponse {
+  items: WatchlistRecord[];
+  storage: "server";
+  imported_skus: number;
+  imported_users: number;
+}
+
+export interface SkuCompareSeriesItem {
+  sku_key: string;
+  sku_label: string;
+  vendor: string;
+  region: string;
+  total_count: number;
+  ask_count: number;
+  bid_count: number;
+  ask_median: number | null;
+  bid_median: number | null;
+  latest_ask: number | null;
+  delta_cny: number | null;
+  baseline_median_cny: number | null;
+  baseline_window_days: number | null;
+  baseline_sample_count: number;
+  baseline_fallback: string | null;
+  outliers_removed: number;
+  is_watched: boolean;
+  ask_daily_median: DailyMedianPoint[];
+  bid_daily_median: DailyMedianPoint[];
+}
+
+export interface SkuCompareResponse {
+  metric: PriceMetric;
+  days: number;
+  timezone?: string;
+  series: SkuCompareSeriesItem[];
+}
+
+// ==================== D-1：倒爷评分榜分页与精准查询 ====================
+
+export type TraderRiskFilter = "all" | "high" | "medium" | "low";
+export type TraderSortKey =
+  | "score_desc"
+  | "flip_desc"
+  | "sells_desc"
+  | "premium_desc"
+  | "active_desc";
+
+export interface TradersQueryParams {
+  mode: DataMode;
+  only_watched?: boolean;
+  q?: string;
+  risk_level?: TraderRiskFilter;
+  sort?: TraderSortKey;
+  creators?: string[];
+  page?: number;
+  page_size?: number;
+}
+
+export interface TradersResponse {
+  items: TraderItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+// ==================== D-2：行情日报 / 周报简报 ====================
+
+export type DigestPeriodType = "daily" | "weekly";
+
+export interface DigestHotSku {
+  sku_key: string;
+  sku_label: string;
+  vendor: string;
+  count: number;
+  ask_count: number;
+  bid_count: number;
+  median_premium_cny: number | null;
+}
+
+export interface DigestPriceMover {
+  sku_key: string;
+  sku_label: string;
+  vendor: string;
+  window_median_cny: number;
+  baseline_median_cny: number;
+  delta_cny: number;
+  sample_count: number;
+}
+
+export interface DigestFeaturedAlert {
+  alert_key: string;
+  alert_type: string;
+  severity: string;
+  sku_key: string | null;
+  title: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface DigestTopFlip {
+  creator: string;
+  sku_key: string;
+  sku_label: string;
+  profit_cny: number;
+  hold_days: number;
+  sell_date: string;
+}
+
+export interface MarketDigestStats {
+  period_label?: string;
+  window_days?: number;
+  volume?: {
+    total_trades: number;
+    ask_count: number;
+    bid_count: number;
+    closed_count: number;
+    active_vendors: number;
+    new_alerts: number;
+    new_flips: number;
+  };
+  hot_skus?: DigestHotSku[];
+  price_movers?: {
+    risers: DigestPriceMover[];
+    fallers: DigestPriceMover[];
+  };
+  featured_alerts?: DigestFeaturedAlert[];
+  top_flips?: DigestTopFlip[];
+}
+
+export interface MarketDigestItem {
+  id: number;
+  digest_key: string;
+  period_type: DigestPeriodType;
+  is_demo: number;
+  period_start: string;
+  period_end: string;
+  title: string;
+  summary_md: string;
+  stats: MarketDigestStats;
+  source: "rules" | "llm" | string;
+  ai_model: string | null;
+  pushed_at: string | null;
+  created_at: string;
+  ai_fallback_reason?: string | null;
+}
+
+export interface DigestSettingsResponse {
+  auto_daily_enabled: boolean;
+  daily_hour: number;
+  auto_weekly_enabled: boolean;
+  weekly_weekday: number;
+  weekly_hour: number;
+  auto_use_ai: boolean;
+  auto_push: boolean;
+  source: "db" | "default" | "error";
+  updated_at: string | null;
+  write_committed?: boolean;
+}
+
+export interface DigestSettingsUpdatePayload {
+  auto_daily_enabled: boolean;
+  daily_hour: number;
+  auto_weekly_enabled: boolean;
+  weekly_weekday: number;
+  weekly_hour: number;
+  auto_use_ai: boolean;
+  auto_push: boolean;
+}
+
+export interface DigestPushResponse {
+  ok: boolean;
+  skipped: boolean;
+  reason?: string;
+  message?: string;
+  sent: number;
+  failed: number;
+  pushed_at?: string | null;
+  results: { channel: string; ok: boolean; latency_ms: number; message: string }[];
 }

@@ -1,5 +1,12 @@
 # VPS Radar 工程全面体检报告
 
+> **核销状态说明（更新于 2026-12-05）**：
+> 本文原记录为 2026-12-04 的初版 MVP 基线审计（当时后端 11 项单测）。文中所列全部 **P0（P0-1 ~ P0-5）、P1（P1-1 ~ P1-6）与 P2（P2-1 ~ P2-2）** 问题均已在后续演进（加固轮 + 路线 A / B / C / D + 收官整合）中分阶段彻底落地闭环：
+> - **P0 全部闭环**：ECharts Tooltip HTML 转义与 `safeHttpUrl` 协议校验、有界 LRU+TTL+singleflight 缓存、RSS 同步异常二次兜底与 Worker 容错、事务外解析 + 增量跳过 + Pydantic 强校验、PG Advisory Lock / SQLite RLock+`BEGIN IMMEDIATE` 互斥与全局锁序；
+> - **P1 全部闭环**：Docker 默认 `127.0.0.1:8000` + `URL.create` 密码编码 + `is_relative_to` + 公开模式脱敏、`*:general` 排除出闭环/基准与预警、独占 `standalone_patterns` 与短别名语境约束、ETag/304 条件请求与内存复用重算、前端骨架/AbortController/防抖/状态一致性、`React.lazy` 分包 + URL 双向同步 + 静态缓存头；
+> - **P2 全部闭环**：非 root 锁版本容器 + `/api/healthz` + Worker 心跳探活、展示时区（`DISPLAY_TIMEZONE`）日聚合与正午点位对齐、平滑列迁移与存量自动回填；
+> - **当前质量基线**：后端 **139 项 pytest** 全通、前端 **13 项 Vitest** 全通 + `tsc -b && vite build` 0 报错，并接入 GitHub Actions CI 自动门禁。完整现状架构见 [docs/solution/radar-v2-architecture.md](../solution/radar-v2-architecture.md)。以下保留原始基线体检全文供追溯。
+
 - **评估日期**：2026-12-04
 - **评估范围**：`backend/`、`frontend/`、`Dockerfile`、`docker-compose.yml`、`Caddyfile.example`、`start.sh`、`.env.example`、`README.md`、`docs/`
 - **当前基线**：后端 11 项单元测试全部通过（`uv run pytest -v`），整体代码结构清晰、MVP 闭环完整；主要优化空间集中在**公网安全、内存与并发稳定性、解析准确度、数据库扩展性、前端首屏/状态一致性及工程化基线**。

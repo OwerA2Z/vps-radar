@@ -1,6 +1,8 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Beaker,
+  Bell,
   CheckCircle2,
   Database,
   KeyRound,
@@ -17,6 +19,10 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
+import { AdminDigestSection } from "./AdminDigestSection";
+import { AdminNotifySection } from "./AdminNotifySection";
+import { AdminParserSection } from "./AdminParserSection";
+import { AdminRuntimeRulesSection } from "./AdminRuntimeRulesSection";
 import {
   AI_PROVIDER_PRESETS,
   type AIProviderPreset,
@@ -39,9 +45,12 @@ import type {
   AdminOpState,
   AdminSkuConfig,
   AdminVendorConfig,
+  AIJsonMode,
   AISettingsResponse,
   AITestResponse,
+  AIUsageResponse,
   OverviewResponse,
+  ParserIssueScope,
   ReparseResponse,
 } from "../types";
 
@@ -174,9 +183,15 @@ export function AdminTab({
   const [tokenInput, setTokenInput] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [adminSection, setAdminSection] = useState<"general" | "notify" | "vendors" | "parser">("general");
 
   // AI 配置状态
   const [aiSettings, setAiSettings] = useState<AISettingsResponse | null>(null);
+  const [aiSettingsLoaded, setAiSettingsLoaded] = useState(false);
+  const [aiSettingsLoading, setAiSettingsLoading] = useState(false);
+  const [aiSettingsLoadError, setAiSettingsLoadError] = useState<string | null>(null);
+  const [aiSaveReadbackError, setAiSaveReadbackError] = useState(false);
+  const [aiForceOverwrite, setAiForceOverwrite] = useState(false);
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("");
   const [aiApiKeyInput, setAiApiKeyInput] = useState("");
@@ -185,9 +200,14 @@ export function AdminTab({
   const [aiClearKey, setAiClearKey] = useState(false);
   const [aiModel, setAiModel] = useState("");
   const [aiTimeout, setAiTimeout] = useState("15");
+  const [aiJsonMode, setAiJsonMode] = useState<AIJsonMode>("auto");
+  const [aiMaxCallsPerRound, setAiMaxCallsPerRound] = useState("20");
+  const [aiMaxCallsPerDay, setAiMaxCallsPerDay] = useState("200");
   const [aiSaving, setAiSaving] = useState(false);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
+  const [aiUsage, setAiUsage] = useState<AIUsageResponse | null>(null);
+  const [aiUsageLoading, setAiUsageLoading] = useState(false);
   const [customPresetFocused, setCustomPresetFocused] = useState(false);
   const aiTestSeqRef = useRef(0);
 
@@ -211,7 +231,12 @@ export function AdminTab({
   const [reparsePendingNotice, setReparsePendingNotice] = useState<string | null>(null);
   const [reparseChecking, setReparseChecking] = useState(false);
   const [reparseAllowLlm, setReparseAllowLlm] = useState(false);
+  const [reparseScope, setReparseScope] = useState<ParserIssueScope>("all");
+  const [reparseDays, setReparseDays] = useState<string>("0");
+  const [reparseVendor, setReparseVendor] = useState<string>("");
+  const [reparseLimit, setReparseLimit] = useState<string>("0");
   const [lastReparse, setLastReparse] = useState<ReparseResponse | null>(null);
+  const [reparseFinishSeq, setReparseFinishSeq] = useState(0);
   const [demoBusy, setDemoBusy] = useState(false);
 
   const reparsePendingOpIdRef = useRef<string | null>(reparsePendingOpId);
@@ -257,6 +282,9 @@ export function AdminTab({
     setAiBaseUrl(cfg.base_url);
     setAiModel(cfg.model);
     setAiTimeout(String(cfg.timeout_seconds));
+    setAiJsonMode(cfg.json_mode ?? "auto");
+    setAiMaxCallsPerRound(String(cfg.max_calls_per_round ?? 20));
+    setAiMaxCallsPerDay(String(cfg.max_calls_per_day ?? 200));
     setAiApiKeyInput("");
     setAiApiKeyTarget(null);
     setAiKeyAutoClearedNotice(null);
@@ -266,15 +294,71 @@ export function AdminTab({
     setAiTestResult(null);
   }, []);
 
-  const loadAdminData = useCallback(async (signal?: AbortSignal) => {
+  const loadAiUsage = useCallback(async (signal?: AbortSignal) => {
+    setAiUsageLoading(true);
     try {
-      const [aiRes, vendorsRes, opsRes] = await Promise.all([
-        api.getAISettings(signal),
+      const res = await api.getAdminAIUsage(7, signal);
+      if (!signal?.aborted) {
+        setAiUsage(res);
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      // 与 AI 配置加载解耦：统计条失败静默处理，不干扰配置保存
+    } finally {
+      if (!signal?.aborted) {
+        setAiUsageLoading(false);
+      }
+    }
+  }, []);
+
+  const loadAiSettings = useCallback(
+    async (signal?: AbortSignal) => {
+      setAiSettingsLoading(true);
+      try {
+        const aiRes = await api.getAISettings(signal);
+        if (signal?.aborted) return;
+        if (aiRes.source === "error") {
+          // 配置读取异常或损坏：不以回退默认值覆盖当前表单草稿，并锁定常规保存/测试
+          setAiSettings(aiRes);
+          setAiSettingsLoaded(false);
+          setAiSaveReadbackError(false);
+          setAiForceOverwrite(false);
+          setAiSettingsLoadError(
+            "读取数据库中的 AI 配置时发生异常或内容损坏，系统已自动安全降级为纯规则模式（已禁用 AI 调用）。为防误覆盖，已锁定保存与测试；请重试加载或确认后显式覆盖。"
+          );
+          return;
+        }
+        applyAiSettings(aiRes);
+        setAiSettingsLoaded(true);
+        setAiSettingsLoadError(null);
+        setAiSaveReadbackError(false);
+        setAiForceOverwrite(false);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : "加载 AI 配置失败";
+        setAiSettingsLoaded(false);
+        setAiSaveReadbackError(false);
+        setAiForceOverwrite(false);
+        setAiSettingsLoadError(`加载 AI 配置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定保存与测试，请点击「重新加载配置」。`);
+        handleAuthError(err, "加载 AI 配置失败");
+      } finally {
+        if (!signal?.aborted) {
+          setAiSettingsLoading(false);
+        }
+      }
+    },
+    [applyAiSettings, handleAuthError]
+  );
+
+  const loadAdminData = useCallback(async (signal?: AbortSignal) => {
+    void loadAiUsage(signal);
+    const aiPromise = loadAiSettings(signal);
+    try {
+      const [vendorsRes, opsRes] = await Promise.all([
         api.getAdminVendors(signal),
         api.getAdminOpsStatus({ signal }),
       ]);
       if (signal?.aborted) return;
-      applyAiSettings(aiRes);
       setVendors(vendorsRes.vendors);
       setSelectedVendorId((cur) => {
         if (cur && vendorsRes.vendors.some((v) => v.vendor_id === cur)) {
@@ -300,7 +384,8 @@ export function AdminTab({
       if (isAbortError(err)) return;
       handleAuthError(err, "加载管理后台数据失败");
     }
-  }, [applyAiSettings, handleAuthError, onSyncOpStateObserved]);
+    await aiPromise;
+  }, [handleAuthError, loadAiSettings, loadAiUsage, onSyncOpStateObserved]);
 
   const checkAuth = useCallback(async (signal?: AbortSignal) => {
     setAuthLoading(true);
@@ -468,12 +553,27 @@ export function AdminTab({
 
   const handleSaveAi = async (e: FormEvent) => {
     e.preventDefault();
+    const canOverwriteBroken = aiSettings?.source === "error" && !aiSaveReadbackError && aiForceOverwrite;
+    if (!aiSettingsLoaded && !canOverwriteBroken) {
+      onNotify("AI 配置尚未成功加载，已禁止保存覆盖，请先重新加载配置", true);
+      return;
+    }
     if (!ensureDraftKeyBoundToTarget()) {
       return;
     }
     const timeoutNum = Number(aiTimeout);
     if (!Number.isFinite(timeoutNum) || timeoutNum < 3 || timeoutNum > 60) {
       onNotify("超时时间需为 3~60 之间的数字", true);
+      return;
+    }
+    const maxRoundNum = Number(aiMaxCallsPerRound);
+    if (!Number.isInteger(maxRoundNum) || maxRoundNum < 0 || maxRoundNum > 500) {
+      onNotify("单轮调用上限需为 0~500 之间的整数（0 表示不限）", true);
+      return;
+    }
+    const maxDayNum = Number(aiMaxCallsPerDay);
+    if (!Number.isInteger(maxDayNum) || maxDayNum < 0 || maxDayNum > 50000) {
+      onNotify("每日调用上限需为 0~50000 之间的整数（0 表示不限）", true);
       return;
     }
     setAiSaving(true);
@@ -485,8 +585,28 @@ export function AdminTab({
         clear_api_key: aiClearKey,
         model: aiModel.trim(),
         timeout_seconds: timeoutNum,
+        json_mode: aiJsonMode,
+        max_calls_per_round: maxRoundNum,
+        max_calls_per_day: maxDayNum,
       });
+      if (updated.source === "error") {
+        // 写入已提交，但读回校验失败：保留当前表单草稿与 API Key 输入，禁止清空或误报生效，且不展示「覆盖损坏配置」入口
+        setAiSettings(updated);
+        setAiSettingsLoaded(false);
+        setAiSaveReadbackError(true);
+        setAiForceOverwrite(false);
+        setAiSettingsLoadError(
+          "AI 配置写入已提交，但读回校验失败，当前生效状态待确认。为防草稿丢失已保留当前输入，请点击「重新加载配置」核对。"
+        );
+        onNotify("写入已提交，但读回校验失败，当前生效状态待确认，请点击「重新加载配置」核对", true);
+        return;
+      }
       applyAiSettings(updated);
+      setAiSettingsLoaded(true);
+      setAiSettingsLoadError(null);
+      setAiSaveReadbackError(false);
+      setAiForceOverwrite(false);
+      void loadAiUsage();
       onNotify("AI API 配置已保存并实时生效");
       onDataChanged();
     } catch (err) {
@@ -497,6 +617,11 @@ export function AdminTab({
   };
 
   const handleTestAi = async () => {
+    const canOverwriteBroken = aiSettings?.source === "error" && !aiSaveReadbackError && aiForceOverwrite;
+    if (!aiSettingsLoaded && !canOverwriteBroken) {
+      onNotify("AI 配置尚未成功加载，已禁止连通性测试，请先重新加载配置", true);
+      return;
+    }
     if (!ensureDraftKeyBoundToTarget()) {
       return;
     }
@@ -715,27 +840,41 @@ export function AdminTab({
     onDataChanged();
   };
 
-  const handleReparse = async () => {
+  const executeReparse = async (opts: {
+    allowLlm: boolean;
+    isDemo?: number;
+    scope?: ParserIssueScope;
+    days?: number;
+    vendor?: string | null;
+    limit?: number;
+  }) => {
     if (reparseBusy || reparsePending) return;
     const opId = generateOperationId("reparse");
     setReparseBusy(true);
     setReparsePendingNotice(null);
     setReparseTrackUnmatched(false);
     try {
-      const res = await api.reparsePosts(reparseAllowLlm, 0, opId);
+      const res = await api.reparsePosts(opts.allowLlm, opts.isDemo ?? 0, opId, {
+        scope: opts.scope ?? "all",
+        days: opts.days ?? 0,
+        vendor: opts.vendor || null,
+        limit: opts.limit ?? 0,
+      });
       setReparsePending(false);
       setReparsePendingOpId(null);
       setReparseTrackUnmatched(false);
       setLastReparse(res);
+      setReparseFinishSeq((n) => n + 1);
       if (res.lease_lost) {
         onNotify("历史重解析任务租约已失效，已跳过陈旧写回，请重新点击执行重解析。", true);
       } else if (res.stale_catalog) {
         onNotify("重解析期间厂家词典发生变更，已自动跳过陈旧写回，请重新点击执行重解析。", true);
       } else {
         onNotify(
-          `历史真实帖子重解析完成：处理 ${res.applied}/${res.total} 帖，有效交易 ${res.parsed_trades} 条，闭环 ${res.flip_pairs} 组。`
+          `历史帖子重解析完成：处理 ${res.applied}/${res.total} 帖，有效交易 ${res.parsed_trades} 条，闭环 ${res.flip_pairs} 组。`
         );
       }
+      void loadAiUsage();
       onDataChanged();
     } catch (err) {
       if (err instanceof ApiError && (err.isTimeout || err.status === 409)) {
@@ -762,6 +901,27 @@ export function AdminTab({
     } finally {
       setReparseBusy(false);
     }
+  };
+
+  const handleReparse = async () => {
+    const daysNum = Number(reparseDays);
+    const limitNum = Number(reparseLimit);
+    if (!Number.isInteger(daysNum) || daysNum < 0 || daysNum > 3650) {
+      onNotify("时间窗天数需为 0~3650 的整数（0 表示全部）", true);
+      return;
+    }
+    if (!Number.isInteger(limitNum) || limitNum < 0 || limitNum > 5000) {
+      onNotify("条数上限需为 0~5000 的整数（0 表示不限）", true);
+      return;
+    }
+    await executeReparse({
+      allowLlm: reparseAllowLlm,
+      isDemo: 0,
+      scope: reparseScope,
+      days: daysNum,
+      vendor: reparseVendor || null,
+      limit: limitNum,
+    });
   };
 
   const handleCheckReparseStatus = async () => {
@@ -791,6 +951,7 @@ export function AdminTab({
             if (tracked.result && typeof tracked.result.total === "number") {
               setLastReparse(tracked.result as unknown as ReparseResponse);
             }
+            setReparseFinishSeq((n) => n + 1);
             if (tracked.status === "ok") {
               onNotify(tracked.message || "本次历史重解析已完成");
             } else {
@@ -824,6 +985,7 @@ export function AdminTab({
         if (op.result && typeof op.result.total === "number") {
           setLastReparse(op.result as unknown as ReparseResponse);
         }
+        setReparseFinishSeq((n) => n + 1);
         if (op.status === "ok") {
           onNotify(op.message || "历史重解析已完成");
         } else if (op.status === "error") {
@@ -968,14 +1130,19 @@ export function AdminTab({
   const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
   const parsedAliasesPreview = splitAliases(draft.aliasesText);
   const aiSourceError = aiSettings?.source === "error";
-  const sourceLabel =
-    aiSettings?.source === "db"
-      ? "数据库配置"
-      : aiSettings?.source === "env"
-        ? "环境变量回退"
-        : aiSettings?.source === "error"
-          ? "读取异常（已安全降级禁用）"
-          : "未配置";
+  const aiCanForceOverwrite = aiSourceError && !aiSaveReadbackError;
+  const aiActionLocked = !aiSettingsLoaded && !(aiCanForceOverwrite && aiForceOverwrite);
+  const sourceLabel = aiSaveReadbackError
+    ? "保存后读回异常（待核对）"
+    : !aiSettingsLoaded && aiSettingsLoadError && !aiSourceError
+      ? "加载失败（已锁定）"
+      : aiSettings?.source === "db"
+        ? "数据库配置"
+        : aiSettings?.source === "env"
+          ? "环境变量回退"
+          : aiSettings?.source === "error"
+            ? "读取异常（已安全降级禁用）"
+            : "未配置";
 
   return (
     <div className="admin-page">
@@ -1001,8 +1168,73 @@ export function AdminTab({
         )}
       </div>
 
+      {/* 管理后台轻量分段子导航 */}
+      <div className="admin-subnav">
+        <div className="segmented">
+          <button
+            type="button"
+            className={adminSection === "general" ? "active" : ""}
+            onClick={() => setAdminSection("general")}
+          >
+            <Wrench size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            基础配置与运维
+          </button>
+          <button
+            type="button"
+            className={adminSection === "notify" ? "active" : ""}
+            onClick={() => setAdminSection("notify")}
+          >
+            <Bell size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            推送通知与订阅
+          </button>
+          <button
+            type="button"
+            className={adminSection === "vendors" ? "active" : ""}
+            onClick={() => setAdminSection("vendors")}
+          >
+            <Server size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            厂家与机型词典
+          </button>
+          <button
+            type="button"
+            className={adminSection === "parser" ? "active" : ""}
+            onClick={() => setAdminSection("parser")}
+          >
+            <Beaker size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            解析质量与调试
+          </button>
+        </div>
+      </div>
+
+      <div style={{ display: adminSection === "notify" ? undefined : "none" }}>
+        <AdminNotifySection
+          vendors={vendors}
+          onAuthError={handleAuthError}
+          onNotify={onNotify}
+        />
+      </div>
+
+      <div style={{ display: adminSection === "parser" ? undefined : "none" }}>
+        <AdminParserSection
+          vendors={vendors}
+          reparseBusy={reparseBusy}
+          reparsePending={reparsePending}
+          reparsePendingNotice={reparsePendingNotice}
+          reparseChecking={reparseChecking}
+          lastReparse={lastReparse}
+          reparseFinishSeq={reparseFinishSeq}
+          onTriggerReparse={executeReparse}
+          onCheckReparseStatus={handleCheckReparseStatus}
+          onAuthError={handleAuthError}
+          onNotify={onNotify}
+        />
+      </div>
+
       {/* 分区 1 & 分区 3：AI 配置 + 数据采集与运维 */}
-      <div className="admin-grid-top">
+      <div
+        className="admin-grid-top"
+        style={{ display: adminSection === "general" ? undefined : "none" }}
+      >
         {/* 分区 1：AI API 配置 */}
         <section className="panel">
           <div className="panel-header">
@@ -1013,24 +1245,68 @@ export function AdminTab({
             <div className="tag-row">
               <span
                 className={`badge ${
-                  aiSourceError
+                  aiSourceError || Boolean(aiSettingsLoadError)
                     ? "badge-high"
                     : aiSettings?.enabled
                       ? "badge-low"
                       : "badge-neutral"
                 }`}
               >
-                {aiSourceError ? "故障降级" : aiSettings?.enabled ? "已生效" : "已停用"}
+                {aiSaveReadbackError
+                  ? "状态待确认"
+                  : aiSourceError
+                    ? "故障降级"
+                    : aiSettingsLoadError
+                      ? "加载失败"
+                      : aiSettings?.enabled
+                        ? "已生效"
+                        : "已停用"}
               </span>
-              <span className={`badge ${aiSourceError ? "badge-high" : "badge-info"}`}>
+              <span
+                className={`badge ${
+                  aiSourceError || Boolean(aiSettingsLoadError) ? "badge-high" : "badge-info"
+                }`}
+              >
                 来源：{sourceLabel}
               </span>
             </div>
           </div>
 
-          {aiSourceError && (
+          {(aiSourceError || aiSettingsLoadError) && (
             <div className="admin-inline-error" style={{ marginBottom: 12 }}>
-              读取数据库中的 AI 配置时发生异常或内容损坏，系统已自动安全降级为纯规则模式（已禁用 AI 调用）。请检查服务端日志或重新保存一份有效配置覆盖。
+              <div>
+                {aiSettingsLoadError ||
+                  "读取数据库中的 AI 配置时发生异常或内容损坏，系统已自动安全降级为纯规则模式（已禁用 AI 调用）。请检查服务端日志或重试加载。"}
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  marginTop: 8,
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={aiSettingsLoading}
+                  onClick={() => void loadAiSettings()}
+                >
+                  <RefreshCw size={12} className={aiSettingsLoading ? "spin" : ""} />
+                  {aiSettingsLoading ? "重新加载中..." : "重新加载配置"}
+                </button>
+                {aiCanForceOverwrite && (
+                  <label className="admin-checkbox-line" style={{ margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={aiForceOverwrite}
+                      onChange={(e) => setAiForceOverwrite(e.target.checked)}
+                    />
+                    <span>确认以当前表单覆盖损坏配置（将替换库内异常记录）</span>
+                  </label>
+                )}
+              </div>
             </div>
           )}
 
@@ -1218,6 +1494,103 @@ export function AdminTab({
               </div>
             </div>
 
+            <div className="admin-form-grid-3">
+              <div className="admin-field">
+                <label htmlFor="ai-json-mode">JSON Mode 策略</label>
+                <select
+                  id="ai-json-mode"
+                  className="select-input"
+                  value={aiJsonMode}
+                  onChange={(e) => setAiJsonMode(e.target.value as AIJsonMode)}
+                >
+                  <option value="auto">自动（遇 400/422 降级）</option>
+                  <option value="on">强制开启（不支持仍降级）</option>
+                  <option value="off">关闭</option>
+                </select>
+              </div>
+              <div className="admin-field">
+                <label htmlFor="ai-max-round">单轮调用上限（0 不限）</label>
+                <input
+                  id="ai-max-round"
+                  type="number"
+                  min={0}
+                  max={500}
+                  step={1}
+                  className="text-input mono"
+                  value={aiMaxCallsPerRound}
+                  onChange={(e) => setAiMaxCallsPerRound(e.target.value)}
+                />
+              </div>
+              <div className="admin-field">
+                <label htmlFor="ai-max-day">每日调用上限（0 不限）</label>
+                <input
+                  id="ai-max-day"
+                  type="number"
+                  min={0}
+                  max={50000}
+                  step={1}
+                  className="text-input mono"
+                  value={aiMaxCallsPerDay}
+                  onChange={(e) => setAiMaxCallsPerDay(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* 解耦加载的今日与近 7 日 AI 调用统计条 */}
+            <div className="ai-usage-strip">
+              <div className="ai-usage-strip-head">
+                <span className="ai-usage-title">AI 调用用量统计（今日 / 近 7 日）</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={aiUsageLoading}
+                  onClick={() => void loadAiUsage()}
+                >
+                  <RefreshCw size={11} className={aiUsageLoading ? "spin" : ""} />
+                  刷新统计
+                </button>
+              </div>
+              {aiUsage ? (
+                <div className="ai-usage-metrics mono">
+                  <div>
+                    <span className="ai-usage-k">今日调用</span>
+                    <span className="ai-usage-v">
+                      {aiUsage.today.calls}
+                      {aiUsage.limits.max_calls_per_day > 0
+                        ? ` / ${aiUsage.limits.max_calls_per_day}`
+                        : " / 不限"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="ai-usage-k">近7日成功率</span>
+                    <span className="ai-usage-v" style={{ color: "var(--accent-emerald)" }}>
+                      {(aiUsage.summary.success_rate * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="ai-usage-k">平均耗时</span>
+                    <span className="ai-usage-v">{aiUsage.summary.avg_latency_ms} ms</span>
+                  </div>
+                  <div>
+                    <span className="ai-usage-k">近7日 Token</span>
+                    <span className="ai-usage-v">
+                      {aiUsage.summary.total_tokens.toLocaleString()}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="ai-usage-k">JSON降级 / 配额跳过</span>
+                    <span className="ai-usage-v">
+                      {aiUsage.summary.json_fallback_calls} / {aiUsage.summary.quota_skipped}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="admin-field-hint">
+                  {aiUsageLoading ? "正在加载 AI 调用统计..." : "暂无调用统计数据"}
+                </div>
+              )}
+            </div>
+
             {aiTestResult && (
               <div
                 className={`test-result-box ${aiTestResult.ok ? "ok" : "error"}`}
@@ -1247,7 +1620,8 @@ export function AdminTab({
                 type="button"
                 className="btn"
                 onClick={handleTestAi}
-                disabled={aiTesting || aiSaving}
+                disabled={aiTesting || aiSaving || aiSettingsLoading || aiActionLocked}
+                title={aiActionLocked ? "请先成功加载 AI 配置或勾选确认覆盖损坏配置" : undefined}
               >
                 <RefreshCw size={13} className={aiTesting ? "spin" : ""} />
                 {aiTesting ? "测试中..." : "测试连通性"}
@@ -1255,7 +1629,8 @@ export function AdminTab({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={aiSaving || aiTesting}
+                disabled={aiSaving || aiTesting || aiSettingsLoading || aiActionLocked}
+                title={aiActionLocked ? "请先成功加载 AI 配置或勾选确认覆盖损坏配置" : undefined}
               >
                 <Save size={13} />
                 {aiSaving ? "保存中..." : "保存 AI 配置"}
@@ -1362,6 +1737,66 @@ export function AdminTab({
                   {reparseBusy ? "重解析中..." : reparsePending ? "重解析待确认" : "执行重解析"}
                 </button>
               </div>
+              <div className="reparse-filter-grid">
+                <div className="admin-field">
+                  <label htmlFor="reparse-scope">范围（scope）</label>
+                  <select
+                    id="reparse-scope"
+                    className="select-input"
+                    value={reparseScope}
+                    onChange={(e) => setReparseScope(e.target.value as ParserIssueScope)}
+                  >
+                    <option value="all">全量真实帖</option>
+                    <option value="unknown">仅未识别 SKU (unknown)</option>
+                    <option value="general">仅通用兜底 (*:general)</option>
+                    <option value="low_confidence">仅低置信度 (&lt;0.78)</option>
+                    <option value="missing_price">仅缺价帖子</option>
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-days">时间窗</label>
+                  <select
+                    id="reparse-days"
+                    className="select-input"
+                    value={reparseDays}
+                    onChange={(e) => setReparseDays(e.target.value)}
+                  >
+                    <option value="0">全部时间</option>
+                    <option value="7">近 7 天</option>
+                    <option value="30">近 30 天</option>
+                    <option value="90">近 90 天</option>
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-vendor">限定商家</label>
+                  <select
+                    id="reparse-vendor"
+                    className="select-input"
+                    value={reparseVendor}
+                    onChange={(e) => setReparseVendor(e.target.value)}
+                  >
+                    <option value="">全部商家</option>
+                    {vendors.map((v) => (
+                      <option key={v.vendor_id} value={v.name}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-limit">条数上限（0 不限）</label>
+                  <input
+                    id="reparse-limit"
+                    type="number"
+                    min={0}
+                    max={5000}
+                    step={10}
+                    className="text-input mono"
+                    value={reparseLimit}
+                    onChange={(e) => setReparseLimit(e.target.value)}
+                  />
+                </div>
+              </div>
               <label className="admin-checkbox-line">
                 <input
                   type="checkbox"
@@ -1453,10 +1888,15 @@ export function AdminTab({
             )}
           </div>
         </section>
+
+        <AdminDigestSection onNotify={onNotify} onDataChanged={onDataChanged} />
       </div>
 
       {/* 分区 2：监听的 VPS 厂家与机型词典 */}
-      <section className="panel">
+      <section
+        className="panel"
+        style={{ display: adminSection === "vendors" ? undefined : "none" }}
+      >
         <div className="panel-header">
           <div className="panel-title">
             <Server size={16} color="var(--accent-violet)" />
@@ -1933,6 +2373,14 @@ export function AdminTab({
           </div>
         </div>
       </section>
+
+      <div style={{ display: adminSection === "vendors" ? undefined : "none" }}>
+        <AdminRuntimeRulesSection
+          onAuthError={handleAuthError}
+          onDataChanged={onDataChanged}
+          onNotify={onNotify}
+        />
+      </div>
     </div>
   );
 }

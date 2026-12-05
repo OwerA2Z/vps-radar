@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import inspect
 import ipaddress
 import json
 import logging
@@ -24,22 +25,66 @@ from sqlalchemy.engine import Connection, URL
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.cache import api_cache
-from app.config import VENDORS_PATH, get_database_url_obj, get_llm_config
+from app.crypto import (
+    CryptoDecryptionError,
+    ENCRYPTED_PREFIX,
+    decrypt_secret,
+    encrypt_secret,
+    is_forbidden_plaintext_secret,
+)
+from app.config import (
+    DEFAULT_FX_RATES,
+    VENDORS_PATH,
+    get_database_url_obj,
+    get_display_timezone,
+    get_display_timezone_name,
+    get_fx_rates,
+    get_llm_config,
+    get_notify_allow_private_urls,
+)
 from app.db import (
     ADVISORY_LOCK_ADMIN,
+    ADVISORY_LOCK_LLM_USAGE,
     app_settings,
     dialect_insert,
     get_conn,
     get_engine,
     get_write_conn,
+    llm_usage_daily,
     vendor_catalog,
 )
 
 logger = logging.getLogger(__name__)
 
 AI_SETTINGS_KEY = "llm_config"
+NOTIFY_SETTINGS_KEY = "notify_settings"
+FX_SETTINGS_KEY = "fx_rates"
+NON_VPS_KEYWORDS_KEY = "non_vps_keywords"
+DIGEST_SETTINGS_KEY = "digest_settings"
+DIGEST_REVISION_KEY = "digest_revision"
+_NOTIFY_SECRET_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("telegram", "bot_token", "clear_bot_token"),
+    ("bark", "device_key", "clear_device_key"),
+    ("feishu", "webhook_url", "clear_webhook_url"),
+    ("feishu", "secret", "clear_secret"),
+    ("webhook", "url", "clear_url"),
+    ("webhook", "bearer_token", "clear_bearer_token"),
+)
+EDITABLE_FX_CURRENCIES = ("USD", "CAD", "EUR", "HKD", "JPY")
+MAX_NON_VPS_KEYWORDS = 300
+MAX_NON_VPS_KEYWORD_LEN = 64
+DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+DEFAULT_BARK_SERVER_URL = "https://api.day.app"
+VALID_NOTIFY_CHANNELS = ("telegram", "bark", "feishu", "webhook")
+VALID_NOTIFY_ALERT_TYPES = ("bargain_drop", "price_spike", "flip_loop", "high_freq_trader")
+_NOTIFY_ALERT_TYPE_ALIASES: dict[str, str] = {"high_freq": "high_freq_trader"}
+VALID_NOTIFY_MIN_SEVERITIES = ("info", "medium", "high")
+VALID_SUB_DIRECTIONS = ("sell", "buy", "any")
+_QUIET_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_SUB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VENDOR_SEEDED_KEY = "vendor_catalog_seeded"
 VENDOR_REVISION_KEY = "vendor_catalog_revision"
+WATCHLIST_REVISION_KEY = "watchlist_revision"
 OPS_STATE_KEY_PREFIX = "ops_state:"
 VALID_OP_NAMES = ("sync", "reparse")
 DEFAULT_OP_LEASE_SECONDS = 120
@@ -50,6 +95,13 @@ MAX_AI_TEST_RESPONSE_BYTES = 65536
 MAX_AI_REFINE_RESPONSE_BYTES = 131072
 MAX_REGEX_BRACE_UPPER = 16
 MAX_REGEX_UNCERTAIN_REPEATS = 2
+
+VALID_LLM_JSON_MODES = ("auto", "on", "off")
+DEFAULT_LLM_JSON_MODE = "auto"
+DEFAULT_LLM_MAX_CALLS_PER_ROUND = 20
+DEFAULT_LLM_MAX_CALLS_PER_DAY = 200
+MAX_LLM_CALLS_PER_ROUND = 500
+MAX_LLM_CALLS_PER_DAY = 50000
 
 VENDOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SKU_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$")
@@ -98,8 +150,23 @@ class AdminConflictError(ValueError):
     """管理后台资源冲突（映射为 HTTP 409）。"""
 
 
+class AdminStorageError(RuntimeError):
+    """管理后台数据库持久化失败（映射为 HTTP 503，仅携带固定安全文案，绝不暴露 SQL/参数）。"""
+
+
 class AIOutboundError(RuntimeError):
     """AI 出站请求失败的结构化异常（仅携带本地固定安全错误文案）。"""
+
+    def __init__(self, code: str, message: str, *, status_code: int | None = None, latency_ms: int = 0):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.latency_ms = latency_ms
+
+
+class NotifyOutboundError(RuntimeError):
+    """推送出站请求失败的结构化异常（仅携带本地固定安全错误文案）。"""
 
     def __init__(self, code: str, message: str, *, status_code: int | None = None, latency_ms: int = 0):
         super().__init__(message)
@@ -117,6 +184,15 @@ _BUILTIN_DISPLAY_NAMES: dict[str, str] = {}
 _CATALOG_CACHE_LOCK = threading.Lock()
 # key: (db_cache_key, include_disabled) -> (revision, catalog_dict)
 _CATALOG_CACHE: dict[tuple[str, bool], tuple[int, dict[str, Any]]] = {}
+
+_FX_CACHE_LOCK = threading.Lock()
+# key: db_cache_key -> (revision, state["db" | "fallback"], rates_or_none)
+_FX_CACHE: dict[str, tuple[int, str, dict[str, float] | None]] = {}
+
+_JSON_MODE_FALLBACK_LOCK = threading.Lock()
+# key: (normalized_base_url, model_lower) -> 不支持 response_format=json_object
+_JSON_MODE_UNSUPPORTED: set[tuple[str, str]] = set()
+_JSON_MODE_CACHE_EPOCH = 0
 
 _ACTIVE_DB_PATH: ContextVar[Path | None] = ContextVar("vps_radar_active_db_path", default=None)
 _PINNED_CATALOG: ContextVar[dict[str, Any] | None] = ContextVar("vps_radar_pinned_catalog", default=None)
@@ -323,6 +399,7 @@ def build_ai_chat_payload(
     messages: list[dict[str, Any]],
     temperature: float | int | None = 0.1,
     max_tokens: int | None = None,
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     统一构造 OpenAI 兼容 /chat/completions 请求体：
@@ -330,7 +407,8 @@ def build_ai_chat_payload(
     - OpenAI 新代推理兼容模型（gpt-5* / gpt-6* 如 gpt-6-luna）显式设 reasoning_effort='none'、
       使用 max_completion_tokens 且省略 temperature；
     - 其他推理模型省略 temperature；常规非推理模型保留 temperature；
-    - DeepSeek 官方域名（api.deepseek.com）调用 deepseek-flash / deepseek-v4-* 时显式关闭 thinking 提速。
+    - DeepSeek 官方域名（api.deepseek.com）调用 deepseek-flash / deepseek-v4-* 时显式关闭 thinking 提速；
+    - 可选注入 response_format（默认 None，保持连通性测试最小载荷兼容）。
     """
     payload: dict[str, Any] = {
         "model": model,
@@ -354,6 +432,9 @@ def build_ai_chat_payload(
 
     if _is_deepseek_official_host(base_url) and _DEEPSEEK_THINKING_TOGGLE_MODEL_RE.match((model or "").strip()):
         payload["thinking"] = {"type": "disabled"}
+
+    if response_format is not None:
+        payload["response_format"] = response_format
 
     return payload
 
@@ -458,6 +539,65 @@ def validate_timeout_seconds(raw: Any) -> float:
     return round(val, 2)
 
 
+def validate_llm_json_mode(raw: Any, *, default: str = DEFAULT_LLM_JSON_MODE) -> str:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if not isinstance(raw, str):
+        raise AdminValidationError("json_mode 必须是 auto / on / off")
+    norm = raw.strip().lower()
+    if norm not in VALID_LLM_JSON_MODES:
+        raise AdminValidationError("json_mode 必须是 auto / on / off")
+    return norm
+
+
+def validate_llm_quota(raw: Any, field_name: str, *, default: int, max_val: int) -> int:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise AdminValidationError(f"{field_name} 必须是整数")
+    if raw < 0 or raw > max_val:
+        raise AdminValidationError(f"{field_name} 必须在 0~{max_val} 之间（0 表示不限）")
+    return int(raw)
+
+
+def _json_mode_cache_key(base_url: str, model: str) -> tuple[str, str]:
+    norm = _normalize_url_origin_path(base_url)
+    url_key = f"{norm[0]}://{norm[1]}:{norm[2]}{norm[3]}" if norm is not None else (base_url or "").strip().lower().rstrip("/")
+    return (url_key, (model or "").strip().lower())
+
+
+def get_llm_json_mode_cache_epoch() -> int:
+    with _JSON_MODE_FALLBACK_LOCK:
+        return _JSON_MODE_CACHE_EPOCH
+
+
+def is_llm_json_mode_unsupported(base_url: str, model: str) -> bool:
+    key = _json_mode_cache_key(base_url, model)
+    with _JSON_MODE_FALLBACK_LOCK:
+        return key in _JSON_MODE_UNSUPPORTED
+
+
+def mark_llm_json_mode_unsupported(
+    base_url: str,
+    model: str,
+    *,
+    expected_epoch: int | None = None,
+) -> bool:
+    key = _json_mode_cache_key(base_url, model)
+    with _JSON_MODE_FALLBACK_LOCK:
+        if expected_epoch is not None and _JSON_MODE_CACHE_EPOCH != expected_epoch:
+            return False
+        _JSON_MODE_UNSUPPORTED.add(key)
+        return True
+
+
+def clear_llm_json_mode_fallback_cache() -> None:
+    global _JSON_MODE_CACHE_EPOCH
+    with _JSON_MODE_FALLBACK_LOCK:
+        _JSON_MODE_CACHE_EPOCH += 1
+        _JSON_MODE_UNSUPPORTED.clear()
+
+
 def mask_api_key(api_key: str | None) -> str:
     key = (api_key or "").strip()
     if not key:
@@ -499,33 +639,124 @@ def _sanitize_public_base_url(raw: str) -> str:
         return ""
 
 
-def _resolve_and_verify_ai_host(hostname: str, port: int, *, allow_private: bool) -> None:
-    """发送前对 hostname 执行 DNS 解析，校验全部解析出的 IP 均非受限私网/环回/链路本地/保留/CGNAT 地址。"""
-    if _is_private_or_local_host(hostname):
-        if not allow_private:
-            raise AIOutboundError("private_ip", "目标地址属于受限内网或本机地址，已拒绝出站")
-        return
+def _format_ai_host_header(hostname: str, explicit_port: int | None) -> str:
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    if explicit_port is None:
+        return host_fmt
+    return f"{host_fmt}:{explicit_port}"
 
-    if allow_private:
-        return
+
+def _encode_ai_sni_hostname(hostname: str) -> str:
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _resolve_and_verify_ai_host(hostname: str, port: int, *, allow_private: bool) -> list[str]:
+    """
+    发送前对 hostname 执行 DNS 解析并返回经安全校验的目标 IP 列表（供调用方直接绑定 IP 建连，
+    彻底消除 DNS 重绑定 TOCTOU）；未允许私网时拒绝任何私网/环回/链路本地/保留/CGNAT 地址。
+    """
+    cleaned = hostname.strip()
+    if not cleaned:
+        raise AIOutboundError("dns_failed", "目标主机名不能为空")
 
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if not allow_private and _is_private_or_local_host(str(ip_obj)):
+            raise AIOutboundError("private_ip", "目标地址属于受限内网或本机地址，已拒绝出站")
+        return [str(ip_obj)]
+
+    if not allow_private and _is_private_or_local_host(cleaned):
+        raise AIOutboundError("private_ip", "目标地址属于受限内网或本机地址，已拒绝出站")
+
+    try:
+        infos = socket.getaddrinfo(cleaned, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise AIOutboundError("dns_failed", "目标域名解析失败") from exc
 
     resolved_ips: list[str] = []
+    seen_ips: set[str] = set()
     for info in infos:
         sockaddr = info[4]
         if sockaddr and len(sockaddr) >= 1 and isinstance(sockaddr[0], str):
-            resolved_ips.append(sockaddr[0])
+            ip_str = sockaddr[0]
+            if ip_str not in seen_ips:
+                seen_ips.add(ip_str)
+                resolved_ips.append(ip_str)
 
     if not resolved_ips:
         raise AIOutboundError("dns_failed", "目标域名解析失败")
 
-    for ip_str in resolved_ips:
-        if _is_private_or_local_host(ip_str):
-            raise AIOutboundError("private_ip", "目标域名解析到受限内网或本机地址，已拒绝出站")
+    if not allow_private:
+        for ip_str in resolved_ips:
+            if _is_private_or_local_host(ip_str):
+                raise AIOutboundError("private_ip", "目标域名解析到受限内网或本机地址，已拒绝出站")
+    return resolved_ips
+
+
+def _read_ai_stream_response(
+    resp: Any,
+    *,
+    t0: float,
+    timeout_seconds: float,
+    max_bytes: int,
+) -> tuple[dict[str, Any], int]:
+    status_code = int(resp.status_code)
+    elapsed = time.monotonic() - t0
+    latency_ms = int(round(elapsed * 1000))
+    if elapsed > timeout_seconds:
+        raise AIOutboundError("timeout", "请求超时", latency_ms=latency_ms)
+    if 300 <= status_code < 400:
+        raise AIOutboundError(
+            "redirect_blocked",
+            f"目标地址返回重定向 (HTTP {status_code})，已拒绝跟随",
+            status_code=status_code,
+            latency_ms=latency_ms,
+        )
+    if status_code >= 400:
+        raise AIOutboundError(
+            "http_error",
+            _fixed_http_error_message(status_code),
+            status_code=status_code,
+            latency_ms=latency_ms,
+        )
+
+    chunks: list[bytes] = []
+    total_len = 0
+    for chunk in resp.iter_bytes():
+        elapsed = time.monotonic() - t0
+        if elapsed > timeout_seconds:
+            raise AIOutboundError("timeout", "请求超时", latency_ms=int(round(elapsed * 1000)))
+        if not chunk:
+            continue
+        total_len += len(chunk)
+        if total_len > max_bytes:
+            raise AIOutboundError(
+                "oversized",
+                "上游响应体超过大小限制",
+                latency_ms=int(round(elapsed * 1000)),
+            )
+        chunks.append(chunk)
+
+    elapsed = time.monotonic() - t0
+    latency_ms = int(round(elapsed * 1000))
+    if elapsed > timeout_seconds:
+        raise AIOutboundError("timeout", "请求超时", latency_ms=latency_ms)
+
+    raw_bytes = b"".join(chunks)
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise AIOutboundError("invalid_json", "上游响应格式无效", latency_ms=latency_ms) from exc
+    if not isinstance(data, dict):
+        raise AIOutboundError("invalid_json", "上游响应格式无效", latency_ms=latency_ms)
+    return data, latency_ms
 
 
 def post_ai_chat_completion(
@@ -537,84 +768,107 @@ def post_ai_chat_completion(
     max_bytes: int = MAX_AI_REFINE_RESPONSE_BYTES,
 ) -> tuple[dict[str, Any], int]:
     """
-    统一 AI 出站安全发送器（供连通性测试与解析提纯共用）：
+    统一 AI 出站安全发送器（供连通性测试、解析提纯与简报润色共用）：
     1. 统一执行 validate_ai_base_url 出站策略校验；
-    2. 发送前通过 socket.getaddrinfo 解析并校验全部目标 IP（除非 LLM_ALLOW_PRIVATE_URLS=1）；
-    3. 使用 client.stream("POST", ...) 流式读取，严格强制端到端总超时与响应体字节上限。
+    2. 解析并校验全部目标 IP，向已验 IP 建连并保留原始 Host 头与 TLS sni_hostname（严格证书主机名校验）；
+    3. 共享 httpx.Client 显式设置 trust_env=False、follow_redirects=False、verify=True；
+    4. 流式读取并强制端到端总超时与响应体字节上限，始终关闭响应句柄。
     """
     validated_url = validate_ai_base_url(base_url)
     if not validated_url:
         raise AdminValidationError("base_url 不能为空")
 
     parsed = urlsplit(validated_url)
-    hostname = parsed.hostname or ""
-    port = parsed.port if parsed.port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").strip()
+    explicit_port = parsed.port
+    effective_port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
     allow_private = _env_flag("LLM_ALLOW_PRIVATE_URLS")
 
     t0 = time.monotonic()
-    _resolve_and_verify_ai_host(hostname, port, allow_private=allow_private)
+    verified_ips = _resolve_and_verify_ai_host(hostname, effective_port, allow_private=allow_private)
 
-    url = f"{validated_url.rstrip('/')}/chat/completions"
+    original_url = f"{validated_url.rstrip('/')}/chat/completions"
+    path_part = f"{(parsed.path or '').rstrip('/')}/chat/completions"
+    port_part = f":{explicit_port}" if explicit_port is not None else ""
+    host_header = _format_ai_host_header(hostname, explicit_port)
+
     headers = {
+        "Host": host_header,
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    extensions: dict[str, Any] = {}
+    if scheme == "https":
+        extensions["sni_hostname"] = _encode_ai_sni_hostname(hostname)
 
+    origin_key = (scheme, hostname.lower(), effective_port)
     try:
         from app.parser import _get_llm_client
 
-        client = _get_llm_client()
+        origin_isolated = False
+        try:
+            sig = inspect.signature(_get_llm_client)
+            accepts_origin = "origin" in sig.parameters
+        except (TypeError, ValueError):
+            accepts_origin = False
+
+        if accepts_origin:
+            client = _get_llm_client(origin=origin_key)
+            origin_isolated = True
+        else:
+            client = _get_llm_client()
+
         timeout_obj = httpx.Timeout(timeout_seconds)
+
+        if isinstance(client, httpx.Client):
+            req_headers = headers if origin_isolated else {**headers, "Connection": "close"}
+            candidates = verified_ips[:3]
+            last_connect_exc: Exception | None = None
+            for idx, target_ip in enumerate(candidates):
+                ip_host = f"[{target_ip}]" if ":" in target_ip else target_ip
+                pinned_url = f"{scheme}://{ip_host}{port_part}{path_part}"
+                req = client.build_request(
+                    "POST",
+                    pinned_url,
+                    headers=req_headers,
+                    json=payload,
+                    timeout=timeout_obj,
+                    extensions=extensions,
+                )
+                try:
+                    resp = client.send(req, stream=True)
+                    try:
+                        return _read_ai_stream_response(
+                            resp,
+                            t0=t0,
+                            timeout_seconds=timeout_seconds,
+                            max_bytes=max_bytes,
+                        )
+                    finally:
+                        resp.close()
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    last_connect_exc = exc
+                    if idx + 1 < len(candidates):
+                        continue
+                    raise
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            raise AIOutboundError("network", "网络连接失败", latency_ms=latency_ms) from last_connect_exc
+
+        # 兼容仅实现 .stream(...) 的自定义单测桩客户端
         with client.stream(
             "POST",
-            url,
+            original_url,
             headers=headers,
             json=payload,
             timeout=timeout_obj,
         ) as resp:
-            status_code = int(resp.status_code)
-            elapsed = time.monotonic() - t0
-            latency_ms = int(round(elapsed * 1000))
-            if elapsed > timeout_seconds:
-                raise AIOutboundError("timeout", "请求超时", latency_ms=latency_ms)
-            if status_code >= 400:
-                raise AIOutboundError(
-                    "http_error",
-                    _fixed_http_error_message(status_code),
-                    status_code=status_code,
-                    latency_ms=latency_ms,
-                )
-
-            chunks: list[bytes] = []
-            total_len = 0
-            for chunk in resp.iter_bytes():
-                elapsed = time.monotonic() - t0
-                if elapsed > timeout_seconds:
-                    raise AIOutboundError("timeout", "请求超时", latency_ms=int(round(elapsed * 1000)))
-                if not chunk:
-                    continue
-                total_len += len(chunk)
-                if total_len > max_bytes:
-                    raise AIOutboundError(
-                        "oversized",
-                        "上游响应体超过大小限制",
-                        latency_ms=int(round(elapsed * 1000)),
-                    )
-                chunks.append(chunk)
-
-        elapsed = time.monotonic() - t0
-        latency_ms = int(round(elapsed * 1000))
-        if elapsed > timeout_seconds:
-            raise AIOutboundError("timeout", "请求超时", latency_ms=latency_ms)
-
-        raw_bytes = b"".join(chunks)
-        try:
-            data = json.loads(raw_bytes.decode("utf-8"))
-        except Exception as exc:
-            raise AIOutboundError("invalid_json", "上游响应格式无效", latency_ms=latency_ms) from exc
-        if not isinstance(data, dict):
-            raise AIOutboundError("invalid_json", "上游响应格式无效", latency_ms=latency_ms)
-        return data, latency_ms
+            return _read_ai_stream_response(
+                resp,
+                t0=t0,
+                timeout_seconds=timeout_seconds,
+                max_bytes=max_bytes,
+            )
     except (AIOutboundError, AdminValidationError):
         raise
     except httpx.TimeoutException as exc:
@@ -999,6 +1253,13 @@ def _read_db_ai_setting(
         if not isinstance(parsed, dict):
             logger.warning("app_settings[%s] 内容非 JSON 对象，安全降级禁用 LLM", AI_SETTINGS_KEY)
             return "error", None, None
+        raw_stored_key = parsed.get("api_key")
+        if isinstance(raw_stored_key, str) and raw_stored_key.strip():
+            try:
+                parsed["api_key"] = decrypt_secret(raw_stored_key.strip())
+            except CryptoDecryptionError:
+                logger.warning("app_settings[%s] 静态凭据解密失败，安全降级禁用 LLM", AI_SETTINGS_KEY)
+                return "error", None, None
         return "ok", parsed, str(row["updated_at"])
     except SQLAlchemyError as exc:
         if _is_missing_table_error(exc):
@@ -1030,6 +1291,9 @@ def get_effective_ai_config(db_path: Path | None = None) -> dict[str, Any]:
             "model": "",
             "timeout": float(env_cfg["timeout"]),
             "timeout_seconds": float(env_cfg["timeout"]),
+            "json_mode": DEFAULT_LLM_JSON_MODE,
+            "max_calls_per_round": DEFAULT_LLM_MAX_CALLS_PER_ROUND,
+            "max_calls_per_day": DEFAULT_LLM_MAX_CALLS_PER_DAY,
             "source": "error",
             "updated_at": None,
         }
@@ -1040,6 +1304,24 @@ def get_effective_ai_config(db_path: Path | None = None) -> dict[str, Any]:
     db_timeout = (db_cfg or {}).get("timeout_seconds")
     db_enabled = (db_cfg or {}).get("enabled") if db_cfg is not None else None
     db_key_cleared = bool((db_cfg or {}).get("api_key_cleared", False))
+
+    raw_json_mode = (db_cfg or {}).get("json_mode")
+    json_mode = (
+        str(raw_json_mode).strip().lower()
+        if isinstance(raw_json_mode, str) and str(raw_json_mode).strip().lower() in VALID_LLM_JSON_MODES
+        else DEFAULT_LLM_JSON_MODE
+    )
+    raw_max_round = (db_cfg or {}).get("max_calls_per_round")
+    if isinstance(raw_max_round, int) and not isinstance(raw_max_round, bool) and 0 <= raw_max_round <= MAX_LLM_CALLS_PER_ROUND:
+        max_calls_per_round = int(raw_max_round)
+    else:
+        max_calls_per_round = DEFAULT_LLM_MAX_CALLS_PER_ROUND
+
+    raw_max_day = (db_cfg or {}).get("max_calls_per_day")
+    if isinstance(raw_max_day, int) and not isinstance(raw_max_day, bool) and 0 <= raw_max_day <= MAX_LLM_CALLS_PER_DAY:
+        max_calls_per_day = int(raw_max_day)
+    else:
+        max_calls_per_day = DEFAULT_LLM_MAX_CALLS_PER_DAY
 
     env_base_url = str(env_cfg["base_url"]).strip().rstrip("/")
     env_api_key = str(env_cfg["api_key"]).strip()
@@ -1085,6 +1367,9 @@ def get_effective_ai_config(db_path: Path | None = None) -> dict[str, Any]:
         "model": model,
         "timeout": timeout_seconds,
         "timeout_seconds": timeout_seconds,
+        "json_mode": json_mode,
+        "max_calls_per_round": max_calls_per_round,
+        "max_calls_per_day": max_calls_per_day,
         "source": source,
         "updated_at": updated_at,
     }
@@ -1098,6 +1383,9 @@ def get_public_ai_settings(db_path: Path | None = None) -> dict[str, Any]:
         "base_url": _sanitize_public_base_url(str(eff["base_url"])),
         "model": str(eff["model"]),
         "timeout_seconds": float(eff["timeout_seconds"]),
+        "json_mode": str(eff["json_mode"]),
+        "max_calls_per_round": int(eff["max_calls_per_round"]),
+        "max_calls_per_day": int(eff["max_calls_per_day"]),
         "has_api_key": bool(eff["api_key"]),
         "api_key_masked": mask_api_key(str(eff["api_key"])),
         "source": str(eff["source"]),
@@ -1114,12 +1402,29 @@ def save_ai_settings(payload: dict[str, Any], db_path: Path | None = None) -> di
     model = _validate_text(payload.get("model") or "", "model", required=False, max_len=128)
     timeout_seconds = validate_timeout_seconds(payload.get("timeout_seconds", 15.0))
     clear_api_key = bool(payload.get("clear_api_key", False))
+    json_mode = validate_llm_json_mode(payload.get("json_mode"), default=DEFAULT_LLM_JSON_MODE)
+    max_calls_per_round = validate_llm_quota(
+        payload.get("max_calls_per_round"),
+        "max_calls_per_round",
+        default=DEFAULT_LLM_MAX_CALLS_PER_ROUND,
+        max_val=MAX_LLM_CALLS_PER_ROUND,
+    )
+    max_calls_per_day = validate_llm_quota(
+        payload.get("max_calls_per_day"),
+        "max_calls_per_day",
+        default=DEFAULT_LLM_MAX_CALLS_PER_DAY,
+        max_val=MAX_LLM_CALLS_PER_DAY,
+    )
 
     raw_api_key = payload.get("api_key")
     new_api_key: str | None = None
     if raw_api_key is not None:
         cleaned_key = _validate_text(raw_api_key, "api_key", required=False, max_len=512)
         if cleaned_key:
+            if is_forbidden_plaintext_secret(cleaned_key):
+                raise AdminValidationError(
+                    f"未启用静态加密时，凭据不能以系统保留前缀 {ENCRYPTED_PREFIX} 开头"
+                )
             new_api_key = cleaned_key
 
     env_cfg = get_llm_config()
@@ -1143,7 +1448,18 @@ def save_ai_settings(payload: dict[str, Any], db_path: Path | None = None) -> di
             except json.JSONDecodeError:
                 existing_db = {}
 
-        existing_db_key = str(existing_db.get("api_key") or "").strip()
+        raw_existing_db_key = str(existing_db.get("api_key") or "").strip()
+        existing_db_key = ""
+        if raw_existing_db_key:
+            try:
+                existing_db_key = decrypt_secret(raw_existing_db_key)
+            except CryptoDecryptionError:
+                if clear_api_key or new_api_key is not None:
+                    existing_db_key = ""
+                else:
+                    raise AdminStorageError(
+                        "现有加密 AI API Key 无法解密，请检查 APP_SECRET_KEY 或重新填写/清空密钥"
+                    ) from None
         existing_db_url = str(existing_db.get("base_url") or "").strip().rstrip("/")
         existing_key_cleared = bool(existing_db.get("api_key_cleared", False))
 
@@ -1172,10 +1488,13 @@ def save_ai_settings(payload: dict[str, Any], db_path: Path | None = None) -> di
         to_store = {
             "enabled": enabled,
             "base_url": base_url,
-            "api_key": saved_key,
+            "api_key": encrypt_secret(saved_key) if saved_key else "",
             "api_key_cleared": saved_key_cleared,
             "model": model,
             "timeout_seconds": timeout_seconds,
+            "json_mode": json_mode,
+            "max_calls_per_round": max_calls_per_round,
+            "max_calls_per_day": max_calls_per_day,
         }
         now_iso = _next_monotonic_iso(prev_updated_at)
         stmt = dialect_insert(conn, app_settings).values(
@@ -1192,10 +1511,11 @@ def save_ai_settings(payload: dict[str, Any], db_path: Path | None = None) -> di
         )
         conn.execute(stmt)
 
-    # 事务提交后重置 LLM 连接池并清理 API 缓存
+    # 事务提交后重置 LLM 连接池、清除 JSON Mode 降级缓存并清理 API 缓存
     from app.parser import close_llm_client
 
     close_llm_client()
+    clear_llm_json_mode_fallback_cache()
     api_cache.clear()
     return get_public_ai_settings(db_path=db_path)
 
@@ -1299,12 +1619,322 @@ def test_ai_connection(payload: dict[str, Any] | None = None, db_path: Path | No
         }
 
 
+# ==================== LLM 每日配额与调用统计 ====================
+
+
+def _current_usage_day(now_dt: datetime | None = None) -> str:
+    ref = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return ref.astimezone(get_display_timezone()).strftime("%Y-%m-%d")
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        iv = int(val)
+        return iv if iv > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def try_reserve_llm_daily_quota(
+    max_calls_per_day: int,
+    db_path: Path | None = None,
+) -> tuple[bool, str, str]:
+    """
+    发起外网 LLM 请求前原子检查并预占每日调用配额，返回 (allowed, day, status)：
+    - status="reserved": 成功在 llm_usage_daily 原子递增 calls += 1，调用方应在结束后结算 record_llm_usage_result；
+    - status="quota_exceeded": 今日 calls >= max_calls_per_day，累加 quota_skipped += 1 并拒绝放行；
+    - status="storage_error": 当 max_calls_per_day > 0 且数据库文件缺失或读写异常时严格 fail-closed 熔断拒绝出站；
+    - status="unlimited_storage_error": 当 max_calls_per_day <= 0（不限）且写库异常时允许放行，但不结算结果（防 success_calls > calls）；
+    - status="no_db": 仅当 max_calls_per_day <= 0（不限）且本地 SQLite 文件尚未创建时放行且不结算结果。
+    """
+    day = _current_usage_day()
+    limit = max(0, int(max_calls_per_day))
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        if limit > 0:
+            logger.warning("预占 LLM 每日配额时数据库文件不存在（已 fail-closed 熔断回退规则模式）")
+            return False, day, "storage_error"
+        return True, day, "no_db"
+
+    now_iso = _now_iso()
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_LLM_USAGE) as conn:
+            row = conn.execute(
+                select(llm_usage_daily.c.calls).where(llm_usage_daily.c.day == day)
+            ).mappings().first()
+            cur_calls = int(row["calls"]) if row else 0
+            if limit > 0 and cur_calls >= limit:
+                stmt = dialect_insert(conn, llm_usage_daily).values(
+                    day=day,
+                    calls=0,
+                    success_calls=0,
+                    failed_calls=0,
+                    json_fallback_calls=0,
+                    quota_skipped=1,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    total_latency_ms=0,
+                    updated_at=now_iso,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["day"],
+                    set_={
+                        "quota_skipped": llm_usage_daily.c.quota_skipped + 1,
+                        "updated_at": now_iso,
+                    },
+                )
+                conn.execute(stmt)
+                return False, day, "quota_exceeded"
+
+            stmt = dialect_insert(conn, llm_usage_daily).values(
+                day=day,
+                calls=1,
+                success_calls=0,
+                failed_calls=0,
+                json_fallback_calls=0,
+                quota_skipped=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                total_latency_ms=0,
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["day"],
+                set_={
+                    "calls": llm_usage_daily.c.calls + 1,
+                    "updated_at": now_iso,
+                },
+            )
+            conn.execute(stmt)
+        return True, day, "reserved"
+    except SQLAlchemyError as exc:
+        if limit > 0:
+            logger.warning(
+                "预占 LLM 每日配额发生数据库异常（已 fail-closed 熔断回退规则模式）: %s",
+                exc.__class__.__name__,
+            )
+            return False, day, "storage_error"
+        logger.warning(
+            "记录无限配额 LLM 调用次数发生数据库异常（跳过统计结算）: %s",
+            exc.__class__.__name__,
+        )
+        return True, day, "unlimited_storage_error"
+
+
+def record_llm_usage_result(
+    day: str,
+    *,
+    success: bool,
+    json_fallback: bool = False,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    latency_ms: int = 0,
+    db_path: Path | None = None,
+) -> None:
+    """记录单次 LLM 调用的结果（成功/失败、JSON 降级、Token 与耗时）。"""
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return
+
+    day_clean = (day or _current_usage_day())[:10]
+    ok_inc = 1 if success else 0
+    fail_inc = 0 if success else 1
+    fb_inc = 1 if json_fallback else 0
+    p_tok = _safe_nonneg_int(prompt_tokens)
+    c_tok = _safe_nonneg_int(completion_tokens)
+    t_tok = _safe_nonneg_int(total_tokens) or (p_tok + c_tok)
+    lat = _safe_nonneg_int(latency_ms)
+    now_iso = _now_iso()
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_LLM_USAGE) as conn:
+            stmt = dialect_insert(conn, llm_usage_daily).values(
+                day=day_clean,
+                calls=0,
+                success_calls=ok_inc,
+                failed_calls=fail_inc,
+                json_fallback_calls=fb_inc,
+                quota_skipped=0,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=t_tok,
+                total_latency_ms=lat,
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["day"],
+                set_={
+                    "success_calls": llm_usage_daily.c.success_calls + ok_inc,
+                    "failed_calls": llm_usage_daily.c.failed_calls + fail_inc,
+                    "json_fallback_calls": llm_usage_daily.c.json_fallback_calls + fb_inc,
+                    "prompt_tokens": llm_usage_daily.c.prompt_tokens + p_tok,
+                    "completion_tokens": llm_usage_daily.c.completion_tokens + c_tok,
+                    "total_tokens": llm_usage_daily.c.total_tokens + t_tok,
+                    "total_latency_ms": llm_usage_daily.c.total_latency_ms + lat,
+                    "updated_at": now_iso,
+                },
+            )
+            conn.execute(stmt)
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return
+        logger.warning("写入 LLM 调用统计发生数据库异常（已忽略）: %s", exc.__class__.__name__)
+
+
+def record_llm_quota_skipped(db_path: Path | None = None, day: str | None = None) -> None:
+    """记录因单轮配额超限导致的 LLM 跳过次数。"""
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return
+
+    day_clean = (day or _current_usage_day())[:10]
+    now_iso = _now_iso()
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_LLM_USAGE) as conn:
+            stmt = dialect_insert(conn, llm_usage_daily).values(
+                day=day_clean,
+                calls=0,
+                success_calls=0,
+                failed_calls=0,
+                json_fallback_calls=0,
+                quota_skipped=1,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                total_latency_ms=0,
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["day"],
+                set_={
+                    "quota_skipped": llm_usage_daily.c.quota_skipped + 1,
+                    "updated_at": now_iso,
+                },
+            )
+            conn.execute(stmt)
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return
+        logger.warning("写入 LLM 配额跳过统计发生数据库异常（已忽略）: %s", exc.__class__.__name__)
+
+
+def _format_usage_metrics(row: dict[str, Any]) -> dict[str, Any]:
+    calls = int(row.get("calls") or 0)
+    success_calls = int(row.get("success_calls") or 0)
+    failed_calls = int(row.get("failed_calls") or 0)
+    finished = success_calls + failed_calls
+    denom = finished if finished > 0 else calls
+    success_rate = round(success_calls / denom, 4) if denom > 0 else 0.0
+    total_latency_ms = int(row.get("total_latency_ms") or 0)
+    avg_latency_ms = int(round(total_latency_ms / denom)) if denom > 0 else 0
+    return {
+        "calls": calls,
+        "success_calls": success_calls,
+        "failed_calls": failed_calls,
+        "json_fallback_calls": int(row.get("json_fallback_calls") or 0),
+        "quota_skipped": int(row.get("quota_skipped") or 0),
+        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+        "completion_tokens": int(row.get("completion_tokens") or 0),
+        "total_tokens": int(row.get("total_tokens") or 0),
+        "total_latency_ms": total_latency_ms,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+    }
+
+
+def get_llm_usage_summary(days: int = 7, db_path: Path | None = None) -> dict[str, Any]:
+    """返回今日与近 N 日的 LLM 调用统计明细及汇总（含成功率、平均耗时与当日剩余配额）。"""
+    eff_days = max(1, min(int(days), 90))
+    display_tz = get_display_timezone()
+    tz_name = get_display_timezone_name(display_tz)
+    now_local = datetime.now(timezone.utc).astimezone(display_tz)
+    today_str = now_local.strftime("%Y-%m-%d")
+    start_str = (now_local - timedelta(days=eff_days - 1)).strftime("%Y-%m-%d")
+
+    eff_cfg = get_effective_ai_config(db_path=db_path)
+    max_day = int(eff_cfg["max_calls_per_day"])
+    max_round = int(eff_cfg["max_calls_per_round"])
+
+    rows_by_day: dict[str, dict[str, Any]] = {}
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if not missing:
+        try:
+            engine = get_engine(db_path=resolved)
+            with engine.connect() as conn:
+                db_rows = conn.execute(
+                    select(llm_usage_daily)
+                    .where(llm_usage_daily.c.day >= start_str)
+                    .order_by(llm_usage_daily.c.day.desc())
+                ).mappings().all()
+            for r in db_rows:
+                rows_by_day[str(r["day"])] = dict(r)
+        except SQLAlchemyError as exc:
+            if not _is_missing_table_error(exc):
+                logger.warning("读取 llm_usage_daily 发生数据库异常: %s", exc.__class__.__name__)
+
+    daily_list: list[dict[str, Any]] = []
+    totals: dict[str, int] = {
+        "calls": 0,
+        "success_calls": 0,
+        "failed_calls": 0,
+        "json_fallback_calls": 0,
+        "quota_skipped": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "total_latency_ms": 0,
+    }
+    for offset in range(eff_days):
+        day_str = (now_local - timedelta(days=offset)).strftime("%Y-%m-%d")
+        raw_row = rows_by_day.get(day_str) or {}
+        metrics = _format_usage_metrics(raw_row)
+        daily_list.append({"day": day_str, **metrics})
+        for k in totals:
+            totals[k] += int(metrics[k])
+
+    today_metrics = _format_usage_metrics(rows_by_day.get(today_str) or {})
+    remaining_today = None if max_day <= 0 else max(0, max_day - today_metrics["calls"])
+
+    return {
+        "timezone": tz_name,
+        "days": eff_days,
+        "limits": {
+            "json_mode": str(eff_cfg["json_mode"]),
+            "max_calls_per_round": max_round,
+            "max_calls_per_day": max_day,
+        },
+        "today": {
+            "day": today_str,
+            **today_metrics,
+            "remaining_calls_today": remaining_today,
+        },
+        "summary": _format_usage_metrics(totals),
+        "daily": daily_list,
+    }
+
+
 # ==================== VPS 厂家与机型词典读写 ====================
 
 
 def invalidate_vendor_catalog_cache() -> None:
     with _CATALOG_CACHE_LOCK:
         _CATALOG_CACHE.clear()
+
+
+def invalidate_fx_rates_cache() -> None:
+    with _FX_CACHE_LOCK:
+        _FX_CACHE.clear()
 
 
 def _fallback_default_catalog() -> dict[str, Any]:
@@ -1426,11 +2056,102 @@ def get_vendor_catalog_revision_from_conn(conn: Connection) -> int:
         return 0
 
 
+def _read_persisted_revision(setting_key: str, db_path: Path | None = None) -> int:
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return 0
+    try:
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json).where(app_settings.c.key == setting_key)
+            ).first()
+        if not row or row[0] is None:
+            return 0
+        return int(json.loads(str(row[0])))
+    except (SQLAlchemyError, ValueError, TypeError, json.JSONDecodeError):
+        return 0
+
+
+def get_persisted_catalog_revision(db_path: Path | None = None) -> int:
+    """轻量单值读取当前持久化的目录/规则版本号（用于多进程 API 缓存键）。"""
+    return _read_persisted_revision(VENDOR_REVISION_KEY, db_path=db_path)
+
+
+def get_persisted_watchlist_revision(db_path: Path | None = None) -> int:
+    """轻量单值读取当前持久化的关注列表版本号（用于多进程 API 缓存键）。"""
+    return _read_persisted_revision(WATCHLIST_REVISION_KEY, db_path=db_path)
+
+
+def get_persisted_digest_revision(db_path: Path | None = None) -> int:
+    """轻量单值读取当前持久化的行情简报版本号（用于多进程 API 缓存键）。"""
+    return _read_persisted_revision(DIGEST_REVISION_KEY, db_path=db_path)
+
+
+def bump_digest_revision_in_conn(conn: Connection, now_iso: str | None = None) -> int:
+    """在当前写事务内原子递增 app_settings['digest_revision']。"""
+    ts = now_iso or _now_iso()
+    row = conn.execute(
+        select(app_settings.c.value_json).where(app_settings.c.key == DIGEST_REVISION_KEY)
+    ).first()
+    current = 0
+    if row and row[0] is not None:
+        try:
+            current = int(json.loads(str(row[0])))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            current = 0
+    next_rev = current + 1
+    stmt = dialect_insert(conn, app_settings).values(
+        key=DIGEST_REVISION_KEY,
+        value_json=str(next_rev),
+        updated_at=ts,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["key"],
+        set_={
+            "value_json": stmt.excluded.value_json,
+            "updated_at": stmt.excluded.updated_at,
+        },
+    )
+    conn.execute(stmt)
+    return next_rev
+
+
+def bump_watchlist_revision_in_conn(conn: Connection, now_iso: str | None = None) -> int:
+    """在当前写事务内原子递增 app_settings['watchlist_revision']。"""
+    ts = now_iso or _now_iso()
+    row = conn.execute(
+        select(app_settings.c.value_json).where(app_settings.c.key == WATCHLIST_REVISION_KEY)
+    ).first()
+    current = 0
+    if row and row[0] is not None:
+        try:
+            current = int(json.loads(str(row[0])))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            current = 0
+    next_rev = current + 1
+    stmt = dialect_insert(conn, app_settings).values(
+        key=WATCHLIST_REVISION_KEY,
+        value_json=str(next_rev),
+        updated_at=ts,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["key"],
+        set_={
+            "value_json": stmt.excluded.value_json,
+            "updated_at": stmt.excluded.updated_at,
+        },
+    )
+    conn.execute(stmt)
+    return next_rev
+
+
 def _build_single_sql_catalog_stmt(include_disabled: bool):
     """
-    构造单条 SQL 语句同时读取 revision、seeded 标记、总行数与 vendor_catalog 数据行：
+    构造单条 SQL 语句同时读取 revision、seeded 标记、non_vps_keywords、总行数与 vendor_catalog 数据行：
     - 使用 SELECT 1 单行锚点 LEFT OUTER JOIN vendor_catalog，空目录时也稳定返回 1 行含准确 revision 的哨兵行；
-    - 确保在 PostgreSQL 默认 READ COMMITTED 下 revision 与目录数据严格来自同一条语句的单一快照。
+    - 确保在 PostgreSQL 默认 READ COMMITTED 下 revision、非 VPS 过滤词与目录数据严格来自同一条语句的单一快照。
     """
     rev_subq = (
         select(app_settings.c.value_json)
@@ -1442,6 +2163,11 @@ def _build_single_sql_catalog_stmt(include_disabled: bool):
         .where(app_settings.c.key == VENDOR_SEEDED_KEY)
         .scalar_subquery()
     )
+    non_vps_subq = (
+        select(app_settings.c.value_json)
+        .where(app_settings.c.key == NON_VPS_KEYWORDS_KEY)
+        .scalar_subquery()
+    )
     total_cnt_subq = select(func.count()).select_from(vendor_catalog).scalar_subquery()
     anchor = select(literal(1).label("_anchor")).subquery()
     join_cond = literal(True) if include_disabled else (vendor_catalog.c.enabled == 1)
@@ -1450,6 +2176,7 @@ def _build_single_sql_catalog_stmt(include_disabled: bool):
         select(
             rev_subq.label("rev_val"),
             seeded_subq.label("seeded_key"),
+            non_vps_subq.label("non_vps_val"),
             total_cnt_subq.label("total_cnt"),
             vendor_catalog.c.vendor_id,
             vendor_catalog.c.name,
@@ -1465,6 +2192,38 @@ def _build_single_sql_catalog_stmt(include_disabled: bool):
     )
 
 
+def _parse_non_vps_keywords_json(raw_json: str | None) -> tuple[str, list[str] | None]:
+    """解析 app_settings['non_vps_keywords'] JSON，返回 ('ok'|'not_found'|'error', list|None)。"""
+    if raw_json is None:
+        return "not_found", None
+    try:
+        parsed = json.loads(str(raw_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        logger.warning("解析 app_settings[%s] JSON 失败，回退默认非 VPS 过滤词", NON_VPS_KEYWORDS_KEY)
+        return "error", None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("keywords"), list):
+        logger.warning("app_settings[%s] 结构无效，回退默认非 VPS 过滤词", NON_VPS_KEYWORDS_KEY)
+        return "error", None
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in parsed["keywords"]:
+        if not isinstance(item, str) or _contains_illegal_text_chars(item, forbid_control=True):
+            logger.warning("app_settings[%s] 包含非法词条，回退默认非 VPS 过滤词", NON_VPS_KEYWORDS_KEY)
+            return "error", None
+        norm = item.strip().lower()
+        if not norm or len(norm) > MAX_NON_VPS_KEYWORD_LEN:
+            logger.warning("app_settings[%s] 包含空或超长词条，回退默认非 VPS 过滤词", NON_VPS_KEYWORDS_KEY)
+            return "error", None
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    if len(cleaned) > MAX_NON_VPS_KEYWORDS:
+        logger.warning("app_settings[%s] 数量超限，回退默认非 VPS 过滤词", NON_VPS_KEYWORDS_KEY)
+        return "error", None
+    return "ok", cleaned
+
+
 def _parse_single_sql_catalog_rows(rows: list[Any]) -> tuple[int, dict[str, Any]]:
     if not rows:
         return 0, _fallback_default_catalog()
@@ -1472,6 +2231,7 @@ def _parse_single_sql_catalog_rows(rows: list[Any]) -> tuple[int, dict[str, Any]
     first = rows[0]
     rev_raw = first["rev_val"]
     is_seeded = first["seeded_key"] is not None
+    non_vps_raw = first["non_vps_val"] if "non_vps_val" in first else None
     total_cnt = int(first["total_cnt"] or 0)
     revision = 0
     if rev_raw is not None:
@@ -1481,13 +2241,17 @@ def _parse_single_sql_catalog_rows(rows: list[Any]) -> tuple[int, dict[str, Any]
             revision = 0
 
     vendor_rows = [r for r in rows if r["vendor_id"] is not None]
-    if not vendor_rows and not is_seeded and revision == 0 and total_cnt == 0:
+    if not vendor_rows and not is_seeded and revision == 0 and total_cnt == 0 and non_vps_raw is None:
         return 0, _fallback_default_catalog()
 
     raw_default = _load_default_vendors_raw()
+    default_non_vps = list(raw_default.get("non_vps_keywords", []))
+    nvk_status, nvk_list = _parse_non_vps_keywords_json(non_vps_raw)
+    effective_non_vps = nvk_list if (nvk_status == "ok" and nvk_list is not None) else default_non_vps
+
     catalog = {
         "vendors": [_row_to_vendor_dict(r) for r in vendor_rows],
-        "non_vps_keywords": list(raw_default.get("non_vps_keywords", [])),
+        "non_vps_keywords": effective_non_vps,
     }
     return revision, catalog
 
@@ -2143,3 +2907,1534 @@ def reset_ops_state(db_path: Path | None = None) -> None:
     keys = [_op_setting_key(name) for name in VALID_OP_NAMES]
     with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
         conn.execute(delete(app_settings).where(app_settings.c.key.in_(keys)))
+
+
+# ==================== 实时推送通道配置读写与 URL 安全校验 ====================
+
+
+def _normalize_notify_target_url(url: str) -> tuple[str, str, int, str, str] | None:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+        path = (parsed.path or "").rstrip("/")
+        query = parsed.query or ""
+        if not scheme or not host:
+            return None
+        return (scheme, host, port, path, query)
+    except ValueError:
+        return None
+
+
+def resolve_and_verify_notify_host(hostname: str, port: int, *, allow_private: bool = False) -> list[str]:
+    """
+    推送发包前解析目标主机并返回经校验的可连接 IP 列表（供发包层直接连接已验 IP，消除 DNS 重绑定 TOCTOU）：
+    - 若本身为 IP 字面量：校验私网策略后直接返回 `[ip]`；
+    - 若为域名：通过 socket.getaddrinfo 解析全部 IP；未放行私网时任一解析结果落入私网/环回/CGNAT 即整体拒绝。
+    """
+    host = hostname.strip().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        raise AdminValidationError("推送目标缺少有效主机名")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_private_or_local_host(str(ip_obj)) and not allow_private:
+            raise AdminValidationError(
+                "默认禁止推送到本机或内网地址，如需推送至内网服务请设置环境变量 NOTIFY_ALLOW_PRIVATE_URLS=1"
+            )
+        return [str(ip_obj)]
+
+    if _is_private_or_local_host(host) and not allow_private:
+        raise AdminValidationError(
+            "默认禁止推送到本机或内网地址，如需推送至内网服务请设置环境变量 NOTIFY_ALLOW_PRIVATE_URLS=1"
+        )
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise NotifyOutboundError("dns_failed", "目标域名解析失败") from exc
+
+    resolved_ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and len(sockaddr) >= 1 and isinstance(sockaddr[0], str):
+            ip_str = sockaddr[0].strip()
+            if ip_str and ip_str not in seen:
+                seen.add(ip_str)
+                resolved_ips.append(ip_str)
+
+    if not resolved_ips:
+        raise NotifyOutboundError("dns_failed", "目标域名解析失败")
+
+    if not allow_private:
+        for ip_str in resolved_ips:
+            if _is_private_or_local_host(ip_str):
+                raise AdminValidationError("目标域名解析到受限内网或本机地址，已拒绝出站")
+
+    return resolved_ips
+
+
+def validate_notify_url(
+    raw: Any,
+    *,
+    allow_private: bool = False,
+    allow_query: bool = True,
+    verify_dns: bool = False,
+    field_name: str = "url",
+) -> str:
+    """
+    独立推送目标 URL 安全校验：
+    - 仅允许 http:// 或 https://；
+    - 拒绝凭据内嵌（user:pass@host）、片段（#）、控制字符与空白字符；
+    - 按需允许合法 query 参数；
+    - 复用 _is_private_or_local_host 与可选 DNS 解析复验拦截私网/环回/链路本地/CGNAT/DNS 重绑定，
+      allow_private=True 时放行内网自建服务。
+    """
+    cleaned = _validate_text(raw if raw is not None else "", field_name, required=False, max_len=1000)
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise AdminValidationError(f"{field_name} 不能包含空白字符")
+    if "#" in cleaned:
+        raise AdminValidationError(f"{field_name} 不能包含片段（#）")
+    if not allow_query and "?" in cleaned:
+        raise AdminValidationError(f"{field_name} 不能包含查询参数（?）")
+
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise AdminValidationError(f"{field_name} 格式无效") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise AdminValidationError(f"{field_name} 仅支持 http:// 或 https:// 协议")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise AdminValidationError(f"{field_name} 不允许包含用户信息或凭据（@）")
+    if parsed.fragment:
+        raise AdminValidationError(f"{field_name} 不能包含片段（#）")
+    if not allow_query and parsed.query:
+        raise AdminValidationError(f"{field_name} 不能包含查询参数（?）")
+    if not parsed.netloc or not parsed.hostname:
+        raise AdminValidationError(f"{field_name} 缺少有效主机名")
+
+    is_private = _is_private_or_local_host(parsed.hostname)
+    if is_private and not allow_private:
+        raise AdminValidationError(
+            "默认禁止推送到本机或内网地址，如需推送至内网服务请设置环境变量 NOTIFY_ALLOW_PRIVATE_URLS=1"
+        )
+
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    if verify_dns:
+        resolve_and_verify_notify_host(parsed.hostname, effective_port, allow_private=allow_private)
+
+    clean_path = (parsed.path or "").rstrip("/")
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{parsed.netloc}{clean_path}{query_part}"
+
+
+def _mask_webhook_url(raw: str | None) -> str:
+    """对可能包含路径 Token 或查询参数凭据的目标 URL 仅回显协议+主机+掩码摘要，绝不透出路径令牌与任何 query 参数。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+        if scheme not in {"http", "https"} or not host:
+            return "****"
+        host_fmt = f"[{host}]" if ":" in host else host
+        port_part = f":{parsed.port}" if parsed.port is not None else ""
+        has_path_or_query = bool((parsed.path or "").strip("/") or parsed.query)
+        suffix = "/****" if has_path_or_query else ""
+        return f"{scheme}://{host_fmt}{port_part}{suffix}"
+    except ValueError:
+        return "****"
+
+
+def _default_notify_settings() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "channels": {
+            "telegram": {
+                "enabled": False,
+                "bot_token": "",
+                "chat_id": "",
+                "api_base": DEFAULT_TELEGRAM_API_BASE,
+            },
+            "bark": {
+                "enabled": False,
+                "server_url": DEFAULT_BARK_SERVER_URL,
+                "device_key": "",
+                "group": "VPS Radar",
+                "sound": "",
+            },
+            "feishu": {
+                "enabled": False,
+                "webhook_url": "",
+                "secret": "",
+            },
+            "webhook": {
+                "enabled": False,
+                "url": "",
+                "bearer_token": "",
+            },
+        },
+        "rules": {
+            "alert_types": list(VALID_NOTIFY_ALERT_TYPES),
+            "min_severity": "info",
+            "max_per_round": 10,
+            "quiet_hours_enabled": False,
+            "quiet_hours_start": "23:00",
+            "quiet_hours_end": "08:00",
+            "custom_subscriptions": [],
+        },
+    }
+
+
+def _decrypt_notify_raw_dict(
+    raw: dict[str, Any],
+    *,
+    channels_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    透明解密推送配置中所有敏感通道字段：
+    - 读取路径（channels_override=None）：任何字段解密失败直接抛 CryptoDecryptionError；
+    - 保存路径（传入 channels_override）：若某字段解密失败且管理员本次显式传入新值或 clear_*，
+      允许按空原值覆盖恢复；否则抛 CryptoDecryptionError 阻止静默清空或误保留密文。
+    """
+    cloned = deepcopy(raw)
+    channels = cloned.get("channels")
+    if not isinstance(channels, dict):
+        return cloned
+
+    for ch_name, field_name, clear_flag in _NOTIFY_SECRET_FIELDS:
+        ch_obj = channels.get(ch_name)
+        if not isinstance(ch_obj, dict):
+            continue
+        raw_val = ch_obj.get(field_name)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        try:
+            ch_obj[field_name] = decrypt_secret(raw_val.strip())
+        except CryptoDecryptionError:
+            if channels_override is not None:
+                ch_in = channels_override.get(ch_name)
+                if isinstance(ch_in, dict):
+                    has_replacement = ch_in.get(field_name) is not None and str(ch_in.get(field_name)).strip() != ""
+                    has_clear = bool(ch_in.get(clear_flag, False))
+                    if has_replacement or has_clear:
+                        ch_obj[field_name] = ""
+                        continue
+            raise
+    return cloned
+
+
+def _encrypt_notify_store_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """写库前对推送配置中所有敏感通道字段按需静态加密（无 APP_SECRET_KEY 时透明保持原值）。"""
+    cloned = deepcopy(data)
+    channels = cloned.get("channels")
+    if not isinstance(channels, dict):
+        return cloned
+    for ch_name, field_name, _clear_flag in _NOTIFY_SECRET_FIELDS:
+        ch_obj = channels.get(ch_name)
+        if not isinstance(ch_obj, dict):
+            continue
+        val = str(ch_obj.get(field_name) or "").strip()
+        ch_obj[field_name] = encrypt_secret(val) if val else ""
+    return cloned
+
+
+def _read_db_notify_setting(
+    db_path: Path | None = None,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """
+    三态读取 app_settings["notify_settings"]：
+    - ("ok", dict, updated_at)
+    - ("not_found", None, None)
+    - ("error", None, None)：数据库异常、JSON 损坏或静态加密凭据无法解密，安全降级关闭推送。
+    """
+    db_path = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(db_path)
+    if missing:
+        return "not_found", None, None
+    try:
+        engine = get_engine(db_path=db_path)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == NOTIFY_SETTINGS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        parsed = json.loads(row["value_json"] or "{}")
+        if not isinstance(parsed, dict):
+            logger.warning("app_settings[%s] 内容非 JSON 对象，安全降级关闭推送", NOTIFY_SETTINGS_KEY)
+            return "error", None, None
+        try:
+            decrypted = _decrypt_notify_raw_dict(parsed)
+        except CryptoDecryptionError:
+            logger.warning("app_settings[%s] 静态凭据解密失败，安全降级关闭推送", NOTIFY_SETTINGS_KEY)
+            return "error", None, None
+        return "ok", decrypted, str(row["updated_at"])
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return "not_found", None, None
+        logger.warning("读取 app_settings[%s] 发生数据库异常，安全降级关闭推送: %s", NOTIFY_SETTINGS_KEY, exc)
+        return "error", None, None
+    except json.JSONDecodeError as exc:
+        logger.warning("解析 app_settings[%s] JSON 失败，安全降级关闭推送: %s", NOTIFY_SETTINGS_KEY, exc)
+        return "error", None, None
+
+
+def _normalize_loaded_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    cfg = _default_notify_settings()
+    if not isinstance(raw, dict):
+        return cfg
+
+    cfg["enabled"] = bool(raw.get("enabled", False))
+    raw_channels = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
+
+    tg = raw_channels.get("telegram") if isinstance(raw_channels.get("telegram"), dict) else {}
+    cfg["channels"]["telegram"] = {
+        "enabled": bool(tg.get("enabled", False)),
+        "bot_token": str(tg.get("bot_token") or "").strip(),
+        "chat_id": str(tg.get("chat_id") or "").strip(),
+        "api_base": str(tg.get("api_base") or DEFAULT_TELEGRAM_API_BASE).strip().rstrip("/") or DEFAULT_TELEGRAM_API_BASE,
+    }
+
+    bark = raw_channels.get("bark") if isinstance(raw_channels.get("bark"), dict) else {}
+    cfg["channels"]["bark"] = {
+        "enabled": bool(bark.get("enabled", False)),
+        "server_url": str(bark.get("server_url") or DEFAULT_BARK_SERVER_URL).strip().rstrip("/") or DEFAULT_BARK_SERVER_URL,
+        "device_key": str(bark.get("device_key") or "").strip(),
+        "group": str(bark.get("group") or "").strip(),
+        "sound": str(bark.get("sound") or "").strip(),
+    }
+
+    fs = raw_channels.get("feishu") if isinstance(raw_channels.get("feishu"), dict) else {}
+    cfg["channels"]["feishu"] = {
+        "enabled": bool(fs.get("enabled", False)),
+        "webhook_url": str(fs.get("webhook_url") or "").strip(),
+        "secret": str(fs.get("secret") or "").strip(),
+    }
+
+    wh = raw_channels.get("webhook") if isinstance(raw_channels.get("webhook"), dict) else {}
+    cfg["channels"]["webhook"] = {
+        "enabled": bool(wh.get("enabled", False)),
+        "url": str(wh.get("url") or "").strip(),
+        "bearer_token": str(wh.get("bearer_token") or "").strip(),
+    }
+
+    raw_rules = raw.get("rules") if isinstance(raw.get("rules"), dict) else {}
+    raw_types = raw_rules.get("alert_types")
+    if isinstance(raw_types, list):
+        cleaned_types: list[str] = []
+        for item in raw_types:
+            t = _NOTIFY_ALERT_TYPE_ALIASES.get(str(item).strip(), str(item).strip())
+            if t in VALID_NOTIFY_ALERT_TYPES and t not in cleaned_types:
+                cleaned_types.append(t)
+        cfg["rules"]["alert_types"] = cleaned_types
+
+    sev = str(raw_rules.get("min_severity") or "info").strip().lower()
+    if sev == "low":
+        sev = "info"
+    cfg["rules"]["min_severity"] = sev if sev in VALID_NOTIFY_MIN_SEVERITIES else "info"
+
+    try:
+        mpr = int(raw_rules.get("max_per_round", 10))
+        cfg["rules"]["max_per_round"] = max(1, min(50, mpr))
+    except (TypeError, ValueError):
+        cfg["rules"]["max_per_round"] = 10
+
+    cfg["rules"]["quiet_hours_enabled"] = bool(raw_rules.get("quiet_hours_enabled", False))
+    qs = str(raw_rules.get("quiet_hours_start") or "23:00").strip()
+    qe = str(raw_rules.get("quiet_hours_end") or "08:00").strip()
+    cfg["rules"]["quiet_hours_start"] = qs if _QUIET_TIME_RE.fullmatch(qs) else "23:00"
+    cfg["rules"]["quiet_hours_end"] = qe if _QUIET_TIME_RE.fullmatch(qe) else "08:00"
+
+    subs_raw = raw_rules.get("custom_subscriptions")
+    subs: list[dict[str, Any]] = []
+    if isinstance(subs_raw, list):
+        for s in subs_raw:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("id") or "").strip()
+            sname = str(s.get("name") or "").strip()
+            sku_key = str(s.get("sku_key") or "").strip()
+            direction = str(s.get("direction") or "sell").strip().lower()
+            if not sid or not sname or not sku_key or direction not in VALID_SUB_DIRECTIONS:
+                continue
+            max_prem = s.get("max_net_premium_cny")
+            min_disc = s.get("min_discount_below_median_cny")
+            subs.append(
+                {
+                    "id": sid,
+                    "name": sname,
+                    "enabled": bool(s.get("enabled", True)),
+                    "sku_key": sku_key,
+                    "direction": direction,
+                    "max_net_premium_cny": float(max_prem) if isinstance(max_prem, (int, float)) and not isinstance(max_prem, bool) else None,
+                    "min_discount_below_median_cny": float(min_disc) if isinstance(min_disc, (int, float)) and not isinstance(min_disc, bool) else None,
+                }
+            )
+    cfg["rules"]["custom_subscriptions"] = subs
+    return cfg
+
+
+def get_effective_notify_config(db_path: Path | None = None) -> dict[str, Any]:
+    status, db_cfg, updated_at = _read_db_notify_setting(db_path=db_path)
+    if status == "error":
+        fallback = _default_notify_settings()
+        fallback["source"] = "error"
+        fallback["updated_at"] = None
+        return fallback
+    cfg = _normalize_loaded_notify_config(db_cfg)
+    cfg["source"] = "db" if status == "ok" else "default"
+    cfg["updated_at"] = updated_at
+    return cfg
+
+
+def get_public_notify_settings(db_path: Path | None = None) -> dict[str, Any]:
+    """返回脱敏后的推送配置（绝不泄露明文密钥、bot_token、device_key、webhook_url token 或 bearer_token）。"""
+    eff = get_effective_notify_config(db_path=db_path)
+    tg = eff["channels"]["telegram"]
+    bark = eff["channels"]["bark"]
+    fs = eff["channels"]["feishu"]
+    wh = eff["channels"]["webhook"]
+
+    return {
+        "enabled": bool(eff["enabled"]),
+        "source": str(eff["source"]),
+        "updated_at": eff["updated_at"],
+        "notify_allow_private_urls": get_notify_allow_private_urls(),
+        "channels": {
+            "telegram": {
+                "enabled": bool(tg["enabled"]),
+                "api_base": _sanitize_public_base_url(tg["api_base"]) or DEFAULT_TELEGRAM_API_BASE,
+                "chat_id": str(tg["chat_id"]),
+                "has_bot_token": bool(tg["bot_token"]),
+                "bot_token_masked": mask_api_key(tg["bot_token"]),
+            },
+            "bark": {
+                "enabled": bool(bark["enabled"]),
+                "server_url": _sanitize_public_base_url(bark["server_url"]) or DEFAULT_BARK_SERVER_URL,
+                "group": str(bark["group"]),
+                "sound": str(bark["sound"]),
+                "has_device_key": bool(bark["device_key"]),
+                "device_key_masked": mask_api_key(bark["device_key"]),
+            },
+            "feishu": {
+                "enabled": bool(fs["enabled"]),
+                "has_webhook_url": bool(fs["webhook_url"]),
+                "webhook_url_masked": _mask_webhook_url(fs["webhook_url"]),
+                "has_secret": bool(fs["secret"]),
+                "secret_masked": mask_api_key(fs["secret"]),
+            },
+            "webhook": {
+                "enabled": bool(wh["enabled"]),
+                "has_url": bool(wh["url"]),
+                "url_masked": _mask_webhook_url(wh["url"]),
+                "has_bearer_token": bool(wh["bearer_token"]),
+                "bearer_token_masked": mask_api_key(wh["bearer_token"]),
+            },
+        },
+        "rules": deepcopy(eff["rules"]),
+    }
+
+
+def _resolve_secret_with_url_guard(
+    *,
+    raw_secret: Any,
+    clear_secret: bool,
+    existing_secret: str,
+    next_url: str,
+    prev_url: str,
+    secret_field: str,
+    url_changed_error: str,
+) -> str:
+    new_secret: str | None = None
+    if raw_secret is not None:
+        cleaned = _validate_text(raw_secret, secret_field, required=False, max_len=512)
+        if cleaned:
+            new_secret = cleaned
+
+    if next_url and new_secret is None and not clear_secret and existing_secret:
+        if _normalize_notify_target_url(next_url) != _normalize_notify_target_url(prev_url):
+            raise AdminValidationError(url_changed_error)
+
+    if clear_secret:
+        return ""
+    if new_secret is not None:
+        return new_secret
+    return existing_secret
+
+
+def merge_notify_channel_config(
+    channel: str,
+    override: dict[str, Any] | None,
+    existing: dict[str, Any],
+    *,
+    allow_private: bool,
+) -> dict[str, Any]:
+    """
+    合并并校验单个推送通道配置（供保存配置与未保存草稿测试共用）：
+    - 严格执行 URL 安全校验；
+    - 遵循留空保留原值、显式 clear_* 清空；
+    - 目标 URL 变更且未提供新密钥时拒绝沿用旧密钥（422 防凭据外泄）。
+    """
+    if channel not in VALID_NOTIFY_CHANNELS:
+        raise AdminValidationError(f"不支持的推送通道: {channel}")
+    body = override if isinstance(override, dict) else {}
+
+    if channel == "telegram":
+        enabled_raw = body.get("enabled", existing.get("enabled", False))
+        if not isinstance(enabled_raw, bool):
+            raise AdminValidationError("channels.telegram.enabled 必须是布尔值")
+        raw_api_base = body.get("api_base")
+        if raw_api_base is None or str(raw_api_base).strip() == "":
+            api_base = str(existing.get("api_base") or DEFAULT_TELEGRAM_API_BASE).strip() or DEFAULT_TELEGRAM_API_BASE
+        else:
+            api_base = str(raw_api_base)
+        api_base = validate_notify_url(
+            api_base,
+            allow_private=allow_private,
+            allow_query=False,
+            field_name="channels.telegram.api_base",
+        ) or DEFAULT_TELEGRAM_API_BASE
+        chat_id_raw = body.get("chat_id", existing.get("chat_id", ""))
+        chat_id = _validate_text(chat_id_raw if chat_id_raw is not None else "", "channels.telegram.chat_id", required=False, max_len=128)
+        clear_tok = bool(body.get("clear_bot_token", False))
+        bot_token = _resolve_secret_with_url_guard(
+            raw_secret=body.get("bot_token"),
+            clear_secret=clear_tok,
+            existing_secret=str(existing.get("bot_token") or ""),
+            next_url=api_base,
+            prev_url=str(existing.get("api_base") or DEFAULT_TELEGRAM_API_BASE),
+            secret_field="channels.telegram.bot_token",
+            url_changed_error="修改 Telegram API Base 地址时请重新提供 Bot Token 或先清空旧密钥",
+        )
+        return {
+            "enabled": enabled_raw,
+            "api_base": api_base,
+            "chat_id": chat_id,
+            "bot_token": bot_token,
+        }
+
+    if channel == "bark":
+        enabled_raw = body.get("enabled", existing.get("enabled", False))
+        if not isinstance(enabled_raw, bool):
+            raise AdminValidationError("channels.bark.enabled 必须是布尔值")
+        raw_server = body.get("server_url")
+        if raw_server is None or str(raw_server).strip() == "":
+            server_url = str(existing.get("server_url") or DEFAULT_BARK_SERVER_URL).strip() or DEFAULT_BARK_SERVER_URL
+        else:
+            server_url = str(raw_server)
+        server_url = validate_notify_url(
+            server_url,
+            allow_private=allow_private,
+            allow_query=False,
+            field_name="channels.bark.server_url",
+        ) or DEFAULT_BARK_SERVER_URL
+        group_raw = body.get("group", existing.get("group", "VPS Radar"))
+        group = _validate_text(group_raw if group_raw is not None else "", "channels.bark.group", required=False, max_len=64)
+        sound_raw = body.get("sound", existing.get("sound", ""))
+        sound = _validate_text(sound_raw if sound_raw is not None else "", "channels.bark.sound", required=False, max_len=64)
+        clear_key = bool(body.get("clear_device_key", False))
+        device_key = _resolve_secret_with_url_guard(
+            raw_secret=body.get("device_key"),
+            clear_secret=clear_key,
+            existing_secret=str(existing.get("device_key") or ""),
+            next_url=server_url,
+            prev_url=str(existing.get("server_url") or DEFAULT_BARK_SERVER_URL),
+            secret_field="channels.bark.device_key",
+            url_changed_error="修改 Bark Server URL 时请重新提供 Device Key 或先清空旧密钥",
+        )
+        return {
+            "enabled": enabled_raw,
+            "server_url": server_url,
+            "device_key": device_key,
+            "group": group,
+            "sound": sound,
+        }
+
+    if channel == "feishu":
+        enabled_raw = body.get("enabled", existing.get("enabled", False))
+        if not isinstance(enabled_raw, bool):
+            raise AdminValidationError("channels.feishu.enabled 必须是布尔值")
+        clear_url = bool(body.get("clear_webhook_url", False))
+        raw_url = body.get("webhook_url")
+        if clear_url:
+            webhook_url = ""
+        elif raw_url is not None and str(raw_url).strip() != "":
+            webhook_url = validate_notify_url(
+                raw_url,
+                allow_private=allow_private,
+                allow_query=True,
+                field_name="channels.feishu.webhook_url",
+            )
+        else:
+            existing_url = str(existing.get("webhook_url") or "").strip()
+            webhook_url = (
+                validate_notify_url(
+                    existing_url,
+                    allow_private=allow_private,
+                    allow_query=True,
+                    field_name="channels.feishu.webhook_url",
+                )
+                if existing_url
+                else ""
+            )
+
+        clear_sec = bool(body.get("clear_secret", False))
+        secret = _resolve_secret_with_url_guard(
+            raw_secret=body.get("secret"),
+            clear_secret=clear_sec,
+            existing_secret=str(existing.get("secret") or ""),
+            next_url=webhook_url,
+            prev_url=str(existing.get("webhook_url") or ""),
+            secret_field="channels.feishu.secret",
+            url_changed_error="修改飞书 Webhook URL 时请重新提供签名密钥或先清空旧密钥",
+        )
+        return {
+            "enabled": enabled_raw,
+            "webhook_url": webhook_url,
+            "secret": secret,
+        }
+
+    # webhook
+    enabled_raw = body.get("enabled", existing.get("enabled", False))
+    if not isinstance(enabled_raw, bool):
+        raise AdminValidationError("channels.webhook.enabled 必须是布尔值")
+    clear_url = bool(body.get("clear_url", False))
+    raw_wh_url = body.get("url")
+    if clear_url:
+        url = ""
+    elif raw_wh_url is not None and str(raw_wh_url).strip() != "":
+        url = validate_notify_url(
+            raw_wh_url,
+            allow_private=allow_private,
+            allow_query=True,
+            field_name="channels.webhook.url",
+        )
+    else:
+        existing_url = str(existing.get("url") or "").strip()
+        url = (
+            validate_notify_url(
+                existing_url,
+                allow_private=allow_private,
+                allow_query=True,
+                field_name="channels.webhook.url",
+            )
+            if existing_url
+            else ""
+        )
+    clear_tok = bool(body.get("clear_bearer_token", False))
+    bearer_token = _resolve_secret_with_url_guard(
+        raw_secret=body.get("bearer_token"),
+        clear_secret=clear_tok,
+        existing_secret=str(existing.get("bearer_token") or ""),
+        next_url=url,
+        prev_url=str(existing.get("url") or ""),
+        secret_field="channels.webhook.bearer_token",
+        url_changed_error="修改 Webhook URL 时请重新提供 Bearer Token 或先清空旧密钥",
+    )
+    return {
+        "enabled": enabled_raw,
+        "url": url,
+        "bearer_token": bearer_token,
+    }
+
+
+def _validate_notify_rules(raw: Any, existing: dict[str, Any]) -> dict[str, Any]:
+    if raw is None:
+        return deepcopy(existing)
+    if not isinstance(raw, dict):
+        raise AdminValidationError("rules 必须是对象")
+
+    alert_types_raw = raw.get("alert_types", existing.get("alert_types", list(VALID_NOTIFY_ALERT_TYPES)))
+    if not isinstance(alert_types_raw, list):
+        raise AdminValidationError("rules.alert_types 必须是字符串数组")
+    alert_types: list[str] = []
+    for idx, item in enumerate(alert_types_raw):
+        t = _validate_text(item, f"rules.alert_types[{idx}]", required=True, max_len=32)
+        t = _NOTIFY_ALERT_TYPE_ALIASES.get(t, t)
+        if t not in VALID_NOTIFY_ALERT_TYPES:
+            raise AdminValidationError(f"rules.alert_types[{idx}] 不支持的预警类型: {t}")
+        if t not in alert_types:
+            alert_types.append(t)
+
+    min_sev_raw = raw.get("min_severity", existing.get("min_severity", "info"))
+    min_sev = _validate_text(min_sev_raw, "rules.min_severity", required=True, max_len=16).lower()
+    if min_sev == "low":
+        min_sev = "info"
+    if min_sev not in VALID_NOTIFY_MIN_SEVERITIES:
+        raise AdminValidationError("rules.min_severity 仅支持 info / medium / high")
+
+    mpr_raw = raw.get("max_per_round", existing.get("max_per_round", 10))
+    if isinstance(mpr_raw, bool) or not isinstance(mpr_raw, int) or not (1 <= mpr_raw <= 50):
+        raise AdminValidationError("rules.max_per_round 必须是 1~50 之间的整数")
+
+    qh_enabled = raw.get("quiet_hours_enabled", existing.get("quiet_hours_enabled", False))
+    if not isinstance(qh_enabled, bool):
+        raise AdminValidationError("rules.quiet_hours_enabled 必须是布尔值")
+
+    qh_start = _validate_text(
+        raw.get("quiet_hours_start", existing.get("quiet_hours_start", "23:00")),
+        "rules.quiet_hours_start",
+        required=True,
+        max_len=5,
+    )
+    qh_end = _validate_text(
+        raw.get("quiet_hours_end", existing.get("quiet_hours_end", "08:00")),
+        "rules.quiet_hours_end",
+        required=True,
+        max_len=5,
+    )
+    if not _QUIET_TIME_RE.fullmatch(qh_start) or not _QUIET_TIME_RE.fullmatch(qh_end):
+        raise AdminValidationError("静默时段起止时间必须为 HH:MM 格式（00:00~23:59）")
+
+    subs_raw = raw.get("custom_subscriptions", existing.get("custom_subscriptions", []))
+    if not isinstance(subs_raw, list):
+        raise AdminValidationError("rules.custom_subscriptions 必须是数组")
+    if len(subs_raw) > 50:
+        raise AdminValidationError("rules.custom_subscriptions 最多允许 50 条规则")
+
+    validated_subs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, s in enumerate(subs_raw):
+        if not isinstance(s, dict):
+            raise AdminValidationError(f"rules.custom_subscriptions[{idx}] 必须是对象")
+        raw_id = s.get("id")
+        if raw_id is None or str(raw_id).strip() == "":
+            sid = f"sub_{secrets.token_hex(4)}"
+        else:
+            sid = _validate_text(raw_id, f"rules.custom_subscriptions[{idx}].id", required=True, max_len=64)
+            if not _SUB_ID_RE.fullmatch(sid):
+                raise AdminValidationError(f"rules.custom_subscriptions[{idx}].id 仅允许字母、数字、-、_")
+        if sid in seen_ids:
+            raise AdminValidationError(f"自定义订阅规则存在重复 id: {sid}")
+        seen_ids.add(sid)
+
+        name = _validate_text(s.get("name"), f"rules.custom_subscriptions[{idx}].name", required=True, max_len=80)
+        sub_enabled = s.get("enabled", True)
+        if not isinstance(sub_enabled, bool):
+            raise AdminValidationError(f"rules.custom_subscriptions[{idx}].enabled 必须是布尔值")
+
+        sku_key = _validate_text(s.get("sku_key"), f"rules.custom_subscriptions[{idx}].sku_key", required=True, max_len=100)
+        if sku_key not in {"*", "watched"} and not SKU_KEY_RE.fullmatch(sku_key):
+            raise AdminValidationError(
+                f"rules.custom_subscriptions[{idx}].sku_key 仅支持 '*', 'watched' 或合法 '<vendor>:<model>'"
+            )
+
+        direction = _validate_text(
+            s.get("direction", "sell"),
+            f"rules.custom_subscriptions[{idx}].direction",
+            required=True,
+            max_len=16,
+        ).lower()
+        if direction not in VALID_SUB_DIRECTIONS:
+            raise AdminValidationError(f"rules.custom_subscriptions[{idx}].direction 仅支持 sell / buy / any")
+
+        max_prem_raw = s.get("max_net_premium_cny")
+        max_prem: float | None = None
+        if max_prem_raw is not None and max_prem_raw != "":
+            if isinstance(max_prem_raw, bool) or not isinstance(max_prem_raw, (int, float)):
+                raise AdminValidationError(f"rules.custom_subscriptions[{idx}].max_net_premium_cny 必须是数字")
+            v = float(max_prem_raw)
+            if not math.isfinite(v) or v < -100000 or v > 100000:
+                raise AdminValidationError(f"rules.custom_subscriptions[{idx}].max_net_premium_cny 超出合法范围")
+            max_prem = round(v, 2)
+
+        min_disc_raw = s.get("min_discount_below_median_cny")
+        min_disc: float | None = None
+        if min_disc_raw is not None and min_disc_raw != "":
+            if isinstance(min_disc_raw, bool) or not isinstance(min_disc_raw, (int, float)):
+                raise AdminValidationError(
+                    f"rules.custom_subscriptions[{idx}].min_discount_below_median_cny 必须是数字"
+                )
+            v = float(min_disc_raw)
+            if not math.isfinite(v) or v < 0 or v > 100000:
+                raise AdminValidationError(
+                    f"rules.custom_subscriptions[{idx}].min_discount_below_median_cny 必须在 [0, 100000] 范围内"
+                )
+            min_disc = round(v, 2)
+
+        validated_subs.append(
+            {
+                "id": sid,
+                "name": name,
+                "enabled": sub_enabled,
+                "sku_key": sku_key,
+                "direction": direction,
+                "max_net_premium_cny": max_prem,
+                "min_discount_below_median_cny": min_disc,
+            }
+        )
+
+    return {
+        "alert_types": alert_types,
+        "min_severity": min_sev,
+        "max_per_round": mpr_raw,
+        "quiet_hours_enabled": qh_enabled,
+        "quiet_hours_start": qh_start,
+        "quiet_hours_end": qh_end,
+        "custom_subscriptions": validated_subs,
+    }
+
+
+def save_notify_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise AdminValidationError("推送配置请求体必须是 JSON 对象")
+
+    enabled = payload.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise AdminValidationError("enabled 必须是布尔值")
+
+    channels_raw = payload.get("channels")
+    if channels_raw is not None and not isinstance(channels_raw, dict):
+        raise AdminValidationError("channels 必须是对象")
+    channels_in = channels_raw if isinstance(channels_raw, dict) else {}
+
+    allow_private = get_notify_allow_private_urls()
+
+    try:
+        with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == NOTIFY_SETTINGS_KEY
+                )
+            ).mappings().first()
+            existing_raw: dict[str, Any] | None = None
+            prev_updated_at: str | None = None
+            if row:
+                prev_updated_at = str(row["updated_at"])
+                try:
+                    loaded = json.loads(row["value_json"] or "{}")
+                    if isinstance(loaded, dict):
+                        existing_raw = loaded
+                except json.JSONDecodeError:
+                    existing_raw = None
+
+            if existing_raw is not None:
+                try:
+                    existing_raw = _decrypt_notify_raw_dict(existing_raw, channels_override=channels_in)
+                except CryptoDecryptionError:
+                    raise AdminStorageError(
+                        "现有加密推送凭据无法解密，请检查 APP_SECRET_KEY 或重新填写/清空该凭据"
+                    ) from None
+
+            existing_cfg = _normalize_loaded_notify_config(existing_raw)
+
+            merged_channels: dict[str, dict[str, Any]] = {}
+            for ch_name in VALID_NOTIFY_CHANNELS:
+                ch_override = channels_in.get(ch_name)
+                if ch_override is not None and not isinstance(ch_override, dict):
+                    raise AdminValidationError(f"channels.{ch_name} 必须是对象")
+                merged_channels[ch_name] = merge_notify_channel_config(
+                    ch_name,
+                    ch_override,
+                    existing_cfg["channels"][ch_name],
+                    allow_private=allow_private,
+                )
+
+            for ch_name, field_name, _clear_flag in _NOTIFY_SECRET_FIELDS:
+                sec_val = str(merged_channels[ch_name].get(field_name) or "").strip()
+                if is_forbidden_plaintext_secret(sec_val):
+                    raise AdminValidationError(
+                        f"未启用静态加密时，凭据不能以系统保留前缀 {ENCRYPTED_PREFIX} 开头"
+                    )
+
+            merged_rules = _validate_notify_rules(payload.get("rules"), existing_cfg["rules"])
+
+            to_store = _encrypt_notify_store_dict(
+                {
+                    "enabled": enabled,
+                    "channels": merged_channels,
+                    "rules": merged_rules,
+                }
+            )
+            now_iso = _next_monotonic_iso(prev_updated_at)
+            stmt = dialect_insert(conn, app_settings).values(
+                key=NOTIFY_SETTINGS_KEY,
+                value_json=json.dumps(to_store, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except (AdminValidationError, AdminStorageError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存推送配置写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存推送配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存推送配置发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存推送配置失败，请检查数据库连接后重试") from None
+
+    public_cfg = get_public_notify_settings(db_path=db_path)
+    if public_cfg.get("source") == "error":
+        raise AdminStorageError("推送配置已写入但读取校验失败，请检查数据库连接后重试")
+    return public_cfg
+
+
+# ==================== C-2：动态汇率与非 VPS 过滤词热维护 ====================
+
+
+def _has_env_fx_override() -> bool:
+    for currency in EDITABLE_FX_CURRENCIES:
+        raw = os.getenv(f"FX_{currency}_CNY")
+        if raw:
+            try:
+                parsed = float(raw)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(parsed) and 0.001 <= parsed <= 100.0:
+                return True
+    return False
+
+
+def _parse_fx_rates_json(raw_json: str | None) -> tuple[str, dict[str, float] | None]:
+    """解析 app_settings['fx_rates'] JSON，返回 ('ok'|'not_found'|'error', rates|None)。"""
+    if raw_json is None:
+        return "not_found", None
+    try:
+        parsed = json.loads(str(raw_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        logger.warning("解析 app_settings[%s] JSON 失败，安全回退默认汇率", FX_SETTINGS_KEY)
+        return "error", None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rates"), dict):
+        logger.warning("app_settings[%s] 结构无效，安全回退默认汇率", FX_SETTINGS_KEY)
+        return "error", None
+
+    raw_rates = parsed["rates"]
+    result: dict[str, float] = {"CNY": 1.0}
+    for cur in EDITABLE_FX_CURRENCIES:
+        val = raw_rates.get(cur)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            logger.warning("app_settings[%s] 币种 %s 数值非法，安全回退默认汇率", FX_SETTINGS_KEY, cur)
+            return "error", None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("app_settings[%s] 币种 %s 数值溢出，安全回退默认汇率", FX_SETTINGS_KEY, cur)
+            return "error", None
+        if not math.isfinite(fval) or fval < 0.001 or fval > 100.0:
+            logger.warning("app_settings[%s] 币种 %s 超出合法范围，安全回退默认汇率", FX_SETTINGS_KEY, cur)
+            return "error", None
+        result[cur] = round(fval, 4)
+    return "ok", result
+
+
+def validate_fx_rates_payload(payload: Any) -> dict[str, float]:
+    """校验管理员提交的汇率配置：仅允许 USD/CAD/EUR/HKD/JPY，数值须在 [0.001, 100.0] 且非 bool/NaN/Inf/溢出整数。"""
+    if not isinstance(payload, dict):
+        raise AdminValidationError("汇率配置请求体必须是对象")
+    rates_raw = payload.get("rates") if "rates" in payload else payload
+    if not isinstance(rates_raw, dict):
+        raise AdminValidationError("rates 必须是币种汇率对象")
+
+    allowed_keys = set(EDITABLE_FX_CURRENCIES) | {"CNY"}
+    normalized_in: dict[str, Any] = {}
+    for k, v in rates_raw.items():
+        if not isinstance(k, str):
+            raise AdminValidationError("汇率币种键必须是字符串")
+        cur = k.strip().upper()
+        if cur not in allowed_keys:
+            raise AdminValidationError(f"不支持的币种: {cur}（仅允许 USD / CAD / EUR / HKD / JPY）")
+        normalized_in[cur] = v
+
+    if "CNY" in normalized_in:
+        cny_val = normalized_in["CNY"]
+        if isinstance(cny_val, bool) or not isinstance(cny_val, (int, float)):
+            raise AdminValidationError("CNY 基准汇率固定为 1.0，不可修改")
+        try:
+            cny_f = float(cny_val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AdminValidationError("CNY 基准汇率固定为 1.0，不可修改") from exc
+        if not math.isfinite(cny_f) or abs(cny_f - 1.0) > 1e-6:
+            raise AdminValidationError("CNY 基准汇率固定为 1.0，不可修改")
+
+    validated: dict[str, float] = {}
+    for cur in EDITABLE_FX_CURRENCIES:
+        if cur not in normalized_in:
+            raise AdminValidationError(f"缺少必填币种汇率: {cur}")
+        raw_v = normalized_in[cur]
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+            raise AdminValidationError(f"{cur} 汇率必须是有限实数")
+        try:
+            fval = float(raw_v)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AdminValidationError(f"{cur} 汇率超出可表示实数范围") from exc
+        if not math.isfinite(fval):
+            raise AdminValidationError(f"{cur} 汇率必须是有限实数")
+        if fval < 0.001 or fval > 100.0:
+            raise AdminValidationError(f"{cur} 汇率必须在 0.001 ~ 100.0 之间")
+        validated[cur] = round(fval, 4)
+
+    return validated
+
+
+def _read_db_fx_setting(
+    db_path: Path | None = None,
+) -> tuple[str, dict[str, float] | None, str | None]:
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return "not_found", None, None
+    try:
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == FX_SETTINGS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        status, parsed = _parse_fx_rates_json(row["value_json"])
+        if status != "ok" or parsed is None:
+            return "error", None, None
+        return "ok", parsed, str(row["updated_at"])
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return "not_found", None, None
+        logger.warning("读取 app_settings[%s] 发生数据库异常，安全回退默认汇率: %s", FX_SETTINGS_KEY, type(exc).__name__)
+        return "error", None, None
+
+
+def get_fx_settings_detail(db_path: Path | None = None) -> dict[str, Any]:
+    """返回完整汇率配置、默认值与生效来源（'db' | 'env' | 'default' | 'error'）。"""
+    status, db_rates, updated_at = _read_db_fx_setting(db_path=db_path)
+    fallback_rates = get_fx_rates()
+    defaults = dict(DEFAULT_FX_RATES)
+
+    if status == "ok" and db_rates is not None:
+        return {
+            "rates": dict(db_rates),
+            "defaults": defaults,
+            "source": "db",
+            "updated_at": updated_at,
+        }
+    if status == "error":
+        return {
+            "rates": fallback_rates,
+            "defaults": defaults,
+            "source": "error",
+            "updated_at": None,
+        }
+    return {
+        "rates": fallback_rates,
+        "defaults": defaults,
+        "source": "env" if _has_env_fx_override() else "default",
+        "updated_at": None,
+    }
+
+
+def get_effective_fx_rates(db_path: Path | None = None) -> dict[str, float]:
+    """
+    高频读取当前生效汇率（受 vendor_catalog_revision 保护的进程内缓存）：
+    - 未创建本地 SQLite 文件时零 IO，直接返回 config.get_fx_rates()；
+    - DB 保存/重置动态汇率会递增 vendor_catalog_revision，API 与独立 Worker 自动热刷新。
+    """
+    resolved = resolve_db_path(db_path)
+    db_key, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return get_fx_rates()
+
+    with _FX_CACHE_LOCK:
+        cached = _FX_CACHE.get(db_key)
+
+    try:
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            if cached is not None and cached[0] > 0:
+                cur_rev = get_vendor_catalog_revision_from_conn(conn)
+                if cur_rev == cached[0]:
+                    if cached[1] == "db" and cached[2] is not None:
+                        return dict(cached[2])
+                    return get_fx_rates()
+
+            rows = conn.execute(
+                select(app_settings.c.key, app_settings.c.value_json).where(
+                    app_settings.c.key.in_([VENDOR_REVISION_KEY, FX_SETTINGS_KEY])
+                )
+            ).mappings().all()
+
+        kv = {str(r["key"]): r["value_json"] for r in rows}
+        revision = 0
+        if VENDOR_REVISION_KEY in kv and kv[VENDOR_REVISION_KEY] is not None:
+            try:
+                revision = int(json.loads(str(kv[VENDOR_REVISION_KEY])))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                revision = 0
+
+        if FX_SETTINGS_KEY not in kv or kv[FX_SETTINGS_KEY] is None:
+            if revision > 0:
+                with _FX_CACHE_LOCK:
+                    _FX_CACHE[db_key] = (revision, "fallback", None)
+            return get_fx_rates()
+
+        status, parsed = _parse_fx_rates_json(kv[FX_SETTINGS_KEY])
+        if status == "ok" and parsed is not None:
+            if revision > 0:
+                with _FX_CACHE_LOCK:
+                    _FX_CACHE[db_key] = (revision, "db", dict(parsed))
+            return dict(parsed)
+        return get_fx_rates()
+    except SQLAlchemyError as exc:
+        if not _is_missing_table_error(exc):
+            logger.warning("读取生效汇率发生数据库异常，安全回退默认汇率: %s", type(exc).__name__)
+        return get_fx_rates()
+
+
+def save_fx_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    validated_rates = validate_fx_rates_payload(payload)
+    resolved = resolve_db_path(db_path)
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.updated_at).where(app_settings.c.key == FX_SETTINGS_KEY)
+            ).first()
+            prev_updated_at = str(row[0]) if row and row[0] is not None else None
+            now_iso = _next_monotonic_iso(prev_updated_at)
+
+            to_store = {"rates": validated_rates}
+            stmt = dialect_insert(conn, app_settings).values(
+                key=FX_SETTINGS_KEY,
+                value_json=json.dumps(to_store, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+            _bump_catalog_revision(conn, now_iso)
+    except AdminValidationError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存动态汇率写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存汇率配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存动态汇率发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存汇率配置失败，请检查数据库连接后重试") from None
+
+    invalidate_fx_rates_cache()
+    invalidate_vendor_catalog_cache()
+    api_cache.clear()
+    try:
+        detail = get_fx_settings_detail(db_path=resolved)
+    except Exception as exc:
+        logger.warning("保存动态汇率后读回校验异常: %s", type(exc).__name__)
+        return {
+            "rates": get_fx_rates(),
+            "defaults": dict(DEFAULT_FX_RATES),
+            "source": "error",
+            "updated_at": None,
+            "write_committed": True,
+        }
+    if detail.get("source") == "error":
+        return {**detail, "write_committed": True}
+    return {**detail, "write_committed": True}
+
+
+
+def reset_fx_settings(db_path: Path | None = None) -> dict[str, Any]:
+    resolved = resolve_db_path(db_path)
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            conn.execute(delete(app_settings).where(app_settings.c.key == FX_SETTINGS_KEY))
+            _bump_catalog_revision(conn, _now_iso())
+    except SQLAlchemyError as exc:
+        logger.warning("重置动态汇率写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("重置汇率配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("重置动态汇率发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("重置汇率配置失败，请检查数据库连接后重试") from None
+
+    invalidate_fx_rates_cache()
+    invalidate_vendor_catalog_cache()
+    api_cache.clear()
+    try:
+        detail = get_fx_settings_detail(db_path=resolved)
+    except Exception as exc:
+        logger.warning("重置动态汇率后读回校验异常: %s", type(exc).__name__)
+        return {
+            "rates": get_fx_rates(),
+            "defaults": dict(DEFAULT_FX_RATES),
+            "source": "error",
+            "updated_at": None,
+            "write_committed": True,
+        }
+    if detail.get("source") == "error":
+        return {**detail, "write_committed": True}
+    return {**detail, "write_committed": True}
+
+
+
+def _default_non_vps_keywords() -> list[str]:
+    raw = _load_default_vendors_raw()
+    seen: set[str] = set()
+    res: list[str] = []
+    for item in raw.get("non_vps_keywords", []):
+        if not isinstance(item, str):
+            continue
+        norm = item.strip().lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            res.append(norm)
+    return res
+
+
+def validate_non_vps_keywords(payload: Any) -> list[str]:
+    """校验非 VPS 过滤词数组：上限 300 条、去空白后长度 1..64、禁控制字符/NUL、统一小写去重保序（允许 []）。"""
+    raw_list = payload.get("keywords") if isinstance(payload, dict) else payload
+    if not isinstance(raw_list, list):
+        raise AdminValidationError("keywords 必须是字符串数组")
+    if len(raw_list) > MAX_NON_VPS_KEYWORDS:
+        raise AdminValidationError(f"keywords 最多允许配置 {MAX_NON_VPS_KEYWORDS} 条过滤词")
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_list):
+        text_val = _validate_text(
+            item,
+            f"keywords[{idx}]",
+            required=True,
+            max_len=MAX_NON_VPS_KEYWORD_LEN,
+            forbid_control=True,
+        )
+        norm = text_val.lower()
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _read_db_non_vps_keywords(
+    db_path: Path | None = None,
+) -> tuple[str, list[str] | None, str | None]:
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return "not_found", None, None
+    try:
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == NON_VPS_KEYWORDS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        status, parsed = _parse_non_vps_keywords_json(row["value_json"])
+        if status != "ok" or parsed is None:
+            return "error", None, None
+        return "ok", parsed, str(row["updated_at"])
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return "not_found", None, None
+        logger.warning(
+            "读取 app_settings[%s] 发生数据库异常，安全回退默认过滤词: %s",
+            NON_VPS_KEYWORDS_KEY,
+            type(exc).__name__,
+        )
+        return "error", None, None
+
+
+def get_non_vps_keywords_detail(db_path: Path | None = None) -> dict[str, Any]:
+    """返回完整非 VPS 过滤词列表、默认值与来源（'db' | 'default' | 'error'）。"""
+    status, db_keywords, updated_at = _read_db_non_vps_keywords(db_path=db_path)
+    defaults = _default_non_vps_keywords()
+
+    if status == "ok" and db_keywords is not None:
+        return {
+            "keywords": list(db_keywords),
+            "defaults": defaults,
+            "source": "db",
+            "updated_at": updated_at,
+        }
+    if status == "error":
+        return {
+            "keywords": defaults,
+            "defaults": defaults,
+            "source": "error",
+            "updated_at": None,
+        }
+    return {
+        "keywords": defaults,
+        "defaults": defaults,
+        "source": "default",
+        "updated_at": None,
+    }
+
+
+def save_non_vps_keywords(payload: Any, db_path: Path | None = None) -> dict[str, Any]:
+    validated = validate_non_vps_keywords(payload)
+    resolved = resolve_db_path(db_path)
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.updated_at).where(app_settings.c.key == NON_VPS_KEYWORDS_KEY)
+            ).first()
+            prev_updated_at = str(row[0]) if row and row[0] is not None else None
+            now_iso = _next_monotonic_iso(prev_updated_at)
+
+            to_store = {"keywords": validated}
+            stmt = dialect_insert(conn, app_settings).values(
+                key=NON_VPS_KEYWORDS_KEY,
+                value_json=json.dumps(to_store, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+            _bump_catalog_revision(conn, now_iso)
+    except AdminValidationError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存非 VPS 过滤词写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存非 VPS 过滤词失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存非 VPS 过滤词发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存非 VPS 过滤词失败，请检查数据库连接后重试") from None
+
+    invalidate_vendor_catalog_cache()
+    api_cache.clear()
+    try:
+        detail = get_non_vps_keywords_detail(db_path=resolved)
+    except Exception as exc:
+        logger.warning("保存非 VPS 过滤词后读回校验异常: %s", type(exc).__name__)
+        defaults = _default_non_vps_keywords()
+        return {
+            "keywords": defaults,
+            "defaults": defaults,
+            "source": "error",
+            "updated_at": None,
+            "write_committed": True,
+        }
+    if detail.get("source") == "error":
+        return {**detail, "write_committed": True}
+    return {**detail, "write_committed": True}
+
+
+
+def reset_non_vps_keywords(db_path: Path | None = None) -> dict[str, Any]:
+    resolved = resolve_db_path(db_path)
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            conn.execute(delete(app_settings).where(app_settings.c.key == NON_VPS_KEYWORDS_KEY))
+            _bump_catalog_revision(conn, _now_iso())
+    except SQLAlchemyError as exc:
+        logger.warning("重置非 VPS 过滤词写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("重置非 VPS 过滤词失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("重置非 VPS 过滤词发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("重置非 VPS 过滤词失败，请检查数据库连接后重试") from None
+
+    invalidate_vendor_catalog_cache()
+    api_cache.clear()
+    try:
+        detail = get_non_vps_keywords_detail(db_path=resolved)
+    except Exception as exc:
+        logger.warning("重置非 VPS 过滤词后读回校验异常: %s", type(exc).__name__)
+        defaults = _default_non_vps_keywords()
+        return {
+            "keywords": defaults,
+            "defaults": defaults,
+            "source": "error",
+            "updated_at": None,
+            "write_committed": True,
+        }
+    if detail.get("source") == "error":
+        return {**detail, "write_committed": True}
+    return {**detail, "write_committed": True}
+
+
+# ==================== D-2：行情简报定时配置（三态降级） ====================
+
+
+def _default_digest_settings() -> dict[str, Any]:
+    return {
+        "auto_daily_enabled": False,
+        "daily_hour": 21,
+        "auto_weekly_enabled": False,
+        "weekly_weekday": 6,  # 0=周一 .. 6=周日
+        "weekly_hour": 21,
+        "auto_use_ai": True,
+        "auto_push": False,
+    }
+
+
+def _normalize_digest_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+    cfg = _default_digest_settings()
+    if not isinstance(raw, dict):
+        return cfg
+
+    cfg["auto_daily_enabled"] = bool(raw.get("auto_daily_enabled", False))
+    cfg["auto_weekly_enabled"] = bool(raw.get("auto_weekly_enabled", False))
+    cfg["auto_use_ai"] = bool(raw.get("auto_use_ai", True))
+    cfg["auto_push"] = bool(raw.get("auto_push", False))
+
+    dh = raw.get("daily_hour", 21)
+    if isinstance(dh, int) and not isinstance(dh, bool) and 0 <= dh <= 23:
+        cfg["daily_hour"] = dh
+    ww = raw.get("weekly_weekday", 6)
+    if isinstance(ww, int) and not isinstance(ww, bool) and 0 <= ww <= 6:
+        cfg["weekly_weekday"] = ww
+    wh = raw.get("weekly_hour", 21)
+    if isinstance(wh, int) and not isinstance(wh, bool) and 0 <= wh <= 23:
+        cfg["weekly_hour"] = wh
+    return cfg
+
+
+def _read_db_digest_setting(
+    db_path: Path | None = None,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    resolved = resolve_db_path(db_path)
+    _, missing = _db_target_key_and_missing(resolved)
+    if missing:
+        return "not_found", None, None
+    try:
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == DIGEST_SETTINGS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        parsed = json.loads(row["value_json"] or "{}")
+        if not isinstance(parsed, dict):
+            logger.warning("app_settings[%s] 内容非 JSON 对象，安全降级关闭定时简报", DIGEST_SETTINGS_KEY)
+            return "error", None, None
+        return "ok", parsed, str(row["updated_at"])
+    except SQLAlchemyError as exc:
+        if _is_missing_table_error(exc):
+            return "not_found", None, None
+        logger.warning("读取 app_settings[%s] 发生数据库异常，安全降级关闭定时简报: %s", DIGEST_SETTINGS_KEY, type(exc).__name__)
+        return "error", None, None
+    except json.JSONDecodeError:
+        logger.warning("解析 app_settings[%s] JSON 失败，安全降级关闭定时简报", DIGEST_SETTINGS_KEY)
+        return "error", None, None
+
+
+def get_digest_settings(db_path: Path | None = None) -> dict[str, Any]:
+    """三态读取行情简报定时配置：source 为 'db' | 'default' | 'error'，异常时自动关闭所有定时开关。"""
+    status, db_cfg, updated_at = _read_db_digest_setting(db_path=db_path)
+    if status == "error":
+        fallback = _default_digest_settings()
+        return {
+            **fallback,
+            "source": "error",
+            "updated_at": None,
+        }
+    cfg = _normalize_digest_settings(db_cfg)
+    return {
+        **cfg,
+        "source": "db" if status == "ok" else "default",
+        "updated_at": updated_at,
+    }
+
+
+def validate_digest_settings_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise AdminValidationError("简报配置请求体必须是 JSON 对象")
+
+    defaults = _default_digest_settings()
+    result: dict[str, Any] = {}
+    for bfield in ("auto_daily_enabled", "auto_weekly_enabled", "auto_use_ai", "auto_push"):
+        val = payload.get(bfield, defaults[bfield])
+        if not isinstance(val, bool):
+            raise AdminValidationError(f"{bfield} 必须是布尔值")
+        result[bfield] = val
+
+    for hfield in ("daily_hour", "weekly_hour"):
+        val = payload.get(hfield, defaults[hfield])
+        if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 23):
+            raise AdminValidationError(f"{hfield} 必须是 0~23 之间的整数")
+        result[hfield] = val
+
+    ww = payload.get("weekly_weekday", defaults["weekly_weekday"])
+    if isinstance(ww, bool) or not isinstance(ww, int) or not (0 <= ww <= 6):
+        raise AdminValidationError("weekly_weekday 必须是 0~6 之间的整数（0=周一，6=周日）")
+    result["weekly_weekday"] = ww
+    return result
+
+
+def save_digest_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    validated = validate_digest_settings_payload(payload)
+    resolved = resolve_db_path(db_path)
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.updated_at).where(app_settings.c.key == DIGEST_SETTINGS_KEY)
+            ).first()
+            prev_updated_at = str(row[0]) if row and row[0] is not None else None
+            now_iso = _next_monotonic_iso(prev_updated_at)
+
+            stmt = dialect_insert(conn, app_settings).values(
+                key=DIGEST_SETTINGS_KEY,
+                value_json=json.dumps(validated, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except AdminValidationError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存简报配置写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存简报配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存简报配置发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存简报配置失败，请检查数据库连接后重试") from None
+
+    try:
+        detail = get_digest_settings(db_path=resolved)
+    except Exception as exc:
+        logger.warning("保存简报配置后读回校验异常: %s", type(exc).__name__)
+        return {
+            **_default_digest_settings(),
+            "source": "error",
+            "updated_at": None,
+            "write_committed": True,
+        }
+    return {**detail, "write_committed": True}

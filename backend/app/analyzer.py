@@ -1,23 +1,25 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 from typing import Any
 
-from sqlalchemy import and_, case, delete, desc, func, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from app.admin_store import get_catalog_from_conn, get_sku_catalog_from_conn
-from app.config import get_display_timezone, get_display_timezone_name
+from app.config import get_display_timezone, get_display_timezone_name, get_median_window_days
 from app.db import (
     alerts,
     analytics_lock_id,
     db_write_lock,
     dialect_insert,
     flip_pairs,
+    get_engine,
     mode_condition,
     raw_posts,
     sync_meta,
@@ -25,7 +27,10 @@ from app.db import (
     trader_scores,
     watchlist,
 )
-from app.parser import is_registered_concrete_sku, load_vendor_catalog, parse_iso_datetime
+from app.parser import is_registered_concrete_sku, load_vendor_catalog, parse_iso_datetime, strip_html
+
+OVERVIEW_ALERT_KEYS_LIMIT = 500
+VALID_TRADER_SORTS = ("score_desc", "flip_desc", "sells_desc", "premium_desc", "active_desc")
 
 
 def _is_concrete_sku(
@@ -49,6 +54,26 @@ def _is_concrete_sku(
             return False
         return True
     return is_registered_concrete_sku(sku_key, vendor=vendor, db_path=db_path)
+
+
+def classify_trade_sku(
+    sku_key: str | None,
+    vendor: str | None = None,
+    *,
+    sku_catalog: dict[str, dict[str, str]],
+) -> str:
+    """
+    基于当前启用词典统一判定交易记录 SKU 分类（质量看板与定向重解析共享同一口径）：
+    - "concrete": 当前启用词典中的有效具体 SKU 且 vendor 归属一致；
+    - "general": 以 ":general" 结尾的商家通用兜底；
+    - "unknown": 字面 "unknown"、已停用/已删除/未注册具体 SKU、或 vendor 归属不符的遗留脏 SKU。
+    """
+    sk = str(sku_key or "unknown")
+    if sk.endswith(":general"):
+        return "general"
+    if _is_concrete_sku(sk, vendor, sku_catalog=sku_catalog):
+        return "concrete"
+    return "unknown"
 
 
 def _concrete_sku_sql_cond():
@@ -87,21 +112,210 @@ def _vendor_display_map(
     return {v["name"]: v.get("display_name", v["name"]) for v in catalog.get("vendors", [])}
 
 
+def _try_parse_utc_datetime(raw: Any) -> datetime | None:
+    """
+    严格解析 ISO 时间戳并归一化为 UTC datetime；
+    空值、非法坏日期或 UTC 换算溢出（如 0001-01-01+08:00）返回 None，
+    严禁回填 datetime.now() 污染历史窗口基准。
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z") or cleaned.endswith("z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _post_id_sort_key(post_id: Any) -> tuple[int, int, str]:
+    """帖子 ID 排序键：纯数字 ID 按整数大小比较（避免 "9" > "10" 字典序错排），其余按字符串兜底。"""
+    s = str(post_id or "")
+    if s.isdigit():
+        return (1, int(s), s)
+    return (0, 0, s)
+
+
+def _is_within_window(
+    dt: datetime | None,
+    ref_dt: datetime | None,
+    window_days: int,
+    *,
+    require_not_after_ref: bool = False,
+) -> bool:
+    """
+    安全滑动时间窗判定：直接比较 (ref_dt - dt) 差值与 timedelta(days=window_days)，
+    彻底避免对 0001-01-01 等极小日期执行 ref_dt - timedelta(days=...) 触发 OverflowError。
+    """
+    if window_days <= 0:
+        return True
+    if dt is None or ref_dt is None:
+        return False
+    delta = ref_dt - dt
+    if require_not_after_ref and delta < timedelta(0):
+        return False
+    return delta <= timedelta(days=window_days)
+
+
+def _format_local_day(dt_utc: datetime, display_tz: tzinfo) -> str:
+    """安全将 UTC datetime 转为展示时区日期 YYYY-MM-DD（极小/极大日期换算溢出时回退 UTC 日期）。"""
+    try:
+        return dt_utc.astimezone(display_tz).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return dt_utc.strftime("%Y-%m-%d")
+
+
+def _resolve_domain_baseline_ref_dt(conn: Connection, cond: Any) -> datetime | None:
+    """
+    全链路统一基准时间锚点：
+    在给定数据域条件（cond）下，取 trade_records JOIN raw_posts 中所有有效 VPS 交易记录的
+    最大有效 UTC datetime；无法解析的坏日期直接忽略，绝不使用 SQL 字符串 MAX 或 datetime.now()。
+    """
+    rows = conn.execute(
+        select(trade_records.c.pub_date)
+        .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+        .where(and_(cond, trade_records.c.asset_type == "vps"))
+    ).all()
+    latest: datetime | None = None
+    for (raw_pub,) in rows:
+        dt = _try_parse_utc_datetime(raw_pub)
+        if dt is not None and (latest is None or dt > latest):
+            latest = dt
+    return latest
+
+
 def _get_domain_reference_time(conn: Connection, is_demo: int) -> datetime:
-    max_pub = conn.execute(
-        select(func.max(raw_posts.c.pub_date)).where(raw_posts.c.is_demo == is_demo)
-    ).scalar_one_or_none()
-    if max_pub:
-        return parse_iso_datetime(str(max_pub))
-    return datetime.now(timezone.utc)
+    resolved = _resolve_domain_baseline_ref_dt(conn, trade_records.c.is_demo == is_demo)
+    if resolved is not None:
+        return resolved
+    rows = conn.execute(
+        select(raw_posts.c.pub_date).where(raw_posts.c.is_demo == is_demo)
+    ).all()
+    latest: datetime | None = None
+    for (raw_pub,) in rows:
+        dt = _try_parse_utc_datetime(raw_pub)
+        if dt is not None and (latest is None or dt > latest):
+            latest = dt
+    return latest if latest is not None else datetime.now(timezone.utc)
 
 
-def _compute_sku_sell_medians_from_rows(
+def _filter_iqr_outliers(values: list[float]) -> tuple[list[float], int]:
+    """
+    IQR 离群值裁剪（含零 IQR 保护与最小样本保底）：
+    - 样本 < 4 不裁剪；
+    - 样本 >= 4 使用 inclusive 分位数计算 Q1/Q2/Q3 与 IQR；
+    - IQR == 0 时仅剔除偏离中位数超过 max(80.0, abs(med) * 1.5) 的极端脏数据，避免误杀正常同价；
+    - 裁剪后若剩余 < 2 条，安全回退未裁剪集合并记 outliers_removed = 0。
+    """
+    if len(values) < 4:
+        return list(values), 0
+
+    q1, med, q3 = quantiles(values, n=4, method="inclusive")
+    iqr = q3 - q1
+    if iqr == 0:
+        threshold = max(80.0, abs(med) * 1.5)
+        filtered = [v for v in values if abs(v - med) <= threshold]
+    else:
+        lower = q1 - 1.5 * iqr
+        upper = q3 + 1.5 * iqr
+        filtered = [v for v in values if lower <= v <= upper]
+
+    if len(filtered) < 2:
+        return list(values), 0
+    return filtered, len(values) - len(filtered)
+
+
+def _compute_windowed_baseline(
+    dated_values: list[tuple[datetime | None, float]],
+    ref_dt: datetime | None,
+    window_days: int,
+) -> dict[str, Any]:
+    """
+    计算滑动窗口 + IQR 去极值后的基准中位数：
+    - 严格以域内最新 pub_date（ref_dt）为基准，严禁使用 datetime.now()；
+    - 分级回退：先取 [ref_dt - window_days, ref_dt]（有效样本 >= 3 采用），
+      否则若 window_days < 90 尝试 90 天窗口（>= 3 采用，fallback="90d"），
+      仍不足则回退全历史（window_days=0, fallback="all"）。
+    """
+    if not dated_values:
+        return {
+            "median": None,
+            "sample_count": 0,
+            "window_days": window_days,
+            "fallback": None,
+            "outliers_removed": 0,
+        }
+
+    eff_ref = ref_dt
+    if eff_ref is None:
+        valid_dts = [dt for dt, _ in dated_values if dt is not None]
+        eff_ref = max(valid_dts) if valid_dts else None
+
+    if eff_ref is not None and window_days > 0:
+        w_vals = [
+            v
+            for dt, v in dated_values
+            if _is_within_window(dt, eff_ref, window_days, require_not_after_ref=True)
+        ]
+        if len(w_vals) >= 3:
+            selected = w_vals
+            eff_window = window_days
+            fallback: str | None = None
+        elif window_days < 90:
+            w90_vals = [
+                v
+                for dt, v in dated_values
+                if _is_within_window(dt, eff_ref, 90, require_not_after_ref=True)
+            ]
+            if len(w90_vals) >= 3:
+                selected = w90_vals
+                eff_window = 90
+                fallback = "90d"
+            else:
+                selected = [v for _, v in dated_values]
+                eff_window = 0
+                fallback = "all"
+        else:
+            selected = [v for _, v in dated_values]
+            eff_window = 0
+            fallback = "all"
+    else:
+        selected = [v for _, v in dated_values]
+        eff_window = 0
+        fallback = "all" if window_days > 0 else None
+
+    filtered, removed = _filter_iqr_outliers(selected)
+    med_val = round(float(median(filtered)), 2) if filtered else None
+    return {
+        "median": med_val,
+        "sample_count": len(filtered),
+        "window_days": eff_window,
+        "fallback": fallback,
+        "outliers_removed": removed,
+    }
+
+
+def _compute_sku_sell_baseline_stats_from_rows(
     rows: list[Any],
     sku_catalog: dict[str, dict[str, str]] | None = None,
-) -> dict[str, tuple[float, int]]:
-    buckets: dict[str, list[float]] = defaultdict(list)
+    ref_dt: datetime | None = None,
+    window_days: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    eff_window = get_median_window_days() if window_days is None else int(window_days)
+    buckets: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    latest_row_dt: datetime | None = None
+
     for r in rows:
+        pub_raw = r.get("pub_date") if hasattr(r, "get") else None
+        dt = _try_parse_utc_datetime(pub_raw)
+        if dt is not None and (latest_row_dt is None or dt > latest_row_dt):
+            latest_row_dt = dt
         if r["direction"] != "sell":
             continue
         sku_key = r["sku_key"]
@@ -110,19 +324,34 @@ def _compute_sku_sell_medians_from_rows(
         prem = r["net_premium_cny"]
         if prem is None:
             continue
-        buckets[sku_key].append(float(prem))
-    return {k: (round(float(median(vals)), 2), len(vals)) for k, vals in buckets.items() if vals}
+        buckets[sku_key].append((dt, float(prem)))
+
+    effective_ref = ref_dt if ref_dt is not None else latest_row_dt
+    return {
+        k: _compute_windowed_baseline(dated_vals, effective_ref, eff_window)
+        for k, dated_vals in buckets.items()
+        if dated_vals
+    }
 
 
-def _compute_sku_sell_medians(conn: Connection, cond: Any) -> dict[str, tuple[float, int]]:
+def _compute_sku_sell_baseline_stats(
+    conn: Connection,
+    cond: Any,
+    ref_dt: datetime | None = None,
+    window_days: int | None = None,
+) -> dict[str, dict[str, Any]]:
     sku_catalog = get_sku_catalog_from_conn(conn)
+    effective_ref = ref_dt if ref_dt is not None else _resolve_domain_baseline_ref_dt(conn, cond)
     rows = conn.execute(
         select(
             trade_records.c.vendor,
             trade_records.c.sku_key,
             trade_records.c.direction,
             trade_records.c.net_premium_cny,
-        ).where(
+            trade_records.c.pub_date,
+        )
+        .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+        .where(
             and_(
                 cond,
                 trade_records.c.asset_type == "vps",
@@ -132,7 +361,102 @@ def _compute_sku_sell_medians(conn: Connection, cond: Any) -> dict[str, tuple[fl
             )
         )
     ).mappings().all()
-    return _compute_sku_sell_medians_from_rows(rows, sku_catalog=sku_catalog)
+    return _compute_sku_sell_baseline_stats_from_rows(
+        rows, sku_catalog=sku_catalog, ref_dt=effective_ref, window_days=window_days
+    )
+
+
+def _compute_sku_sell_medians_from_rows(
+    rows: list[Any],
+    sku_catalog: dict[str, dict[str, str]] | None = None,
+    ref_dt: datetime | None = None,
+    window_days: int | None = None,
+) -> dict[str, tuple[float, int]]:
+    stats = _compute_sku_sell_baseline_stats_from_rows(
+        rows, sku_catalog=sku_catalog, ref_dt=ref_dt, window_days=window_days
+    )
+    return {
+        k: (float(s["median"]), int(s["sample_count"]))
+        for k, s in stats.items()
+        if s["median"] is not None
+    }
+
+
+def _compute_sku_sell_medians(conn: Connection, cond: Any) -> dict[str, tuple[float, int]]:
+    stats = _compute_sku_sell_baseline_stats(conn, cond)
+    return {
+        k: (float(s["median"]), int(s["sample_count"]))
+        for k, s in stats.items()
+        if s["median"] is not None
+    }
+
+
+def _dedupe_short_window_trades(rows: list[Any], window_days: int = 7) -> list[Any]:
+    """
+    同用户短窗同机重复发帖去重（消除顶帖/改价重发导致的高频误判与溢价重复计权）：
+    - 仅对已识别具体 SKU（sku_key != "unknown" 且非 *:general）且方向为 buy/sell、含有效 UTC pub_date 的记录按 (creator, sku_key) 分组；
+    - 组内按有效 UTC pub_date 升序扫描：相邻同方向记录间隔 <= window_days 天且中间未穿插反向交易时合并为 1 次交易事件并保留最新一条报价；
+    - 遇到反向交易立即重置窗口，绝不跨反向交易合并；
+    - 未识别 SKU、*:general、不同 SKU 或坏日期记录保持独立计数。
+    """
+    if window_days <= 0 or not rows:
+        return list(rows)
+
+    passthrough: list[Any] = []
+    groups: dict[tuple[str, str], list[tuple[datetime, str, Any]]] = defaultdict(list)
+
+    for r in rows:
+        sku_key = str(r.get("sku_key") or "") if hasattr(r, "get") else str(r["sku_key"] or "")
+        direction = str(r.get("direction") or "") if hasattr(r, "get") else str(r["direction"] or "")
+        pub_raw = r.get("pub_date") if hasattr(r, "get") else r["pub_date"]
+        dt = _try_parse_utc_datetime(pub_raw)
+        if (
+            not sku_key
+            or sku_key == "unknown"
+            or sku_key.endswith(":general")
+            or direction not in {"buy", "sell"}
+            or dt is None
+        ):
+            passthrough.append(r)
+            continue
+        creator = str(r.get("creator") or "") if hasattr(r, "get") else str(r["creator"] or "")
+        post_id = str(r.get("post_id") or "") if hasattr(r, "get") else str(r["post_id"] or "")
+        groups[(creator, sku_key)].append((dt, post_id, r))
+
+    deduped: list[Any] = []
+    for items in groups.values():
+        items.sort(key=lambda pair: (pair[0], _post_id_sort_key(pair[1])))
+        last_dir: str | None = None
+        last_dt: datetime | None = None
+        current_item: Any = None
+
+        for dt, _pid, row in items:
+            cur_dir = str(row["direction"])
+            if current_item is None:
+                current_item = row
+                last_dir = cur_dir
+                last_dt = dt
+                continue
+            if cur_dir != last_dir:
+                deduped.append(current_item)
+                current_item = row
+                last_dir = cur_dir
+                last_dt = dt
+                continue
+            gap_days = (dt - last_dt).total_seconds() / 86400.0  # type: ignore[operator]
+            if gap_days <= float(window_days):
+                # 同一方向短窗内连续发帖/改价：合并为 1 次交易事件并保留最新一条报价
+                current_item = row
+                last_dt = dt
+            else:
+                deduped.append(current_item)
+                current_item = row
+                last_dt = dt
+
+        if current_item is not None:
+            deduped.append(current_item)
+
+    return deduped + passthrough
 
 
 def _compute_domain_scores(
@@ -159,6 +483,7 @@ def _compute_domain_scores(
                 trade_records.c.post_id,
                 trade_records.c.creator,
                 trade_records.c.direction,
+                trade_records.c.trade_status,
                 trade_records.c.vendor,
                 trade_records.c.sku_key,
                 trade_records.c.sku_label,
@@ -173,8 +498,8 @@ def _compute_domain_scores(
     if not trade_rows:
         return []
 
-    latest_dt = max(parse_iso_datetime(r["pub_date"]) for r in trade_rows)
-    cutoff_30d = latest_dt - timedelta(days=30)
+    valid_dts = [dt for dt in (_try_parse_utc_datetime(r["pub_date"]) for r in trade_rows) if dt is not None]
+    latest_dt = max(valid_dts) if valid_dts else None
 
     if flip_rows is None:
         flip_rows = conn.execute(
@@ -201,20 +526,24 @@ def _compute_domain_scores(
         vps_trade_posts = len(user_trades_sorted)
         trade_ratio = round(vps_trade_posts / total_posts, 3) if total_posts > 0 else 0.0
 
+        vendor_counter: dict[str, int] = defaultdict(int)
+        for tr in user_trades_sorted:
+            if tr["vendor"] and tr["vendor"] != "Unknown":
+                vendor_counter[tr["vendor"]] += 1
+
+        # 同用户 7 天内同具体 SKU 连续同向发帖去重，防止顶帖/改价虚高出货频次与重复计入溢价偏离
+        deduped_user_trades = _dedupe_short_window_trades(user_trades_sorted, window_days=7)
         recent_30d_buys = 0
         recent_30d_sells = 0
-        vendor_counter: dict[str, int] = defaultdict(int)
         premium_diffs: list[float] = []
 
-        for tr in user_trades_sorted:
-            dt = parse_iso_datetime(tr["pub_date"])
-            if dt >= cutoff_30d:
+        for tr in deduped_user_trades:
+            dt = _try_parse_utc_datetime(tr["pub_date"])
+            if _is_within_window(dt, latest_dt, 30):
                 if tr["direction"] == "buy":
                     recent_30d_buys += 1
                 elif tr["direction"] == "sell":
                     recent_30d_sells += 1
-            if tr["vendor"] and tr["vendor"] != "Unknown":
-                vendor_counter[tr["vendor"]] += 1
             if (
                 tr["direction"] == "sell"
                 and tr["net_premium_cny"] is not None
@@ -329,7 +658,11 @@ def _compute_domain_scores(
     return results
 
 
-def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
+def recompute_analytics(
+    conn: Connection,
+    is_demo: int,
+    collect_new_alerts: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
     """
     针对单个隔离域（is_demo=0 真实 或 is_demo=1 演示）在互斥锁保护下重算：
     1. flip_pairs（同用户同具体 SKU 先收后出闭环，排除 unknown 与 *:general）
@@ -340,12 +673,13 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
         # 复用当前持锁连接一次性加载目录具体 SKU 映射表到内存，循环内仅做 O(1) 查找
         sku_catalog = get_sku_catalog_from_conn(conn)
 
-        # 一次性读取当前域内全部 VPS 交易记录及标题，后续复用避免多次扫表
+        # 一次性读取当前域内全部 VPS 交易记录及标题/链接/采集时间，后续复用避免多次扫表
         all_vps_rows = conn.execute(
             select(
                 trade_records.c.post_id,
                 trade_records.c.creator,
                 trade_records.c.direction,
+                trade_records.c.trade_status,
                 trade_records.c.vendor,
                 trade_records.c.sku_key,
                 trade_records.c.sku_label,
@@ -353,6 +687,8 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                 trade_records.c.net_premium_cny,
                 trade_records.c.pub_date,
                 raw_posts.c.title,
+                raw_posts.c.link,
+                raw_posts.c.fetched_at,
             )
             .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
             .where(
@@ -364,8 +700,25 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
             .order_by(trade_records.c.pub_date.asc())
         ).mappings().all()
 
-        # 一次性计算具体 SKU 挂单净溢价中位数（排除 unknown 与 *:general）
-        sku_medians = _compute_sku_sell_medians_from_rows(all_vps_rows, sku_catalog=sku_catalog)
+        # 统一以当前域内有效 VPS 交易记录的最大有效 UTC 时间作为滑动基准锚点（绝不被非 VPS 新帖或坏日期污染）
+        baseline_ref_dt = max(
+            (dt for dt in (_try_parse_utc_datetime(r["pub_date"]) for r in all_vps_rows) if dt is not None),
+            default=None,
+        )
+        ref_dt = baseline_ref_dt if baseline_ref_dt is not None else _get_domain_reference_time(conn, is_demo)
+        post_links = {str(r["post_id"]): str(r["link"] or "") for r in all_vps_rows}
+
+        # 一次性计算具体 SKU 挂单净溢价滑动窗口 + IQR 去极值基准（排除 unknown 与 *:general）
+        sku_baseline_stats = _compute_sku_sell_baseline_stats_from_rows(
+            all_vps_rows,
+            sku_catalog=sku_catalog,
+            ref_dt=baseline_ref_dt,
+        )
+        sku_medians = {
+            k: (float(s["median"]), int(s["sample_count"]))
+            for k, s in sku_baseline_stats.items()
+            if s["median"] is not None
+        }
 
         # 1. flip_pairs 闭环配对（仅允许目录内注册的具体 SKU）
         grouped: dict[tuple[str, str], list[Any]] = defaultdict(list)
@@ -383,11 +736,15 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
             used_sells: set[str] = set()
 
             for b in buys:
-                b_dt = parse_iso_datetime(b["pub_date"])
+                b_dt = _try_parse_utc_datetime(b["pub_date"])
+                if b_dt is None:
+                    continue
                 for s in sells:
                     if s["post_id"] in used_sells:
                         continue
-                    s_dt = parse_iso_datetime(s["pub_date"])
+                    s_dt = _try_parse_utc_datetime(s["pub_date"])
+                    if s_dt is None:
+                        continue
                     hold_days = (s_dt - b_dt).total_seconds() / 86400.0
                     if hold_days < 0 or hold_days > 30.0:
                         continue
@@ -446,8 +803,6 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
 
         # 3. 预警幂等生成
         alert_candidates: list[dict[str, Any]] = []
-        ref_dt = _get_domain_reference_time(conn, is_demo)
-        cutoff_30d_dt = ref_dt - timedelta(days=30)
 
         # 3.1 flip_loop 预警
         for p in new_pairs:
@@ -466,6 +821,8 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                         {
                             "buy_post_id": p["buy_post_id"],
                             "sell_post_id": p["sell_post_id"],
+                            "buy_link": post_links.get(str(p["buy_post_id"]), ""),
+                            "sell_link": post_links.get(str(p["sell_post_id"]), ""),
                             "hold_days": p["hold_days"],
                             "profit_cny": p["profit_cny"],
                             "sku_label": p["sku_label"],
@@ -477,18 +834,22 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                 }
             )
 
-        # 3.2 high_freq_trader 预警（复用内存 all_vps_rows）
+        # 3.2 high_freq_trader 预警（复用内存 all_vps_rows 并与人物榜共享 7 天同机短窗去重口径）
+        deduped_vps_rows = _dedupe_short_window_trades(all_vps_rows, window_days=7)
         sell_30d_counts: dict[str, int] = defaultdict(int)
         sell_30d_latest: dict[str, str] = {}
-        for r in all_vps_rows:
+        sell_30d_latest_dt: dict[str, datetime] = {}
+        for r in deduped_vps_rows:
             if r["direction"] != "sell":
                 continue
-            if parse_iso_datetime(r["pub_date"]) < cutoff_30d_dt:
+            r_dt = _try_parse_utc_datetime(r["pub_date"])
+            if not _is_within_window(r_dt, ref_dt, 30):
                 continue
             creator = r["creator"]
             sell_30d_counts[creator] += 1
-            prev_pub = sell_30d_latest.get(creator)
-            if prev_pub is None or str(r["pub_date"]) > prev_pub:
+            prev_dt = sell_30d_latest_dt.get(creator)
+            if prev_dt is None or r_dt > prev_dt:
+                sell_30d_latest_dt[creator] = r_dt
                 sell_30d_latest[creator] = str(r["pub_date"])
 
         for creator, cnt in sell_30d_counts.items():
@@ -504,16 +865,18 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                     "sku_key": None,
                     "post_id": None,
                     "title": f"高频出货监测：{creator} 近 30 天出货 {cnt} 台",
-                    "summary": f"该账号近 30 天发布 {cnt} 条 VPS 卖出帖，具备高频出货特征",
+                    "summary": f"该账号近 30 天发布 {cnt} 条有效 VPS 卖出事件，具备高频出货特征",
                     "detail_json": json.dumps({"sell_count_30d": cnt}, ensure_ascii=False),
                     "created_at": sell_30d_latest[creator],
                     "is_demo": is_demo,
                 }
             )
 
-        # 3.3 price_spike 与 bargain_drop 预警（复用内存 all_vps_rows 与 sku_medians，仅限目录具体 SKU）
+        # 3.3 price_spike 与 bargain_drop 活跃挂单预警（复用内存 all_vps_rows 与 sku_medians，严格跳过已完结 closed 帖）
         for r in all_vps_rows:
             if r["direction"] != "sell":
+                continue
+            if str(r.get("trade_status") or "active").strip().lower() == "closed":
                 continue
             sku_key = r["sku_key"]
             if not _is_concrete_sku(sku_key, r["vendor"], sku_catalog=sku_catalog):
@@ -524,6 +887,7 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
             if not med_info or med_info[1] < 2:
                 continue
             med_val = med_info[0]
+            bstat = sku_baseline_stats.get(sku_key) or {}
             prem = float(r["net_premium_cny"])
             diff = round(prem - med_val, 2)
 
@@ -542,14 +906,18 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                         "detail_json": json.dumps(
                             {
                                 "post_title": r["title"],
+                                "post_link": r["link"] or "",
                                 "net_premium_cny": prem,
                                 "median_premium_cny": med_val,
                                 "diff_cny": diff,
                                 "sku_label": r["sku_label"],
+                                "baseline_window_days": bstat.get("window_days"),
+                                "baseline_fallback": bstat.get("fallback"),
+                                "outliers_removed": int(bstat.get("outliers_removed") or 0),
                             },
                             ensure_ascii=False,
                         ),
-                        "created_at": r["pub_date"],
+                        "created_at": r["pub_date"] or r["fetched_at"],
                         "is_demo": is_demo,
                     }
                 )
@@ -569,14 +937,18 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                         "detail_json": json.dumps(
                             {
                                 "post_title": r["title"],
+                                "post_link": r["link"] or "",
                                 "net_premium_cny": prem,
                                 "median_premium_cny": med_val,
                                 "discount_cny": discount,
                                 "sku_label": r["sku_label"],
+                                "baseline_window_days": bstat.get("window_days"),
+                                "baseline_fallback": bstat.get("fallback"),
+                                "outliers_removed": int(bstat.get("outliers_removed") or 0),
                             },
                             ensure_ascii=False,
                         ),
-                        "created_at": r["pub_date"],
+                        "created_at": r["pub_date"] or r["fetched_at"],
                         "is_demo": is_demo,
                     }
                 )
@@ -586,6 +958,7 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
             r["alert_key"]
             for r in conn.execute(select(alerts.c.alert_key).where(alerts.c.is_demo == is_demo)).mappings().all()
         ]
+        existing_key_set = set(existing_keys)
         stale_keys = [k for k in existing_keys if k not in active_keys]
         for i in range(0, len(stale_keys), 500):
             conn.execute(delete(alerts).where(alerts.c.alert_key.in_(stale_keys[i : i + 500])))
@@ -612,6 +985,28 @@ def recompute_analytics(conn: Connection, is_demo: int) -> dict[str, int]:
                     },
                 )
                 conn.execute(stmt)
+
+            if collect_new_alerts is not None:
+                for a in deduped_alerts:
+                    if a["alert_key"] not in existing_key_set:
+                        try:
+                            detail_obj = json.loads(a["detail_json"] or "{}")
+                        except json.JSONDecodeError:
+                            detail_obj = {}
+                        collect_new_alerts.append(
+                            {
+                                "alert_key": a["alert_key"],
+                                "alert_type": a["alert_type"],
+                                "severity": a["severity"],
+                                "creator": a["creator"],
+                                "sku_key": a["sku_key"],
+                                "post_id": a["post_id"],
+                                "title": a["title"],
+                                "summary": a["summary"],
+                                "detail": detail_obj,
+                                "created_at": a["created_at"],
+                            }
+                        )
 
         return {"flip_pairs": len(new_pairs), "alerts": len(alert_candidates), "traders": len(score_rows)}
 
@@ -695,6 +1090,138 @@ def compute_trader_scores(
     return results
 
 
+def _trader_sort_key(item: dict[str, Any], sort: str) -> tuple[Any, ...]:
+    creator = str(item.get("creator") or "")
+    creator_low = creator.lower()
+    score = int(item.get("score") or 0)
+    flips = int(item.get("flip_count") or 0)
+    sells = int(item.get("recent_30d_sells") or 0)
+    profit = float(item.get("est_profit_cny") or 0.0)
+    prem = float(item.get("avg_premium_deviation") or 0.0)
+
+    if sort == "flip_desc":
+        return (-flips, -score, -profit, creator_low, creator)
+    if sort == "sells_desc":
+        return (-sells, -score, -flips, creator_low, creator)
+    if sort == "premium_desc":
+        return (-prem, -score, -flips, creator_low, creator)
+    if sort == "active_desc":
+        dt = _try_parse_utc_datetime(item.get("latest_pub_date"))
+        ts = -dt.timestamp() if dt is not None else float("inf")
+        return (dt is None, ts, -score, -flips, creator_low, creator)
+    return (-score, -flips, -sells, creator_low, creator)
+
+
+def list_traders(
+    conn: Connection,
+    *,
+    mode: str = "all",
+    only_watched: bool = False,
+    public_mode: bool = False,
+    q: str = "",
+    risk_level: str = "all",
+    sort: str = "score_desc",
+    creators: list[str] | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> dict[str, Any]:
+    """
+    从物化表 trader_scores 查询倒爷评分榜，支持风险等级筛选、多维稳定排序、creators 精准查询与可选服务端分页：
+    - 未传 page 与 page_size 时返回全部匹配项（兼容既有全量调用）；
+    - 传入任一分页参数时返回精确分页切片与 total / page / page_size / total_pages。
+    """
+    watched_users: set[str] = set() if public_mode else _get_watchlist_sets(conn)[0]
+    effective_only_watched = False if public_mode else only_watched
+
+    conditions: list[Any] = [mode_condition(mode, trader_scores.c.is_demo)]
+    if creators is not None:
+        if not creators:
+            eff_page = max(1, int(page or 1)) if (page is not None or page_size is not None) else 1
+            eff_size = max(1, min(200, int(page_size or 20))) if (page is not None or page_size is not None) else 0
+            return {
+                "items": [],
+                "total": 0,
+                "page": eff_page,
+                "page_size": eff_size,
+                "total_pages": 0,
+            }
+        conditions.append(trader_scores.c.creator.in_(creators))
+
+    q_clean = q.strip()
+    if q_clean:
+        escaped_q = _escape_like(q_clean)
+        conditions.append(trader_scores.c.creator.ilike(f"%{escaped_q}%", escape="\\"))
+
+    if effective_only_watched:
+        if not watched_users:
+            eff_page = max(1, int(page or 1)) if (page is not None or page_size is not None) else 1
+            eff_size = max(1, min(200, int(page_size or 20))) if (page is not None or page_size is not None) else 0
+            return {
+                "items": [],
+                "total": 0,
+                "page": eff_page,
+                "page_size": eff_size,
+                "total_pages": 0,
+            }
+        conditions.append(trader_scores.c.creator.in_(list(watched_users)))
+
+    normalized_mode = (mode or "all").strip().lower()
+    if risk_level in {"high", "medium", "low"} and normalized_mode != "all":
+        conditions.append(trader_scores.c.risk_level == risk_level)
+
+    rows = conn.execute(
+        select(trader_scores)
+        .where(and_(*conditions))
+        .order_by(
+            desc(trader_scores.c.score),
+            desc(trader_scores.c.flip_count),
+            desc(trader_scores.c.recent_30d_sells),
+            trader_scores.c.creator.asc(),
+        )
+    ).mappings().all()
+
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        creator = r["creator"]
+        if creator in seen:
+            continue
+        seen.add(creator)
+        if risk_level in {"high", "medium", "low"} and r["risk_level"] != risk_level:
+            continue
+        items.append(_row_to_trader_dict(r, watched_users))
+
+    eff_sort = sort if sort in VALID_TRADER_SORTS else "score_desc"
+    items.sort(key=lambda it: _trader_sort_key(it, eff_sort))
+
+    total = len(items)
+    if page is None and page_size is None:
+        return {
+            "items": items,
+            "total": total,
+            "page": 1,
+            "page_size": total,
+            "total_pages": 1 if total > 0 else 0,
+        }
+
+    eff_page = max(1, int(page or 1))
+    eff_page_size = max(1, min(200, int(page_size or 20)))
+    total_pages = (total + eff_page_size - 1) // eff_page_size if total > 0 else 0
+    start_idx = (eff_page - 1) * eff_page_size
+    return {
+        "items": items[start_idx : start_idx + eff_page_size],
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_page_size,
+        "total_pages": total_pages,
+    }
+
+
+def _escape_like(raw: str) -> str:
+    """转义 SQL LIKE 通配符，配合 escape='\\\\' 防止用户输入 % / _ / \\ 破坏匹配语义。"""
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def list_skus(
     conn: Connection,
     mode: str = "all",
@@ -709,7 +1236,7 @@ def list_skus(
     if vendor and vendor != "ALL":
         conditions.append(trade_records.c.vendor == vendor)
 
-    # 1. SQL 层按 sku_key 聚合计数与最新时间
+    # 1. SQL 层按 sku_key 聚合计数与最新时间（JOIN raw_posts 与重算/趋势域严格一致）
     summary_rows = conn.execute(
         select(
             trade_records.c.sku_key,
@@ -718,6 +1245,7 @@ def list_skus(
             func.sum(case((trade_records.c.direction == "buy", 1), else_=0)).label("bid_count"),
             func.max(trade_records.c.pub_date).label("latest_pub_date"),
         )
+        .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
         .where(and_(*conditions))
         .group_by(trade_records.c.sku_key)
     ).mappings().all()
@@ -725,9 +1253,10 @@ def list_skus(
     if not summary_rows:
         return []
 
-    # 2. 按 (pub_date DESC, post_id DESC) 读取必要字段，取每个 sku_key 最新行的展示元数据与价格分布
+    # 2. 读取必要字段，按有效 UTC 时间取展示元数据与价格分布，并与全局域基准锚点对齐
     detail_rows = conn.execute(
         select(
+            trade_records.c.post_id,
             trade_records.c.sku_key,
             trade_records.c.vendor,
             trade_records.c.sku_label,
@@ -735,27 +1264,45 @@ def list_skus(
             trade_records.c.direction,
             trade_records.c.net_premium_cny,
             trade_records.c.ask_price_cny,
+            trade_records.c.pub_date,
         )
+        .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
         .where(and_(*conditions))
         .order_by(desc(trade_records.c.pub_date), desc(trade_records.c.post_id))
     ).mappings().all()
 
-    latest_meta: dict[str, tuple[str, str, str]] = {}
-    sell_prems_map: dict[str, list[float]] = defaultdict(list)
-    buy_prems_map: dict[str, list[float]] = defaultdict(list)
-    sell_prices_map: dict[str, list[float]] = defaultdict(list)
-    for r in detail_rows:
+    domain_cond = mode_condition(mode, trade_records.c.is_demo)
+    ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
+    window_days = get_median_window_days()
+    sku_catalog = get_sku_catalog_from_conn(conn)
+
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    detail_rows_sorted = sorted(
+        detail_rows,
+        key=lambda r: (_try_parse_utc_datetime(r["pub_date"]) or epoch_min, str(r["post_id"])),
+        reverse=True,
+    )
+
+    latest_meta: dict[str, tuple[str, str, str, str]] = {}
+    eligible_sell_prems_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    all_sell_prems_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    buy_prems_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    sell_prices_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    for r in detail_rows_sorted:
         sk = r["sku_key"]
+        dt = _try_parse_utc_datetime(r["pub_date"])
         if sk not in latest_meta:
-            latest_meta[sk] = (r["vendor"], r["sku_label"], r["region"] or "")
+            latest_meta[sk] = (r["vendor"], r["sku_label"], r["region"] or "", str(r["pub_date"] or ""))
         if r["direction"] == "sell":
             if r["net_premium_cny"] is not None:
-                sell_prems_map[sk].append(float(r["net_premium_cny"]))
+                all_sell_prems_map[sk].append((dt, float(r["net_premium_cny"])))
+                if _is_concrete_sku(sk, r["vendor"], sku_catalog=sku_catalog):
+                    eligible_sell_prems_map[sk].append((dt, float(r["net_premium_cny"])))
             if r["ask_price_cny"] is not None:
-                sell_prices_map[sk].append(float(r["ask_price_cny"]))
+                sell_prices_map[sk].append((dt, float(r["ask_price_cny"])))
         elif r["direction"] == "buy":
             if r["net_premium_cny"] is not None:
-                buy_prems_map[sk].append(float(r["net_premium_cny"]))
+                buy_prems_map[sk].append((dt, float(r["net_premium_cny"])))
 
     watched_skus: set[str] = set() if public_mode else _get_watchlist_sets(conn)[1]
     priority_map = _vendor_priority_map(conn=conn)
@@ -763,10 +1310,32 @@ def list_skus(
     items: list[dict[str, Any]] = []
     for sr in summary_rows:
         sku_key = sr["sku_key"]
-        vname, slabel, sregion = latest_meta.get(sku_key, ("Unknown", sku_key, ""))
-        sell_prems = sell_prems_map.get(sku_key, [])
+        vname, slabel, sregion, latest_pub = latest_meta.get(
+            sku_key, ("Unknown", sku_key, "", str(sr["latest_pub_date"] or ""))
+        )
+        all_sell_prems = all_sell_prems_map.get(sku_key, [])
+        eligible_sell_prems = eligible_sell_prems_map.get(sku_key, [])
         buy_prems = buy_prems_map.get(sku_key, [])
         sell_prices = sell_prices_map.get(sku_key, [])
+
+        # 与预警/订阅口径严格统一：仅目录内已注册且厂家匹配的具体 SKU 产出预警基准（*:general / 未注册标为 ineligible）
+        is_baseline_eligible = _is_concrete_sku(sku_key, vname, sku_catalog=sku_catalog) or bool(eligible_sell_prems)
+        if is_baseline_eligible:
+            sell_baseline = _compute_windowed_baseline(eligible_sell_prems, ref_dt, window_days)
+            median_ask_prem = sell_baseline["median"]
+            b_window_days = sell_baseline["window_days"] if sell_baseline["sample_count"] > 0 else None
+            b_sample_count = int(sell_baseline["sample_count"])
+            b_fallback = sell_baseline["fallback"]
+            b_outliers = int(sell_baseline["outliers_removed"])
+        else:
+            median_ask_prem = None
+            b_window_days = None
+            b_sample_count = 0
+            b_fallback = "ineligible"
+            b_outliers = 0
+
+        buy_baseline = _compute_windowed_baseline(buy_prems, ref_dt, window_days)
+        price_baseline = _compute_windowed_baseline(sell_prices, ref_dt, window_days)
 
         items.append(
             {
@@ -778,11 +1347,17 @@ def list_skus(
                 "total_count": int(sr["total_count"]),
                 "ask_count": int(sr["ask_count"] or 0),
                 "bid_count": int(sr["bid_count"] or 0),
-                "latest_premium_cny": sell_prems[0] if sell_prems else (buy_prems[0] if buy_prems else None),
-                "median_ask_premium_cny": round(float(median(sell_prems)), 2) if sell_prems else None,
-                "median_bid_premium_cny": round(float(median(buy_prems)), 2) if buy_prems else None,
-                "median_ask_price_cny": round(float(median(sell_prices)), 2) if sell_prices else None,
-                "latest_pub_date": sr["latest_pub_date"],
+                "latest_premium_cny": (
+                    all_sell_prems[0][1] if all_sell_prems else (buy_prems[0][1] if buy_prems else None)
+                ),
+                "median_ask_premium_cny": median_ask_prem,
+                "median_bid_premium_cny": buy_baseline["median"],
+                "median_ask_price_cny": price_baseline["median"],
+                "baseline_window_days": b_window_days,
+                "baseline_sample_count": b_sample_count,
+                "baseline_fallback": b_fallback,
+                "outliers_removed": b_outliers,
+                "latest_pub_date": latest_pub,
                 "is_watched": sku_key in watched_skus,
             }
         )
@@ -807,19 +1382,15 @@ def get_sku_trend(
 ) -> dict[str, Any]:
     display_tz = get_display_timezone()
     tz_name = get_display_timezone_name(display_tz)
+    domain_cond = mode_condition(mode, trade_records.c.is_demo)
     base_conds = [
-        mode_condition(mode, trade_records.c.is_demo),
+        domain_cond,
         trade_records.c.asset_type == "vps",
         trade_records.c.sku_key == sku_key,
     ]
     watched_skus: set[str] = set() if public_mode else _get_watchlist_sets(conn)[1]
 
-    # 先快速检查该 SKU 最新一条记录时间，无记录直接短路返回，避免无效 JOIN
-    max_pub = conn.execute(
-        select(func.max(trade_records.c.pub_date)).where(and_(*base_conds))
-    ).scalar_one_or_none()
-
-    if not max_pub:
+    def _empty_response() -> dict[str, Any]:
         return {
             "sku": {
                 "sku_key": sku_key,
@@ -831,10 +1402,18 @@ def get_sku_trend(
                 "bid_median": None,
                 "latest_ask": None,
                 "delta_cny": None,
+                "baseline_median_cny": None,
+                "baseline_window_days": None,
+                "baseline_sample_count": 0,
+                "baseline_fallback": None,
+                "outliers_removed": 0,
                 "is_watched": sku_key in watched_skus,
             },
             "metric": metric,
             "timezone": tz_name,
+            "total_records_in_window": 0,
+            "returned_records": 0,
+            "truncated": False,
             "ask_points": [],
             "bid_points": [],
             "ask_daily_median": [],
@@ -842,105 +1421,65 @@ def get_sku_trend(
             "records": [],
         }
 
-    query_conds = list(base_conds)
-    if days > 0:
-        cutoff_iso = (parse_iso_datetime(str(max_pub)) - timedelta(days=days)).isoformat()
-        query_conds.append(trade_records.c.pub_date >= cutoff_iso)
-
-    effective_limit = max(1, min(int(limit), 2000))
-    rows_desc = conn.execute(
+    # 读取该 SKU 在当前域内的全部有效关联记录，按解析后的 UTC 时间排序与窗口筛选：
+    # - 折线日均值与区间统计覆盖所选 days 窗口内全部样本（严禁因 limit 截断失真）；
+    # - 散点与原始记录按 limit 仅截取最新 N 条并返回 truncated 元信息；
+    # - sku.baseline_* 统一使用域级有效 UTC 时间锚点，与列表/概览/预警/订阅 100% 对齐。
+    all_sku_rows = conn.execute(
         select(
             trade_records,
             raw_posts.c.title,
             raw_posts.c.link,
         )
         .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
-        .where(and_(*query_conds))
-        .order_by(desc(trade_records.c.pub_date))
-        .limit(effective_limit)
+        .where(and_(*base_conds))
     ).mappings().all()
 
-    rows = list(reversed(rows_desc))
-    if not rows:
-        return {
-            "sku": {
-                "sku_key": sku_key,
-                "sku_label": sku_key,
-                "vendor": "Unknown",
-                "region": "",
-                "total_count": 0,
-                "ask_median": None,
-                "bid_median": None,
-                "latest_ask": None,
-                "delta_cny": None,
-                "is_watched": sku_key in watched_skus,
-            },
-            "metric": metric,
-            "timezone": tz_name,
-            "ask_points": [],
-            "bid_points": [],
-            "ask_daily_median": [],
-            "bid_daily_median": [],
-            "records": [],
-        }
+    if not all_sku_rows:
+        return _empty_response()
+
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    parsed_rows = [(r, _try_parse_utc_datetime(r["pub_date"])) for r in all_sku_rows]
+    sku_latest_dt = max((dt for _, dt in parsed_rows if dt is not None), default=None)
+
+    if days > 0 and sku_latest_dt is not None:
+        window_pairs = [(r, dt) for r, dt in parsed_rows if _is_within_window(dt, sku_latest_dt, days)]
+    else:
+        window_pairs = list(parsed_rows)
+
+    if not window_pairs:
+        return _empty_response()
+
+    window_pairs.sort(key=lambda pair: (pair[1] or epoch_min, str(pair[0]["post_id"])))
+    effective_limit = max(1, min(int(limit), 2000))
+    total_records_in_window = len(window_pairs)
+    limited_pairs = window_pairs[-effective_limit:]
+    returned_records = len(limited_pairs)
+    truncated = total_records_in_window > effective_limit
 
     value_col = "ask_price_cny" if metric == "ask_price" else "net_premium_cny"
-    ask_points: list[dict[str, Any]] = []
-    bid_points: list[dict[str, Any]] = []
+
+    # 1. 基于窗口内完整有效记录计算日聚合中位数与统计指标（绝不受 limit 截断影响）
     ask_by_day: dict[str, list[float]] = defaultdict(list)
     bid_by_day: dict[str, list[float]] = defaultdict(list)
-    records: list[dict[str, Any]] = []
+    all_ask_vals: list[float] = []
+    all_bid_vals: list[float] = []
 
-    for r in rows:
+    for r, dt_utc in window_pairs:
         val = r[value_col]
-        dt_local = parse_iso_datetime(str(r["pub_date"])).astimezone(display_tz)
-        day = dt_local.strftime("%Y-%m-%d")
-        records.append(
-            {
-                "post_id": r["post_id"],
-                "title": r["title"],
-                "link": r["link"],
-                "creator": r["creator"],
-                "direction": r["direction"],
-                "price_mode": r["price_mode"],
-                "ask_price_cny": r["ask_price_cny"],
-                "net_premium_cny": r["net_premium_cny"],
-                "residual_value_cny": r["residual_value_cny"],
-                "renew_price": r["renew_price"],
-                "renew_currency": r["renew_currency"],
-                "billing_cycle": r["billing_cycle"],
-                "expire_date": r["expire_date"],
-                "transfer_type": r["transfer_type"],
-                "parse_source": r["parse_source"],
-                "confidence": r["confidence"],
-                "pub_date": r["pub_date"],
-                "is_demo": bool(r["is_demo"]),
-            }
-        )
-
         if val is None:
             continue
-        point = {
-            "date": day,
-            "timestamp": r["pub_date"],
-            "value": round(float(val), 2),
-            "post_id": r["post_id"],
-            "title": r["title"],
-            "creator": r["creator"],
-            "link": r["link"],
-            "price_mode": r["price_mode"],
-            "ask_price_cny": r["ask_price_cny"],
-            "net_premium_cny": r["net_premium_cny"],
-            "expire_date": r["expire_date"],
-            "transfer_type": r["transfer_type"],
-            "is_demo": bool(r["is_demo"]),
-        }
+        fval = round(float(val), 2)
         if r["direction"] == "sell":
-            ask_points.append(point)
-            ask_by_day[day].append(float(val))
+            all_ask_vals.append(fval)
+            if dt_utc is not None:
+                day = _format_local_day(dt_utc, display_tz)
+                ask_by_day[day].append(float(val))
         elif r["direction"] == "buy":
-            bid_points.append(point)
-            bid_by_day[day].append(float(val))
+            all_bid_vals.append(fval)
+            if dt_utc is not None:
+                day = _format_local_day(dt_utc, display_tz)
+                bid_by_day[day].append(float(val))
 
     ask_daily = [
         {
@@ -961,11 +1500,89 @@ def get_sku_trend(
         for d, vals in sorted(bid_by_day.items())
     ]
 
-    ask_vals = [p["value"] for p in ask_points]
-    bid_vals = [p["value"] for p in bid_points]
+    # 2. 基于截取后的最新 limited_pairs 生成散点与原始交易明细
+    ask_points: list[dict[str, Any]] = []
+    bid_points: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+
+    for r, dt_utc in limited_pairs:
+        tr_status = str(r.get("trade_status") or "active")
+        records.append(
+            {
+                "post_id": r["post_id"],
+                "title": r["title"],
+                "link": r["link"],
+                "creator": r["creator"],
+                "direction": r["direction"],
+                "trade_status": tr_status,
+                "price_mode": r["price_mode"],
+                "ask_price_cny": r["ask_price_cny"],
+                "net_premium_cny": r["net_premium_cny"],
+                "residual_value_cny": r["residual_value_cny"],
+                "renew_price": r["renew_price"],
+                "renew_currency": r["renew_currency"],
+                "billing_cycle": r["billing_cycle"],
+                "expire_date": r["expire_date"],
+                "transfer_type": r["transfer_type"],
+                "parse_source": r["parse_source"],
+                "confidence": r["confidence"],
+                "pub_date": r["pub_date"],
+                "is_demo": bool(r["is_demo"]),
+            }
+        )
+        val = r[value_col]
+        if val is None or dt_utc is None:
+            continue
+        day = _format_local_day(dt_utc, display_tz)
+        point = {
+            "date": day,
+            "timestamp": r["pub_date"],
+            "value": round(float(val), 2),
+            "post_id": r["post_id"],
+            "title": r["title"],
+            "creator": r["creator"],
+            "link": r["link"],
+            "trade_status": tr_status,
+            "price_mode": r["price_mode"],
+            "ask_price_cny": r["ask_price_cny"],
+            "net_premium_cny": r["net_premium_cny"],
+            "expire_date": r["expire_date"],
+            "transfer_type": r["transfer_type"],
+            "is_demo": bool(r["is_demo"]),
+        }
+        if r["direction"] == "sell":
+            ask_points.append(point)
+        elif r["direction"] == "buy":
+            bid_points.append(point)
+
     delta_cny = round(ask_daily[-1]["median"] - ask_daily[0]["median"], 2) if len(ask_daily) >= 2 else None
 
-    last = rows[-1]
+    # 3. 使用统一域级基准时间锚点与统一注册 SKU 资格口径计算 sku.baseline_*（与列表、预警、订阅 100% 一致）
+    sku_catalog = get_sku_catalog_from_conn(conn)
+    last = window_pairs[-1][0]
+    domain_ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
+    eligible_baseline_dated = [
+        (dt_utc, float(r[value_col]))
+        for r, dt_utc in parsed_rows
+        if r["direction"] == "sell"
+        and r[value_col] is not None
+        and _is_concrete_sku(r["sku_key"], r["vendor"], sku_catalog=sku_catalog)
+    ]
+    is_sku_eligible = _is_concrete_sku(sku_key, last["vendor"], sku_catalog=sku_catalog) or bool(eligible_baseline_dated)
+    if is_sku_eligible:
+        baseline_info = _compute_windowed_baseline(eligible_baseline_dated, domain_ref_dt, get_median_window_days())
+        baseline_median = baseline_info["median"]
+        baseline_window_days = baseline_info["window_days"] if baseline_info["sample_count"] > 0 else None
+        baseline_sample_count = int(baseline_info["sample_count"])
+        baseline_fallback = baseline_info["fallback"]
+        outliers_removed = int(baseline_info["outliers_removed"])
+    else:
+        baseline_median = None
+        baseline_window_days = None
+        baseline_sample_count = 0
+        baseline_fallback = "ineligible"
+        outliers_removed = 0
+
     records.reverse()
 
     return {
@@ -974,20 +1591,231 @@ def get_sku_trend(
             "sku_label": last["sku_label"],
             "vendor": last["vendor"],
             "region": last["region"] or "",
-            "total_count": len(rows),
-            "ask_median": round(float(median(ask_vals)), 2) if ask_vals else None,
-            "bid_median": round(float(median(bid_vals)), 2) if bid_vals else None,
-            "latest_ask": ask_vals[-1] if ask_vals else None,
+            "total_count": total_records_in_window,
+            "ask_median": round(float(median(all_ask_vals)), 2) if all_ask_vals else None,
+            "bid_median": round(float(median(all_bid_vals)), 2) if all_bid_vals else None,
+            "latest_ask": all_ask_vals[-1] if all_ask_vals else None,
             "delta_cny": delta_cny,
+            "baseline_median_cny": baseline_median,
+            "baseline_window_days": baseline_window_days,
+            "baseline_sample_count": baseline_sample_count,
+            "baseline_fallback": baseline_fallback,
+            "outliers_removed": outliers_removed,
             "is_watched": sku_key in watched_skus,
         },
         "metric": metric,
         "timezone": tz_name,
+        "total_records_in_window": total_records_in_window,
+        "returned_records": returned_records,
+        "truncated": truncated,
         "ask_points": ask_points,
         "bid_points": bid_points,
         "ask_daily_median": ask_daily,
         "bid_daily_median": bid_daily,
         "records": records,
+    }
+
+
+def get_skus_compare(
+    conn: Connection,
+    sku_keys: list[str],
+    mode: str = "all",
+    metric: str = "net_premium",
+    days: int = 90,
+    public_mode: bool = False,
+) -> dict[str, Any]:
+    """
+    多 SKU 同屏走势对比（2~4 个 SKU）：
+    - 单次 SQL IN 查出目标 SKU 的全部 VPS 交易记录（JOIN raw_posts）；
+    - 统一以对比组内共同最新有效 UTC 时间（无则回退域基准锚点）执行 _is_within_window 裁剪；
+    - 复用 _compute_windowed_baseline 与 _midday_iso_for_day 计算各 SKU 汇总指标与日线中位数。
+    """
+    display_tz = get_display_timezone()
+    tz_name = get_display_timezone_name(display_tz)
+    domain_cond = mode_condition(mode, trade_records.c.is_demo)
+    watched_skus: set[str] = set() if public_mode else _get_watchlist_sets(conn)[1]
+    sku_catalog = get_sku_catalog_from_conn(conn)
+    domain_ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
+    baseline_window_cfg = get_median_window_days()
+    value_col = "ask_price_cny" if metric == "ask_price" else "net_premium_cny"
+
+    if not sku_keys:
+        return {
+            "metric": metric,
+            "days": days,
+            "timezone": tz_name,
+            "series": [],
+        }
+
+    all_rows = conn.execute(
+        select(
+            trade_records.c.post_id,
+            trade_records.c.vendor,
+            trade_records.c.sku_key,
+            trade_records.c.sku_label,
+            trade_records.c.region,
+            trade_records.c.direction,
+            trade_records.c.net_premium_cny,
+            trade_records.c.ask_price_cny,
+            trade_records.c.pub_date,
+        )
+        .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+        .where(
+            and_(
+                domain_cond,
+                trade_records.c.asset_type == "vps",
+                trade_records.c.sku_key.in_(sku_keys),
+            )
+        )
+    ).mappings().all()
+
+    parsed_by_sku: dict[str, list[tuple[Any, datetime | None]]] = defaultdict(list)
+    group_latest_dt: datetime | None = None
+    for r in all_rows:
+        dt = _try_parse_utc_datetime(r["pub_date"])
+        if dt is not None and (group_latest_dt is None or dt > group_latest_dt):
+            group_latest_dt = dt
+        parsed_by_sku[str(r["sku_key"])].append((r, dt))
+
+    compare_ref_dt = group_latest_dt if group_latest_dt is not None else domain_ref_dt
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    series: list[dict[str, Any]] = []
+
+    for sk in sku_keys:
+        sku_parsed = parsed_by_sku.get(sk, [])
+        cat_meta = sku_catalog.get(sk)
+
+        if days > 0:
+            if compare_ref_dt is not None:
+                window_pairs = [
+                    (r, dt) for r, dt in sku_parsed if _is_within_window(dt, compare_ref_dt, days)
+                ]
+            else:
+                window_pairs = []
+        else:
+            window_pairs = list(sku_parsed)
+
+        window_pairs.sort(key=lambda pair: (pair[1] or epoch_min, _post_id_sort_key(pair[0]["post_id"])))
+
+        ask_by_day: dict[str, list[float]] = defaultdict(list)
+        bid_by_day: dict[str, list[float]] = defaultdict(list)
+        all_ask_vals: list[float] = []
+        all_bid_vals: list[float] = []
+        ask_count = 0
+        bid_count = 0
+
+        for r, dt_utc in window_pairs:
+            if r["direction"] == "sell":
+                ask_count += 1
+            elif r["direction"] == "buy":
+                bid_count += 1
+
+            val = r[value_col]
+            if val is None:
+                continue
+            fval = round(float(val), 2)
+            if r["direction"] == "sell":
+                all_ask_vals.append(fval)
+                if dt_utc is not None:
+                    day = _format_local_day(dt_utc, display_tz)
+                    ask_by_day[day].append(float(val))
+            elif r["direction"] == "buy":
+                all_bid_vals.append(fval)
+                if dt_utc is not None:
+                    day = _format_local_day(dt_utc, display_tz)
+                    bid_by_day[day].append(float(val))
+
+        ask_daily = [
+            {
+                "date": d,
+                "midday_iso": _midday_iso_for_day(d, display_tz),
+                "median": round(float(median(vals)), 2),
+                "count": len(vals),
+            }
+            for d, vals in sorted(ask_by_day.items())
+        ]
+        bid_daily = [
+            {
+                "date": d,
+                "midday_iso": _midday_iso_for_day(d, display_tz),
+                "median": round(float(median(vals)), 2),
+                "count": len(vals),
+            }
+            for d, vals in sorted(bid_by_day.items())
+        ]
+
+        delta_cny = round(ask_daily[-1]["median"] - ask_daily[0]["median"], 2) if len(ask_daily) >= 2 else None
+
+        if window_pairs:
+            last_row = window_pairs[-1][0]
+            vname = str(last_row["vendor"] or (cat_meta["vendor"] if cat_meta else "Unknown"))
+            slabel = str(last_row["sku_label"] or (cat_meta["label"] if cat_meta else sk))
+            sregion = str(last_row["region"] or (cat_meta["region"] if cat_meta else ""))
+        elif sku_parsed:
+            last_any = max(sku_parsed, key=lambda pair: (pair[1] or epoch_min, _post_id_sort_key(pair[0]["post_id"])))[0]
+            vname = str(last_any["vendor"] or (cat_meta["vendor"] if cat_meta else "Unknown"))
+            slabel = str(last_any["sku_label"] or (cat_meta["label"] if cat_meta else sk))
+            sregion = str(last_any["region"] or (cat_meta["region"] if cat_meta else ""))
+        elif cat_meta:
+            vname = cat_meta["vendor"]
+            slabel = cat_meta["label"]
+            sregion = cat_meta["region"]
+        else:
+            vname = "Unknown"
+            slabel = sk
+            sregion = ""
+
+        eligible_baseline_dated = [
+            (dt_utc, float(r[value_col]))
+            for r, dt_utc in sku_parsed
+            if r["direction"] == "sell"
+            and r[value_col] is not None
+            and _is_concrete_sku(r["sku_key"], r["vendor"], sku_catalog=sku_catalog)
+        ]
+        is_sku_eligible = _is_concrete_sku(sk, vname, sku_catalog=sku_catalog) or bool(eligible_baseline_dated)
+        if is_sku_eligible:
+            binfo = _compute_windowed_baseline(eligible_baseline_dated, domain_ref_dt, baseline_window_cfg)
+            baseline_median = binfo["median"]
+            baseline_window_days = binfo["window_days"] if binfo["sample_count"] > 0 else None
+            baseline_sample_count = int(binfo["sample_count"])
+            baseline_fallback = binfo["fallback"]
+            outliers_removed = int(binfo["outliers_removed"])
+        else:
+            baseline_median = None
+            baseline_window_days = None
+            baseline_sample_count = 0
+            baseline_fallback = "ineligible"
+            outliers_removed = 0
+
+        series.append(
+            {
+                "sku_key": sk,
+                "sku_label": slabel,
+                "vendor": vname,
+                "region": sregion,
+                "total_count": len(window_pairs),
+                "ask_count": ask_count,
+                "bid_count": bid_count,
+                "ask_median": round(float(median(all_ask_vals)), 2) if all_ask_vals else None,
+                "bid_median": round(float(median(all_bid_vals)), 2) if all_bid_vals else None,
+                "latest_ask": all_ask_vals[-1] if all_ask_vals else None,
+                "delta_cny": delta_cny,
+                "baseline_median_cny": baseline_median,
+                "baseline_window_days": baseline_window_days,
+                "baseline_sample_count": baseline_sample_count,
+                "baseline_fallback": baseline_fallback,
+                "outliers_removed": outliers_removed,
+                "is_watched": sk in watched_skus,
+                "ask_daily_median": ask_daily,
+                "bid_daily_median": bid_daily,
+            }
+        )
+
+    return {
+        "metric": metric,
+        "days": days,
+        "timezone": tz_name,
+        "series": series,
     }
 
 
@@ -1016,6 +1844,7 @@ def get_user_profile(
             raw_posts.c.pub_date,
             raw_posts.c.is_demo,
             trade_records.c.direction,
+            trade_records.c.trade_status,
             trade_records.c.asset_type,
             trade_records.c.vendor,
             trade_records.c.sku_key,
@@ -1046,6 +1875,7 @@ def get_user_profile(
                 "pub_date": r["pub_date"],
                 "is_demo": bool(r["is_demo"]),
                 "direction": r["direction"],
+                "trade_status": r["trade_status"],
                 "asset_type": r["asset_type"],
                 "vendor": r["vendor"],
                 "sku_key": r["sku_key"],
@@ -1170,15 +2000,21 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
     unread_alerts = int(
         conn.execute(select(func.count()).select_from(alerts).where(alert_count_cond)).scalar_one()
     )
+    alert_domain_cond = mode_condition(mode, alerts.c.is_demo)
+    alert_keys_total = int(
+        conn.execute(select(func.count()).select_from(alerts).where(alert_domain_cond)).scalar_one()
+    )
     alert_keys = [
         str(r[0])
         for r in conn.execute(
             select(alerts.c.alert_key)
-            .where(mode_condition(mode, alerts.c.is_demo))
+            .where(alert_domain_cond)
             .order_by(desc(alerts.c.created_at), desc(alerts.c.id))
+            .limit(OVERVIEW_ALERT_KEYS_LIMIT)
         ).all()
         if r[0]
     ]
+    alert_keys_truncated = alert_keys_total > len(alert_keys)
     flip_count = int(
         conn.execute(select(func.count()).select_from(flip_pairs).where(mode_condition(mode, flip_pairs.c.is_demo))).scalar_one()
     )
@@ -1195,26 +2031,43 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
         ).scalar_one()
     )
 
-    featured_vendors = ["DMIT", "BandwagonHost", "VMISS"]
-    display_map = _vendor_display_map(conn=conn)
+    catalog = get_catalog_from_conn(conn, include_disabled=False)
+    enabled_vendors = list(catalog.get("vendors", []))
+    primary_vendors = [v for v in enabled_vendors if int(v.get("priority", 2)) == 1]
+    selected_vendors = primary_vendors[:6] if primary_vendors else enabled_vendors[:3]
+    featured_vendors = [str(v["name"]) for v in selected_vendors if str(v.get("name") or "").strip()]
+    display_map = {
+        str(v["name"]): str(v.get("display_name") or v["name"])
+        for v in enabled_vendors
+        if str(v.get("name") or "").strip()
+    }
 
-    # 合并三大重点商家为单次 IN 查询，避免 3 次重复扫表
-    featured_rows = conn.execute(
-        select(
-            trade_records.c.vendor,
-            trade_records.c.sku_key,
-            trade_records.c.sku_label,
-            trade_records.c.direction,
-            trade_records.c.net_premium_cny,
-        )
-        .where(
-            and_(
-                mode_condition(mode, trade_records.c.is_demo),
-                trade_records.c.asset_type == "vps",
-                trade_records.c.vendor.in_(featured_vendors),
+    # 合并重点商家为单次 IN 查询（若全空则跳过 vendor.in_([]) 查询）
+    domain_cond = mode_condition(mode, trade_records.c.is_demo)
+    if featured_vendors:
+        featured_rows = conn.execute(
+            select(
+                trade_records.c.vendor,
+                trade_records.c.sku_key,
+                trade_records.c.sku_label,
+                trade_records.c.direction,
+                trade_records.c.net_premium_cny,
+                trade_records.c.pub_date,
             )
-        )
-    ).mappings().all()
+            .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+            .where(
+                and_(
+                    domain_cond,
+                    trade_records.c.asset_type == "vps",
+                    trade_records.c.vendor.in_(featured_vendors),
+                )
+            )
+        ).mappings().all()
+        ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
+    else:
+        featured_rows = []
+        ref_dt = None
+    window_days = get_median_window_days()
 
     rows_by_vendor: dict[str, list[Any]] = defaultdict(list)
     for r in featured_rows:
@@ -1223,7 +2076,7 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
     vendor_cards: list[dict[str, Any]] = []
     for vname in featured_vendors:
         v_rows = rows_by_vendor.get(vname, [])
-        sell_prems: list[float] = []
+        sell_prems: list[tuple[datetime | None, float]] = []
         ask_count = 0
         bid_count = 0
         sku_counts: dict[str, tuple[str, int]] = {}
@@ -1232,7 +2085,8 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
             if r["direction"] == "sell":
                 ask_count += 1
                 if r["net_premium_cny"] is not None:
-                    sell_prems.append(float(r["net_premium_cny"]))
+                    dt = _try_parse_utc_datetime(r["pub_date"])
+                    sell_prems.append((dt, float(r["net_premium_cny"])))
             elif r["direction"] == "buy":
                 bid_count += 1
 
@@ -1246,6 +2100,8 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
             top_key, (top_label, top_cnt) = max(sku_counts.items(), key=lambda kv: kv[1][1])
             hot_sku = {"sku_key": top_key, "sku_label": top_label, "count": top_cnt}
 
+        vendor_baseline = _compute_windowed_baseline(sell_prems, ref_dt, window_days)
+
         vendor_cards.append(
             {
                 "vendor": vname,
@@ -1253,7 +2109,7 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
                 "trade_count": len(v_rows),
                 "ask_count": ask_count,
                 "bid_count": bid_count,
-                "median_premium_cny": round(float(median(sell_prems)), 2) if sell_prems else None,
+                "median_premium_cny": vendor_baseline["median"],
                 "hot_sku": hot_sku,
             }
         )
@@ -1278,6 +2134,8 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
             "demo_posts": demo_posts,
         },
         "alert_keys": alert_keys,
+        "alert_keys_total": alert_keys_total,
+        "alert_keys_truncated": alert_keys_truncated,
         "featured_vendors": vendor_cards,
         "sync_meta": sync_info,
     }
@@ -1368,3 +2226,441 @@ def mark_all_alerts_read(conn: Connection, mode: str = "all") -> int:
         .values(is_read=1)
     )
     return int(res.rowcount or 0)
+
+
+# ==================== B-3：解析质量看板聚合 ====================
+
+_UNMATCHED_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,23}")
+_UNMATCHED_CN_SEG_RE = re.compile(r"[\u4e00-\u9fff]{2,12}")
+_UNMATCHED_CN_SPLIT_RE = re.compile(
+    r"(?:剩余价值|明盘|一口价|打包价|总价|溢价|折价|立减|年付|季付|月付|半年付|续费|到期|原油|原邮|带邮|改邮|包push|包邮|自用|吃灰|"
+    r"诚收|高价收|慢出|急出|出掉|已出|已售|已收|已收到|已买到|封帖|已封帖|不出了|不收了|求购|转让|出售|收一台|出一台|出个|收个|"
+    r"小鸡|服务器|云服务器|机器|机子|老款|绝版|传家宝|私聊|询价|详谈|直连|三网|优化|线路|流量|带宽|翻倍|免费|优惠|账号|整号|带号|"
+    r"一台|两台|一台出|出的|收的|可以|需要|谢谢|大佬|各位|朋友|问题|帮忙|看看|如何|怎么)"
+)
+
+_ASCII_STOPWORDS = {
+    "vps",
+    "usd",
+    "cny",
+    "rmb",
+    "eur",
+    "cad",
+    "hkd",
+    "jpy",
+    "push",
+    "pm",
+    "tg",
+    "qq",
+    "mb",
+    "gb",
+    "tb",
+    "mbps",
+    "gbps",
+    "cpu",
+    "ram",
+    "ssd",
+    "hdd",
+    "nvme",
+    "ipv4",
+    "ipv6",
+    "ip",
+    "http",
+    "https",
+    "www",
+    "com",
+    "net",
+    "org",
+    "cn",
+    "io",
+    "sell",
+    "buy",
+    "out",
+    "in",
+    "year",
+    "month",
+    "day",
+    "yr",
+    "mo",
+    "free",
+    "new",
+    "old",
+    "pro",
+    "plus",
+    "max",
+    "mini",
+    "lite",
+    "kvm",
+    "nat",
+    "bgp",
+    "cn2",
+    "gia",
+    "cmin2",
+    "iij",
+    "nodeseek",
+}
+
+_CN_STOPWORDS = {
+    "剩余价值",
+    "剩余",
+    "残值",
+    "明盘",
+    "一口价",
+    "溢价",
+    "折价",
+    "立减",
+    "原价",
+    "平价",
+    "平出",
+    "年付",
+    "季付",
+    "月付",
+    "半年付",
+    "续费",
+    "到期",
+    "原油",
+    "原邮",
+    "带原邮",
+    "带原油",
+    "改邮",
+    "改邮箱",
+    "带邮",
+    "带号",
+    "整号",
+    "带账号",
+    "自用",
+    "吃灰",
+    "诚收",
+    "诚心收",
+    "高价收",
+    "慢出",
+    "急出",
+    "打包出",
+    "出掉",
+    "已出",
+    "已售",
+    "已收",
+    "已收到",
+    "已买到",
+    "封帖",
+    "已封帖",
+    "不出了",
+    "不收了",
+    "求购",
+    "转让",
+    "出售",
+    "出一台",
+    "收一台",
+    "出个",
+    "收个",
+    "小鸡",
+    "服务器",
+    "云服务器",
+    "主机",
+    "机器",
+    "机子",
+    "老款",
+    "绝版",
+    "传家宝",
+    "私聊",
+    "询价",
+    "详谈",
+    "直连",
+    "三网",
+    "优化",
+    "线路",
+    "流量",
+    "带宽",
+    "翻倍",
+    "免费",
+    "优惠",
+    "一台",
+    "两台",
+    "一个",
+    "两个",
+    "美西",
+    "洛杉矶",
+    "香港",
+    "日本",
+    "东京",
+    "大阪",
+    "新加坡",
+    "美国",
+    "德国",
+    "英国",
+    "荷兰",
+    "法国",
+    "韩国",
+    "台湾",
+    "国内",
+}
+
+
+def _extract_unmatched_terms_from_title(title: str) -> set[str]:
+    """从未收录/general 标题提取候选英数型号词与常见 2-4 字中文短语，过滤交易停用词。"""
+    terms: set[str] = set()
+    if not title:
+        return terms
+
+    # 1. 英数型号词
+    for m in _UNMATCHED_ASCII_TOKEN_RE.finditer(title):
+        raw = m.group(0).strip("._-")
+        if len(raw) < 2:
+            continue
+        low = raw.lower()
+        if low in _ASCII_STOPWORDS:
+            continue
+        # 跳过纯数字+单位（如 100g / 1t / 2c / 4g / 100m）
+        if re.fullmatch(r"\d+(?:\.\d+)?(?:c|g|gb|m|mb|t|tb|u|r|y|yr|mo)", low):
+            continue
+        terms.add(raw)
+
+    # 2. 2-4 字中文候选短语
+    for m in _UNMATCHED_CN_SEG_RE.finditer(title):
+        seg = m.group(0)
+        parts = [p for p in _UNMATCHED_CN_SPLIT_RE.split(seg) if p]
+        for p in parts:
+            if 2 <= len(p) <= 4 and p not in _CN_STOPWORDS:
+                terms.add(p)
+
+    return terms
+
+
+def get_parser_quality_report(
+    days: int = 30,
+    is_demo: int = 0,
+    issue: str = "all",
+    limit: int = 30,
+    db_path: Path | None = None,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    """
+    纯只读聚合解析质量看板：
+    - 漏斗统计（total_posts / trade_posts / vps_posts / non_vps_posts / unknown_asset_posts / closed_posts）
+    - 质量指标（concrete_sku / general / unknown_sku / missing_price / low_confidence 计数与占比）
+    - 解析来源对比（rules vs llm 计数、占比与平均置信度）
+    - 高频未收录候选词 Top 20（top_unmatched_terms）
+    - 待审低质量样本（支持 issue: all / unknown / general / low_confidence / missing_price）
+    """
+    eff_days = max(0, min(int(days), 3650))
+    eff_limit = max(1, min(int(limit), 100))
+    eff_issue = (issue or "all").strip().lower()
+    if eff_issue not in {"all", "unknown", "general", "low_confidence", "missing_price"}:
+        eff_issue = "all"
+
+    stmt = (
+        select(
+            raw_posts.c.post_id,
+            raw_posts.c.title,
+            raw_posts.c.description,
+            raw_posts.c.link,
+            raw_posts.c.creator,
+            raw_posts.c.pub_date,
+            trade_records.c.post_id.label("tr_post_id"),
+            trade_records.c.vendor,
+            trade_records.c.sku_key,
+            trade_records.c.direction,
+            trade_records.c.trade_status,
+            trade_records.c.asset_type,
+            trade_records.c.price_mode,
+            trade_records.c.net_premium_cny,
+            trade_records.c.ask_price_cny,
+            trade_records.c.confidence,
+            trade_records.c.parse_source,
+        )
+        .select_from(raw_posts.outerjoin(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
+        .where(raw_posts.c.is_demo == int(is_demo))
+    )
+
+    if conn is not None:
+        all_rows = conn.execute(stmt).mappings().all()
+        sku_catalog = get_sku_catalog_from_conn(conn)
+    else:
+        engine = get_engine(db_path=db_path)
+        with engine.connect() as rconn:
+            all_rows = rconn.execute(stmt).mappings().all()
+            sku_catalog = get_sku_catalog_from_conn(rconn)
+
+    parsed_pairs = [(r, _try_parse_utc_datetime(r["pub_date"])) for r in all_rows]
+    ref_dt = max((dt for _, dt in parsed_pairs if dt is not None), default=None)
+    if eff_days > 0:
+        if ref_dt is not None:
+            window_pairs = [(r, dt) for r, dt in parsed_pairs if _is_within_window(dt, ref_dt, eff_days)]
+        else:
+            # 有限时间窗下域内无任何有效 UTC 日期锚点，严格返回空集（与定向重解析口径一致）
+            window_pairs = []
+    else:
+        window_pairs = parsed_pairs
+
+    total_posts = len(window_pairs)
+    trade_posts = 0
+    vps_posts = 0
+    non_vps_posts = 0
+    unknown_asset_posts = 0
+    closed_posts = 0
+
+    concrete_sku_count = 0
+    general_count = 0
+    unknown_sku_count = 0
+    missing_price_count = 0
+    low_confidence_count = 0
+
+    source_stats: dict[str, dict[str, Any]] = {
+        "rules": {"count": 0, "conf_sum": 0.0},
+        "llm": {"count": 0, "conf_sum": 0.0},
+    }
+
+    term_counts: Counter[str] = Counter()
+    term_canonical: dict[str, str] = {}
+    term_samples: dict[str, list[str]] = defaultdict(list)
+
+    candidate_samples: list[tuple[datetime | None, dict[str, Any]]] = []
+
+    for r, dt in window_pairs:
+        if r["tr_post_id"] is None:
+            continue
+        trade_posts += 1
+        asset_type = str(r["asset_type"] or "unknown")
+        tr_status = str(r["trade_status"] or "active")
+        if tr_status == "closed":
+            closed_posts += 1
+
+        if asset_type == "non_vps":
+            non_vps_posts += 1
+            continue
+        if asset_type == "vps":
+            vps_posts += 1
+        else:
+            unknown_asset_posts += 1
+
+        sku_key = str(r["sku_key"] or "unknown")
+        conf = float(r["confidence"] or 0.0)
+        missing_price = r["net_premium_cny"] is None and r["ask_price_cny"] is None
+        is_low_conf = conf < 0.78
+        sku_bucket = classify_trade_sku(sku_key, r["vendor"], sku_catalog=sku_catalog)
+        is_concrete = sku_bucket == "concrete"
+        is_general = sku_bucket == "general"
+        is_unknown_sku = sku_bucket == "unknown"
+
+        if is_concrete:
+            concrete_sku_count += 1
+        elif is_general:
+            general_count += 1
+        else:
+            unknown_sku_count += 1
+
+        if missing_price:
+            missing_price_count += 1
+        if is_low_conf:
+            low_confidence_count += 1
+
+        src = "llm" if str(r["parse_source"] or "rules").lower() == "llm" else "rules"
+        source_stats[src]["count"] += 1
+        source_stats[src]["conf_sum"] += conf
+
+        title_str = str(r["title"] or "")
+        if is_unknown_sku or is_general:
+            extracted = _extract_unmatched_terms_from_title(title_str)
+            seen_norm: set[str] = set()
+            for tok in extracted:
+                norm_key = tok.lower()
+                if norm_key in seen_norm:
+                    continue
+                seen_norm.add(norm_key)
+                term_counts[norm_key] += 1
+                if norm_key not in term_canonical:
+                    term_canonical[norm_key] = tok
+                if len(term_samples[norm_key]) < 2 and title_str:
+                    term_samples[norm_key].append(title_str[:80])
+
+        matches_issue = (
+            (eff_issue == "unknown" and is_unknown_sku)
+            or (eff_issue == "general" and is_general)
+            or (eff_issue == "low_confidence" and is_low_conf)
+            or (eff_issue == "missing_price" and missing_price)
+            or (eff_issue == "all" and (is_unknown_sku or is_general or is_low_conf or missing_price))
+        )
+        if matches_issue:
+            candidate_samples.append(
+                (
+                    dt,
+                    {
+                        "post_id": str(r["post_id"]),
+                        "title": title_str,
+                        "description_snippet": strip_html(str(r["description"] or ""))[:180],
+                        "link": str(r["link"] or ""),
+                        "creator": str(r["creator"] or "unknown"),
+                        "pub_date": str(r["pub_date"] or ""),
+                        "vendor": str(r["vendor"] or "Unknown"),
+                        "sku_key": sku_key,
+                        "direction": str(r["direction"] or "unknown"),
+                        "trade_status": tr_status,
+                        "price_mode": str(r["price_mode"] or "unknown"),
+                        "net_premium_cny": r["net_premium_cny"],
+                        "ask_price_cny": r["ask_price_cny"],
+                        "confidence": round(conf, 2),
+                        "parse_source": src,
+                    },
+                )
+            )
+
+    target_total = vps_posts + unknown_asset_posts
+
+    def _rate(cnt: int) -> float:
+        return round(cnt / target_total, 4) if target_total > 0 else 0.0
+
+    by_source = {}
+    for src_name in ("rules", "llm"):
+        scnt = int(source_stats[src_name]["count"])
+        csum = float(source_stats[src_name]["conf_sum"])
+        by_source[src_name] = {
+            "count": scnt,
+            "rate": _rate(scnt),
+            "avg_confidence": round(csum / scnt, 3) if scnt > 0 else 0.0,
+        }
+
+    top_unmatched_terms = [
+        {
+            "term": term_canonical[norm_k],
+            "count": int(cnt),
+            "sample_titles": term_samples[norm_k],
+        }
+        for norm_k, cnt in sorted(term_counts.items(), key=lambda kv: (-kv[1], term_canonical[kv[0]]))[:20]
+    ]
+
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    candidate_samples.sort(
+        key=lambda pair: (pair[0] or epoch_min, _post_id_sort_key(pair[1]["post_id"])),
+        reverse=True,
+    )
+    samples = [pair[1] for pair in candidate_samples[:eff_limit]]
+
+    return {
+        "days": eff_days,
+        "is_demo": int(is_demo),
+        "issue": eff_issue,
+        "target_posts": target_total,
+        "funnel": {
+            "total_posts": total_posts,
+            "trade_posts": trade_posts,
+            "vps_posts": vps_posts,
+            "non_vps_posts": non_vps_posts,
+            "unknown_asset_posts": unknown_asset_posts,
+            "closed_posts": closed_posts,
+        },
+        "quality": {
+            "concrete_sku_count": concrete_sku_count,
+            "concrete_sku_rate": _rate(concrete_sku_count),
+            "general_count": general_count,
+            "general_rate": _rate(general_count),
+            "unknown_sku_count": unknown_sku_count,
+            "unknown_sku_rate": _rate(unknown_sku_count),
+            "missing_price_count": missing_price_count,
+            "missing_price_rate": _rate(missing_price_count),
+            "low_confidence_count": low_confidence_count,
+            "low_confidence_rate": _rate(low_confidence_count),
+        },
+        "by_source": by_source,
+        "top_unmatched_terms": top_unmatched_terms,
+        "samples": samples,
+    }

@@ -1,10 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Star, TrendingUp } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Calculator,
+  Check,
+  ExternalLink,
+  GitCompare,
+  Plus,
+  Search,
+  Star,
+  TrendingUp,
+  X,
+} from "lucide-react";
 import { api, formatCny, formatShortDate, isAbortError, priceModeLabel } from "../api";
 import { localPrefs } from "../storage";
-import type { DataMode, PriceMetric, SkuSummary, SkuTrendResponse, VendorMeta } from "../types";
+import { getChartThemePalette, type ThemeMode } from "../theme";
+import type {
+  CalculatorPrefill,
+  DataMode,
+  PriceMetric,
+  SkuCompareResponse,
+  SkuSortKey,
+  SkuSummary,
+  SkuTrendResponse,
+  TrendDays,
+  VendorMeta,
+} from "../types";
 import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
 import { EChartBox, type RadarChartOption } from "./EChartBox";
+
+const TREND_DAYS_OPTIONS: { value: TrendDays; label: string }[] = [
+  { value: 7, label: "7D" },
+  { value: 30, label: "30D" },
+  { value: 90, label: "90D" },
+  { value: 0, label: "全部" },
+];
 
 const ISO_TZ_SUFFIX_RE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
 
@@ -59,25 +87,37 @@ function createAxisDateFormatter(timeZone?: string): (value: number) => string {
 interface TrendTabProps {
   mode: DataMode;
   publicMode: boolean;
+  theme: ThemeMode;
   initialVendor: string;
   initialSkuKey: string | null;
+  initialDays?: TrendDays;
+  initialCompareSkus?: string[];
   refreshKey: number;
+  prefsVersion?: number;
   onRouteChange?: (
-    next: { vendor: string; sku: string | null },
+    next: { vendor: string; sku: string | null; days?: TrendDays; compare?: string[] },
     historyMode?: "push" | "replace"
   ) => void;
   onNavigateUser: (creator: string) => void;
+  onOpenCalculator?: (prefill: CalculatorPrefill) => void;
+  onWatchChanged?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export function TrendTab({
   mode,
   publicMode,
+  theme,
   initialVendor,
   initialSkuKey,
+  initialDays = 90,
+  initialCompareSkus = [],
   refreshKey,
+  prefsVersion = 0,
   onRouteChange,
   onNavigateUser,
+  onOpenCalculator,
+  onWatchChanged,
   onNotify,
 }: TrendTabProps) {
   const [vendors, setVendors] = useState<VendorMeta[]>([]);
@@ -89,10 +129,28 @@ export function TrendTab({
   const [watchedSkus, setWatchedSkus] = useState<Set<string>>(() => localPrefs.getWatchedSkus());
   const [selectedSku, setSelectedSku] = useState<string | null>(initialSkuKey);
   const [metric, setMetric] = useState<PriceMetric>("net_premium");
+  const [days, setDays] = useState<TrendDays>(initialDays);
+  const [skuSearch, setSkuSearch] = useState("");
+  const [skuSort, setSkuSort] = useState<SkuSortKey>("count");
+  const [onlyWatchedSkus, setOnlyWatchedSkus] = useState(false);
+  const [hideClosedRecords, setHideClosedRecords] = useState(false);
   const [trend, setTrend] = useState<SkuTrendResponse | null>(null);
+  const [trendLoadedKey, setTrendLoadedKey] = useState<string | null>(null);
   const [loadingTrend, setLoadingTrend] = useState(false);
   const [trendError, setTrendError] = useState<string | null>(null);
   const [watchBusy, setWatchBusy] = useState(false);
+
+  const [compareSkus, setCompareSkus] = useState<string[]>(() => initialCompareSkus.slice(0, 4));
+  const [compareMode, setCompareMode] = useState<boolean>(() => initialCompareSkus.length >= 2);
+  const [compareData, setCompareData] = useState<SkuCompareResponse | null>(null);
+  const [compareLoadedKey, setCompareLoadedKey] = useState<string | null>(null);
+  const [loadingCompare, setLoadingCompare] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+
+  const compareSkusRef = useRef<string[]>(compareSkus);
+  compareSkusRef.current = compareSkus;
+  const compareModeRef = useRef<boolean>(compareMode);
+  compareModeRef.current = compareMode;
 
   const currentListKey = `${mode}|${selectedVendor}`;
   const isSkuListReady = !loadingSkus && skusLoadedKey === currentListKey;
@@ -102,6 +160,9 @@ export function TrendTab({
 
   const selectedSkuRef = useRef<string | null>(selectedSku);
   selectedSkuRef.current = selectedSku;
+
+  const daysRef = useRef<TrendDays>(days);
+  daysRef.current = days;
 
   const onRouteChangeRef = useRef(onRouteChange);
   onRouteChangeRef.current = onRouteChange;
@@ -128,7 +189,13 @@ export function TrendTab({
     };
   }, [refreshKey, onNotify]);
 
-  // 外部路由变更（如导航直达或浏览器前进/后退）原子同步 vendor 与 sku
+  // 同步外部偏好导入引起的本地关注变化
+  useEffect(() => {
+    setWatchedSkus(localPrefs.getWatchedSkus());
+  }, [prefsVersion]);
+
+  // 外部路由变更（如导航直达、关注页对比跳转或浏览器前进/后退）原子同步 vendor、sku、days 与 compare
+  const initialCompareKey = initialCompareSkus.join(",");
   useEffect(() => {
     const nextVendor = initialVendor || "ALL";
     if (nextVendor !== selectedVendorRef.current) {
@@ -139,7 +206,19 @@ export function TrendTab({
       setSelectedSku(initialSkuKey);
       selectedSkuRef.current = initialSkuKey;
     }
-  }, [initialVendor, initialSkuKey]);
+    if (initialDays !== daysRef.current) {
+      setDays(initialDays);
+      daysRef.current = initialDays;
+    }
+    const nextCompare = initialCompareKey ? initialCompareKey.split(",").filter(Boolean).slice(0, 4) : [];
+    if (nextCompare.join(",") !== compareSkusRef.current.join(",")) {
+      setCompareSkus(nextCompare);
+      compareSkusRef.current = nextCompare;
+      const shouldCompare = nextCompare.length >= 2;
+      setCompareMode(shouldCompare);
+      compareModeRef.current = shouldCompare;
+    }
+  }, [initialVendor, initialSkuKey, initialDays, initialCompareKey]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -227,24 +306,31 @@ export function TrendTab({
   }, [mode, selectedVendor, refreshKey, onNotify]);
 
   useEffect(() => {
-    if (!selectedSku) {
-      setTrend(null);
-      setTrendError(null);
+    if (compareMode || !selectedSku) {
+      if (!selectedSku) {
+        setTrend(null);
+        setTrendLoadedKey(null);
+        setTrendError(null);
+      }
       setLoadingTrend(false);
       return;
     }
     const controller = new AbortController();
+    const requestKey = `${selectedSku}|${mode}|${metric}|${days}`;
     setLoadingTrend(true);
     setTrendError(null);
     api
-      .getSkuTrend(selectedSku, mode, metric, controller.signal)
+      .getSkuTrend(selectedSku, mode, metric, days, controller.signal)
       .then((res) => {
+        if (controller.signal.aborted) return;
         setTrend(res);
+        setTrendLoadedKey(requestKey);
       })
       .catch((err) => {
         if (isAbortError(err)) return;
         const msg = err instanceof Error ? err.message : "加载机型价格趋势失败";
         setTrend(null);
+        setTrendLoadedKey(null);
         setTrendError(msg);
         onNotify(msg, true);
       })
@@ -256,10 +342,75 @@ export function TrendTab({
     return () => {
       controller.abort();
     };
-  }, [selectedSku, mode, metric, refreshKey, onNotify]);
+  }, [compareMode, selectedSku, mode, metric, days, refreshKey, onNotify]);
 
-  const isTrendMatched = Boolean(trend && selectedSku && trend.sku.sku_key === selectedSku);
+  const compareRequestKey =
+    compareMode && compareSkus.length >= 2
+      ? `${compareSkus.join(",")}|${mode}|${metric}|${days}`
+      : null;
+
+  useEffect(() => {
+    if (!compareMode || compareSkus.length < 2) {
+      setLoadingCompare(false);
+      return;
+    }
+    const controller = new AbortController();
+    const reqKey = `${compareSkus.join(",")}|${mode}|${metric}|${days}`;
+    setLoadingCompare(true);
+    setCompareError(null);
+    api
+      .getSkusCompare(compareSkus, mode, metric, days, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setCompareData(res);
+        setCompareLoadedKey(reqKey);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : "加载多 SKU 对比走势失败";
+        setCompareData(null);
+        setCompareLoadedKey(null);
+        setCompareError(msg);
+        onNotify(msg, true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadingCompare(false);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [compareMode, compareSkus, mode, metric, days, refreshKey, onNotify]);
+
+  const activeCompare =
+    compareMode && compareData && compareRequestKey && compareLoadedKey === compareRequestKey
+      ? compareData
+      : null;
+  const hasCompareChartData = Boolean(
+    activeCompare &&
+      activeCompare.series.some(
+        (s) => s.ask_daily_median.length > 0 || s.bid_daily_median.length > 0
+      )
+  );
+
+  const currentTrendKey = selectedSku ? `${selectedSku}|${mode}|${metric}|${days}` : null;
+  const isTrendMatched = Boolean(
+    trend &&
+      selectedSku &&
+      currentTrendKey &&
+      trendLoadedKey === currentTrendKey &&
+      trend.sku.sku_key === selectedSku
+  );
   const activeTrend = isTrendMatched ? trend : null;
+  const hasChartData = Boolean(
+    activeTrend &&
+      activeTrend.ask_points.length +
+        activeTrend.bid_points.length +
+        activeTrend.ask_daily_median.length +
+        activeTrend.bid_daily_median.length >
+        0
+  );
 
   const isCurrentWatched = activeTrend
     ? publicMode
@@ -273,9 +424,14 @@ export function TrendTab({
     const skuLabel = activeTrend.sku.sku_label;
 
     if (publicMode) {
-      const nextWatched = localPrefs.toggleWatchedSku(skuKey);
-      setWatchedSkus(localPrefs.getWatchedSkus());
-      onNotify(nextWatched ? `已关注 ${skuLabel}` : `已取消关注 ${skuLabel}`);
+      try {
+        const nextWatched = localPrefs.toggleWatchedSku(skuKey);
+        setWatchedSkus(localPrefs.getWatchedSkus());
+        onWatchChanged?.();
+        onNotify(nextWatched ? `已关注 ${skuLabel}` : `已取消关注 ${skuLabel}`);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "保存机型关注状态失败（本地存储异常）", true);
+      }
       return;
     }
 
@@ -295,6 +451,7 @@ export function TrendTab({
       setSkus((prev) =>
         prev.map((s) => (s.sku_key === skuKey ? { ...s, is_watched: nextWatched } : s))
       );
+      onWatchChanged?.();
       onNotify(nextWatched ? `已关注 ${skuLabel}` : `已取消关注 ${skuLabel}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "更新机型关注状态失败", true);
@@ -309,29 +466,169 @@ export function TrendTab({
     selectedVendorRef.current = vendorName;
     setSelectedSku(null);
     selectedSkuRef.current = null;
-    onRouteChange?.({ vendor: vendorName, sku: null }, "push");
+    onRouteChange?.({ vendor: vendorName, sku: null, days }, "push");
   };
 
   const handleSelectSku = (skuKey: string) => {
     // 仅允许操作与当前商家/模式一致的已就绪列表，杜绝写入混合路由
     if (!isSkuListReady) return;
+    setCompareMode(false);
+    compareModeRef.current = false;
     setSelectedSku(skuKey);
     selectedSkuRef.current = skuKey;
-    onRouteChange?.({ vendor: selectedVendor, sku: skuKey }, "push");
+    onRouteChange?.({ vendor: selectedVendor, sku: skuKey, days, compare: [] }, "push");
   };
+
+  const handleToggleCompareSku = (skuKey: string) => {
+    const prev = compareSkusRef.current;
+    let next: string[];
+    if (prev.includes(skuKey)) {
+      next = prev.filter((k) => k !== skuKey);
+    } else {
+      if (prev.length >= 4) {
+        onNotify("最多支持同时对比 4 款机型，请先取消一款再添加", true);
+        return;
+      }
+      next = [...prev, skuKey];
+    }
+    compareSkusRef.current = next;
+    setCompareSkus(next);
+    if (compareModeRef.current && next.length < 2) {
+      compareModeRef.current = false;
+      setCompareMode(false);
+      onRouteChange?.({ vendor: selectedVendor, sku: selectedSku, days, compare: [] }, "replace");
+    } else if (compareModeRef.current) {
+      onRouteChange?.({ vendor: selectedVendor, sku: selectedSku, days, compare: next }, "replace");
+    }
+  };
+
+  const handleEnterCompare = () => {
+    if (compareSkus.length < 2) {
+      onNotify("请至少勾选 2 款机型再开启同屏对比", true);
+      return;
+    }
+    setCompareMode(true);
+    compareModeRef.current = true;
+    onRouteChange?.(
+      { vendor: selectedVendor, sku: selectedSku, days, compare: compareSkus },
+      "push"
+    );
+  };
+
+  const handleClearCompare = () => {
+    setCompareSkus([]);
+    compareSkusRef.current = [];
+    setCompareMode(false);
+    compareModeRef.current = false;
+    setCompareData(null);
+    setCompareLoadedKey(null);
+    onRouteChange?.({ vendor: selectedVendor, sku: selectedSku, days, compare: [] }, "push");
+  };
+
+  const handleExitCompareToSku = (skuKey: string, vendorName?: string) => {
+    const nextVendor = vendorName || selectedVendor;
+    setCompareMode(false);
+    compareModeRef.current = false;
+    if (vendorName && vendorName !== selectedVendor) {
+      setSelectedVendor(nextVendor);
+      selectedVendorRef.current = nextVendor;
+    }
+    setSelectedSku(skuKey);
+    selectedSkuRef.current = skuKey;
+    onRouteChange?.({ vendor: nextVendor, sku: skuKey, days, compare: [] }, "push");
+  };
+
+  const handleSelectDays = (nextDays: TrendDays) => {
+    if (nextDays === days) return;
+    setDays(nextDays);
+    daysRef.current = nextDays;
+    onRouteChange?.(
+      {
+        vendor: selectedVendor,
+        sku: selectedSku,
+        days: nextDays,
+        compare: compareMode ? compareSkus : [],
+      },
+      "push"
+    );
+  };
+
+  const handleChartPointClick = useCallback((params: unknown) => {
+    const p = params as {
+      seriesType?: string;
+      data?: {
+        raw?: {
+          link?: string;
+        };
+      };
+    };
+    if (p?.seriesType !== "scatter") return;
+    const url = safeHttpUrl(p.data?.raw?.link);
+    if (url) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }, []);
+
+  const visibleSkus = useMemo(() => {
+    const q = skuSearch.trim().toLowerCase();
+    const filtered = skus.filter((sku) => {
+      if (onlyWatchedSkus) {
+        const isWatched = publicMode ? watchedSkus.has(sku.sku_key) : Boolean(sku.is_watched);
+        if (!isWatched) return false;
+      }
+      if (!q) return true;
+      return (
+        sku.sku_label.toLowerCase().includes(q) ||
+        sku.sku_key.toLowerCase().includes(q) ||
+        sku.vendor.toLowerCase().includes(q) ||
+        (sku.region || "").toLowerCase().includes(q)
+      );
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (skuSort === "latest") {
+        const ta = parseIsoToMs(a.latest_pub_date || "");
+        const tb = parseIsoToMs(b.latest_pub_date || "");
+        const va = Number.isFinite(ta) ? ta : -Infinity;
+        const vb = Number.isFinite(tb) ? tb : -Infinity;
+        if (vb !== va) return vb - va;
+        return b.total_count - a.total_count;
+      }
+      if (skuSort === "premium_desc" || skuSort === "premium_asc") {
+        const pa = a.median_ask_premium_cny;
+        const pb = b.median_ask_premium_cny;
+        const aNull = pa === null || pa === undefined || !Number.isFinite(pa);
+        const bNull = pb === null || pb === undefined || !Number.isFinite(pb);
+        if (aNull && bNull) return b.total_count - a.total_count;
+        if (aNull) return 1;
+        if (bNull) return -1;
+        const diff = skuSort === "premium_desc" ? pb - pa : pa - pb;
+        if (diff !== 0) return diff;
+        return b.total_count - a.total_count;
+      }
+      // count: 保持热度优先
+      if (b.total_count !== a.total_count) return b.total_count - a.total_count;
+      return a.sku_label.localeCompare(b.sku_label);
+    });
+    return sorted;
+  }, [skus, skuSearch, skuSort, onlyWatchedSkus, publicMode, watchedSkus]);
+
+  const chartPalette = useMemo(() => getChartThemePalette(theme), [theme]);
 
   const chartOption: RadarChartOption = useMemo(() => {
     if (!activeTrend) return {};
     const metricLabel = metric === "net_premium" ? "净溢价 (¥)" : "一口总价 (¥)";
     const formatAxisDate = createAxisDateFormatter(activeTrend.timezone);
+    const pal = chartPalette;
 
     return {
       backgroundColor: "transparent",
       tooltip: {
         trigger: "item",
-        backgroundColor: "#111824",
-        borderColor: "#2e435f",
-        textStyle: { color: "#e6eef8", fontSize: 12 },
+        backgroundColor: pal.tooltipBg,
+        borderColor: pal.tooltipBorder,
+        textStyle: { color: pal.tooltipText, fontSize: 12 },
         formatter: (params: unknown) => {
           const p = params as {
             seriesName: string;
@@ -341,6 +638,8 @@ export function TrendTab({
               raw?: {
                 title: string;
                 creator: string;
+                link?: string;
+                trade_status?: "active" | "closed";
                 price_mode: string;
                 expire_date: string | null;
                 net_premium_cny: number | null;
@@ -361,32 +660,65 @@ export function TrendTab({
             return [
               `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(p.seriesName)}</div>`,
               `日期：${escapeHtml(dateText)}<br/>`,
-              `日中位数：<b style="color:#38bdf8">¥${escapeHtml(v)}</b>（${escapeHtml(p.data.count ?? 0)} 条）`,
+              `日中位数：<b style="color:${pal.accentCyan}">¥${escapeHtml(v)}</b>（${escapeHtml(p.data.count ?? 0)} 条）`,
             ].join("");
           }
           const raw = p.data.raw;
           if (!raw) return "";
           const transferSuffix = raw.transfer_type ? ` · ${escapeHtml(raw.transfer_type)}` : "";
+          const isClosed = raw.trade_status === "closed";
+          const isBidSeries = p.seriesName.includes("Bid");
+          const statusLine = isClosed
+            ? `状态：<span style="color:${pal.accentAmber};font-weight:600">${isBidSeries ? "已收（完结）" : "已出（完结）"}</span><br/>`
+            : "";
+          const clickHint = safeHttpUrl(raw.link)
+            ? `<div style="margin-top:5px;font-size:11px;color:${pal.tooltipMuted}">点击散点打开原帖 ↗</div>`
+            : "";
           return [
             `<div style="font-weight:600;max-width:300px;white-space:normal;margin-bottom:6px">${escapeHtml(raw.title)}</div>`,
             `方向：<b>${escapeHtml(p.seriesName)}</b><br/>`,
-            `作者：<span style="color:#38bdf8">${escapeHtml(raw.creator)}</span><br/>`,
+            statusLine,
+            `作者：<span style="color:${pal.accentCyan}">${escapeHtml(raw.creator)}</span><br/>`,
             `口径：${escapeHtml(priceModeLabel(raw.price_mode))}<br/>`,
             `净溢价：<b>${escapeHtml(formatCny(raw.net_premium_cny, true))}</b> · 一口价：${escapeHtml(formatCny(raw.ask_price_cny))}<br/>`,
             `到期日：${escapeHtml(raw.expire_date || "未注明")}${transferSuffix}`,
+            clickHint,
           ].join("");
         },
       },
       legend: {
         top: 0,
-        textStyle: { color: "#93a6be", fontSize: 12 },
+        textStyle: { color: pal.legendText, fontSize: 12 },
       },
-      grid: { left: 56, right: 24, top: 42, bottom: 38 },
+      grid: { left: 56, right: 24, top: 42, bottom: 66 },
+      dataZoom: [
+        {
+          type: "inside",
+          xAxisIndex: 0,
+          filterMode: "none",
+        },
+        {
+          type: "slider",
+          xAxisIndex: 0,
+          filterMode: "none",
+          height: 18,
+          bottom: 8,
+          borderColor: pal.zoomBorder,
+          backgroundColor: pal.zoomBg,
+          fillerColor: pal.zoomFiller,
+          dataBackground: {
+            lineStyle: { color: pal.zoomAccent, opacity: 0.35 },
+            areaStyle: { color: pal.zoomAccent, opacity: 0.12 },
+          },
+          handleStyle: { color: pal.zoomAccent, borderColor: pal.zoomAccent },
+          textStyle: { color: pal.axisLabel, fontSize: 10 },
+        },
+      ],
       xAxis: {
         type: "time",
-        axisLine: { lineStyle: { color: "#26364d" } },
+        axisLine: { lineStyle: { color: pal.axisLine } },
         axisLabel: {
-          color: "#93a6be",
+          color: pal.axisLabel,
           fontSize: 11,
           formatter: (val: number) => formatAxisDate(val),
         },
@@ -395,16 +727,16 @@ export function TrendTab({
       yAxis: {
         type: "value",
         name: metricLabel,
-        nameTextStyle: { color: "#93a6be", fontSize: 11 },
-        axisLabel: { color: "#93a6be", fontSize: 11, formatter: "¥{value}" },
-        splitLine: { lineStyle: { color: "#1a2536", type: "dashed" } },
+        nameTextStyle: { color: pal.axisLabel, fontSize: 11 },
+        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: "¥{value}" },
+        splitLine: { lineStyle: { color: pal.splitLine, type: "dashed" } },
       },
       series: [
         {
           name: "Ask 挂单散点",
           type: "scatter",
           symbolSize: 10,
-          itemStyle: { color: "rgba(239, 68, 68, 0.85)", borderColor: "#fecaca", borderWidth: 1 },
+          itemStyle: { color: pal.askPointFill, borderColor: pal.askPointBorder, borderWidth: 1 },
           data: activeTrend.ask_points
             .map((pt) => ({
               value: [parseIsoToMs(pt.timestamp), pt.value] as [number, number],
@@ -417,7 +749,7 @@ export function TrendTab({
           type: "scatter",
           symbol: "diamond",
           symbolSize: 10,
-          itemStyle: { color: "rgba(16, 185, 129, 0.9)", borderColor: "#a7f3d0", borderWidth: 1 },
+          itemStyle: { color: pal.bidPointFill, borderColor: pal.bidPointBorder, borderWidth: 1 },
           data: activeTrend.bid_points
             .map((pt) => ({
               value: [parseIsoToMs(pt.timestamp), pt.value] as [number, number],
@@ -431,8 +763,8 @@ export function TrendTab({
           smooth: 0.25,
           symbol: "circle",
           symbolSize: 6,
-          lineStyle: { color: "#f87171", width: 2.2 },
-          itemStyle: { color: "#f87171" },
+          lineStyle: { color: pal.askLine, width: 2.2 },
+          itemStyle: { color: pal.askLine },
           data: activeTrend.ask_daily_median
             .map((d) => ({
               value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [number, number],
@@ -447,8 +779,8 @@ export function TrendTab({
           smooth: 0.25,
           symbol: "diamond",
           symbolSize: 6,
-          lineStyle: { color: "#34d399", width: 2.2, type: "dashed" },
-          itemStyle: { color: "#34d399" },
+          lineStyle: { color: pal.bidLine, width: 2.2, type: "dashed" },
+          itemStyle: { color: pal.bidLine },
           data: activeTrend.bid_daily_median
             .map((d) => ({
               value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [number, number],
@@ -459,7 +791,153 @@ export function TrendTab({
         },
       ],
     };
-  }, [activeTrend, metric]);
+  }, [activeTrend, metric, chartPalette]);
+
+  const compareChartOption: RadarChartOption = useMemo(() => {
+    if (!activeCompare) return {};
+    const metricLabel = metric === "net_premium" ? "净溢价 (¥)" : "一口总价 (¥)";
+    const formatAxisDate = createAxisDateFormatter(activeCompare.timezone);
+    const pal = chartPalette;
+
+    const labelCounts = new Map<string, number>();
+    for (const item of activeCompare.series) {
+      labelCounts.set(item.sku_label, (labelCounts.get(item.sku_label) ?? 0) + 1);
+    }
+
+    const seriesList: Record<string, unknown>[] = [];
+    activeCompare.series.forEach((item, idx) => {
+      const color = pal.compareColors[idx % pal.compareColors.length];
+      const displayLabel =
+        (labelCounts.get(item.sku_label) ?? 0) > 1
+          ? `${item.sku_label} [${item.sku_key}]`
+          : item.sku_label;
+      seriesList.push({
+        name: `${displayLabel} (Ask)`,
+        type: "line",
+        smooth: 0.25,
+        symbol: "circle",
+        symbolSize: 6,
+        lineStyle: { color, width: 2.3 },
+        itemStyle: { color },
+        data: item.ask_daily_median
+          .map((d) => ({
+            value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [
+              number,
+              number,
+            ],
+            dateLabel: d.date,
+            count: d.count,
+            skuLabel: displayLabel,
+            sideLabel: "Ask 卖盘",
+          }))
+          .filter((pt) => Number.isFinite(pt.value[0])),
+      });
+      if (item.bid_daily_median.length > 0) {
+        seriesList.push({
+          name: `${displayLabel} (Bid)`,
+          type: "line",
+          smooth: 0.25,
+          symbol: "diamond",
+          symbolSize: 5,
+          lineStyle: { color, width: 1.6, type: "dashed", opacity: 0.78 },
+          itemStyle: { color, opacity: 0.85 },
+          data: item.bid_daily_median
+            .map((d) => ({
+              value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [
+                number,
+                number,
+              ],
+              dateLabel: d.date,
+              count: d.count,
+              skuLabel: displayLabel,
+              sideLabel: "Bid 求购",
+            }))
+            .filter((pt) => Number.isFinite(pt.value[0])),
+        });
+      }
+    });
+
+    return {
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "item",
+        backgroundColor: pal.tooltipBg,
+        borderColor: pal.tooltipBorder,
+        textStyle: { color: pal.tooltipText, fontSize: 12 },
+        formatter: (params: unknown) => {
+          const p = params as {
+            seriesName: string;
+            data?: {
+              value?: [number, number];
+              dateLabel?: string;
+              count?: number;
+              skuLabel?: string;
+              sideLabel?: string;
+            };
+          };
+          const val = p.data?.value?.[1];
+          const dateText = p.data?.dateLabel || "";
+          const skuLabel = p.data?.skuLabel || p.seriesName;
+          const sideLabel = p.data?.sideLabel || "";
+          return [
+            `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(skuLabel)}</div>`,
+            sideLabel ? `方向：${escapeHtml(sideLabel)}<br/>` : "",
+            `日期：${escapeHtml(dateText)}<br/>`,
+            `日中位数：<b style="color:${pal.accentCyan}">¥${escapeHtml(val)}</b>（${escapeHtml(p.data?.count ?? 0)} 条）`,
+          ].join("");
+        },
+      },
+      legend: {
+        top: 0,
+        type: "scroll",
+        textStyle: { color: pal.legendText, fontSize: 11 },
+      },
+      grid: { left: 56, right: 24, top: 44, bottom: 66 },
+      dataZoom: [
+        { type: "inside", xAxisIndex: 0, filterMode: "none" },
+        {
+          type: "slider",
+          xAxisIndex: 0,
+          filterMode: "none",
+          height: 18,
+          bottom: 8,
+          borderColor: pal.zoomBorder,
+          backgroundColor: pal.zoomBg,
+          fillerColor: pal.zoomFiller,
+          handleStyle: { color: pal.zoomAccent, borderColor: pal.zoomAccent },
+          textStyle: { color: pal.axisLabel, fontSize: 10 },
+        },
+      ],
+      xAxis: {
+        type: "time",
+        axisLine: { lineStyle: { color: pal.axisLine } },
+        axisLabel: {
+          color: pal.axisLabel,
+          fontSize: 11,
+          formatter: (val: number) => formatAxisDate(val),
+        },
+        splitLine: { show: false },
+      },
+      yAxis: {
+        type: "value",
+        name: metricLabel,
+        nameTextStyle: { color: pal.axisLabel, fontSize: 11 },
+        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: "¥{value}" },
+        splitLine: { lineStyle: { color: pal.splitLine, type: "dashed" } },
+      },
+      series: seriesList,
+    };
+  }, [activeCompare, metric, chartPalette]);
+
+  const visibleRecords = useMemo(() => {
+    const recs = activeTrend?.records ?? [];
+    if (!hideClosedRecords) return recs;
+    return recs.filter((r) => r.trade_status !== "closed");
+  }, [activeTrend, hideClosedRecords]);
+
+  const closedRecordsCount = useMemo(() => {
+    return (activeTrend?.records ?? []).filter((r) => r.trade_status === "closed").length;
+  }, [activeTrend]);
 
   const primaryVendors = vendors.filter((v) => v.priority === 1);
   const otherVendors = vendors.filter((v) => v.priority !== 1);
@@ -469,7 +947,7 @@ export function TrendTab({
       {/* 左侧商家与 SKU 选择器 */}
       <div className="panel">
         <div className="panel-title" style={{ marginBottom: 10 }}>
-          <TrendingUp size={15} color="#38bdf8" />
+          <TrendingUp size={15} color="var(--accent-cyan)" />
           商家与机型
         </div>
 
@@ -500,43 +978,326 @@ export function TrendTab({
           ))}
         </div>
 
+        <div className="sku-filter-bar">
+          <div className="admin-search-input-wrap">
+            <Search size={13} className="admin-search-icon" />
+            <input
+              type="text"
+              className="text-input admin-search-input"
+              placeholder="搜机型 / 商家 / 地区..."
+              value={skuSearch}
+              onChange={(e) => setSkuSearch(e.target.value)}
+            />
+          </div>
+          <div className="sku-filter-controls">
+            <select
+              className="select-input sku-sort-select"
+              value={skuSort}
+              onChange={(e) => setSkuSort(e.target.value as SkuSortKey)}
+              aria-label="机型排序方式"
+            >
+              <option value="count">按热度排序</option>
+              <option value="latest">按最新挂单</option>
+              <option value="premium_desc">溢价高 → 低</option>
+              <option value="premium_asc">溢价低 → 高</option>
+            </select>
+            <button
+              type="button"
+              className={`pill-btn sku-watch-pill ${onlyWatchedSkus ? "active" : ""}`}
+              onClick={() => setOnlyWatchedSkus((prev) => !prev)}
+            >
+              <Star
+                size={11}
+                fill={onlyWatchedSkus ? "var(--accent-amber)" : "none"}
+                color={onlyWatchedSkus ? "var(--accent-amber)" : "currentColor"}
+              />
+              仅看关注
+            </button>
+          </div>
+        </div>
+
+        {compareSkus.length > 0 && (
+          <div className="compare-bar">
+            <span className="mono" style={{ fontSize: 12 }}>
+              对比池：{compareSkus.length} / 4
+            </span>
+            <div className="tag-row">
+              <button
+                type="button"
+                className={`btn btn-sm ${compareMode ? "btn-primary" : ""}`}
+                disabled={compareSkus.length < 2}
+                onClick={handleEnterCompare}
+              >
+                <GitCompare size={12} />
+                {compareMode ? "正在对比" : "开始对比"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={handleClearCompare}
+                title="清空对比列表"
+              >
+                <X size={12} />
+                清空
+              </button>
+            </div>
+          </div>
+        )}
+
         {!isSkuListReady ? (
           <div className="empty-state">
             {skusError ? `机型列表加载失败：${skusError}` : "正在加载机型列表..."}
           </div>
         ) : skus.length === 0 ? (
           <div className="empty-state">该筛选下暂无已解析 SKU 行情</div>
+        ) : visibleSkus.length === 0 ? (
+          <div className="empty-state">
+            <div>当前搜索或关注筛选下暂无匹配机型</div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ marginTop: 10 }}
+              onClick={() => {
+                setSkuSearch("");
+                setOnlyWatchedSkus(false);
+              }}
+            >
+              重置筛选
+            </button>
+          </div>
         ) : (
           <div className="sku-list">
-            {skus.map((sku) => (
-              <button
-                key={sku.sku_key}
-                className={`sku-item ${selectedSku === sku.sku_key ? "active" : ""}`}
-                onClick={() => handleSelectSku(sku.sku_key)}
-                disabled={!isSkuListReady}
-              >
-                <div className="sku-item-top">
-                  <span>{sku.sku_label}</span>
-                  <span className="mono" style={{ color: "#38bdf8", fontSize: 12 }}>
-                    {formatCny(sku.median_ask_premium_cny, true)}
-                  </span>
+            {visibleSkus.map((sku) => {
+              const skuWatched = publicMode ? watchedSkus.has(sku.sku_key) : Boolean(sku.is_watched);
+              const inCompare = compareSkus.includes(sku.sku_key);
+              const isSelected = !compareMode && selectedSku === sku.sku_key;
+              return (
+                <div
+                  key={sku.sku_key}
+                  className={`sku-item-row ${isSelected ? "active" : ""} ${inCompare ? "in-compare" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="sku-item-main"
+                    onClick={() => handleSelectSku(sku.sku_key)}
+                    disabled={!isSkuListReady}
+                  >
+                    <div className="sku-item-top">
+                      <span className="sku-item-name">
+                        {skuWatched && <Star size={11} fill="var(--accent-amber)" color="var(--accent-amber)" />}
+                        {sku.sku_label}
+                      </span>
+                      <span className="mono" style={{ color: "var(--accent-cyan)", fontSize: 12 }}>
+                        {formatCny(sku.median_ask_premium_cny, true)}
+                      </span>
+                    </div>
+                    <div className="sku-item-bottom">
+                      <span>
+                        {sku.vendor} {sku.region ? `· ${sku.region}` : ""}
+                      </span>
+                      <span className="mono">
+                        出 {sku.ask_count} / 收 {sku.bid_count}
+                      </span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className={`sku-compare-toggle ${inCompare ? "active" : ""}`}
+                    onClick={() => handleToggleCompareSku(sku.sku_key)}
+                    title={inCompare ? "移出同屏对比" : "加入同屏对比（最多 4 款）"}
+                    aria-label={inCompare ? `移出对比 ${sku.sku_label}` : `加入对比 ${sku.sku_label}`}
+                  >
+                    {inCompare ? <Check size={12} /> : <Plus size={12} />}
+                  </button>
                 </div>
-                <div className="sku-item-bottom">
-                  <span>
-                    {sku.vendor} {sku.region ? `· ${sku.region}` : ""}
-                  </span>
-                  <span className="mono">
-                    出 {sku.ask_count} / 收 {sku.bid_count}
-                  </span>
-                </div>
-              </button>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
 
-      {/* 右侧趋势图 + 原始交易表 */}
+      {/* 右侧趋势图 + 原始交易表（或同屏多 SKU 对比视图） */}
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        {compareMode ? (
+          <>
+            <div className="panel">
+              <div className="panel-header">
+                <div>
+                  <div className="panel-title">
+                    <GitCompare size={16} color="var(--accent-cyan)" />
+                    多 SKU 同屏走势对比
+                    <span className="badge badge-info mono">{compareSkus.length} 款机型</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                    实线为各机型 Ask 卖盘日中位数，虚线为 Bid 求购日中位数（按对比组内共同时间窗对齐）
+                  </div>
+                </div>
+
+                <div className="filter-row">
+                  <div className="segmented" title="切换图表时间区间">
+                    {TREND_DAYS_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        className={days === opt.value ? "active" : ""}
+                        onClick={() => handleSelectDays(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="segmented">
+                    <button
+                      className={metric === "net_premium" ? "active" : ""}
+                      onClick={() => setMetric("net_premium")}
+                    >
+                      净溢价口径
+                    </button>
+                    <button
+                      className={metric === "ask_price" ? "active" : ""}
+                      onClick={() => setMetric("ask_price")}
+                    >
+                      一口总价口径
+                    </button>
+                  </div>
+                  <button type="button" className="btn btn-sm" onClick={handleClearCompare}>
+                    <X size={13} />
+                    退出对比
+                  </button>
+                </div>
+              </div>
+
+              {loadingCompare ? (
+                <div className="empty-state">加载多机型对比趋势中...</div>
+              ) : compareError ? (
+                <div className="empty-state">对比趋势加载失败：{compareError}</div>
+              ) : !hasCompareChartData ? (
+                <div className="empty-state">当前时间窗与口径下所选机型暂无可绘制日线数据。</div>
+              ) : (
+                <EChartBox option={compareChartOption} height={380} />
+              )}
+            </div>
+
+            <div className="panel">
+              <div className="panel-header">
+                <div className="panel-title">对比机型横向指标汇总</div>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  点击任意机型名可切回单机详细散点与明细
+                </span>
+              </div>
+
+              {loadingCompare ? (
+                <div className="empty-state">加载汇总指标中...</div>
+              ) : !activeCompare || activeCompare.series.length === 0 ? (
+                <div className="empty-state">暂无对比数据</div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>机型</th>
+                        <th>商家 / 地区</th>
+                        <th>窗口样本</th>
+                        <th>Ask 中位数</th>
+                        <th>Bid 中位数</th>
+                        <th>最新 Ask</th>
+                        <th>区间变化</th>
+                        <th>卖盘基准中位数</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activeCompare.series.map((s, idx) => (
+                        <tr key={s.sku_key}>
+                          <td>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                              onClick={() => handleExitCompareToSku(s.sku_key, s.vendor)}
+                            >
+                              <span
+                                style={{
+                                  width: 9,
+                                  height: 9,
+                                  borderRadius: "50%",
+                                  background: chartPalette.compareColors[idx % chartPalette.compareColors.length],
+                                  display: "inline-block",
+                                }}
+                              />
+                              {s.sku_label}
+                            </button>
+                          </td>
+                          <td style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {s.vendor}
+                            {s.region ? ` · ${s.region}` : ""}
+                          </td>
+                          <td className="mono">
+                            {s.total_count}（出 {s.ask_count} / 收 {s.bid_count}）
+                          </td>
+                          <td className="mono" style={{ color: "var(--status-ask-text)", fontWeight: 600 }}>
+                            {formatCny(s.ask_median, metric === "net_premium")}
+                          </td>
+                          <td className="mono" style={{ color: "var(--status-bid-text)" }}>
+                            {formatCny(s.bid_median, metric === "net_premium")}
+                          </td>
+                          <td className="mono">
+                            {formatCny(s.latest_ask, metric === "net_premium")}
+                          </td>
+                          <td
+                            className="mono"
+                            style={{
+                              color:
+                                (s.delta_cny ?? 0) > 0
+                                  ? "var(--status-danger-text)"
+                                  : (s.delta_cny ?? 0) < 0
+                                    ? "var(--status-ok-text)"
+                                    : undefined,
+                            }}
+                          >
+                            {formatCny(s.delta_cny, true)}
+                          </td>
+                          <td className="mono" style={{ color: "var(--accent-cyan)" }}>
+                            <div>{formatCny(s.baseline_median_cny, metric === "net_premium")}</div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {s.baseline_fallback === "ineligible"
+                                ? "非标准机型"
+                                : s.baseline_window_days && s.baseline_window_days > 0
+                                  ? `${s.baseline_window_days}D${s.baseline_fallback ? `(${s.baseline_fallback})` : ""}`
+                                  : s.baseline_fallback === "all"
+                                    ? "全历史(回退)"
+                                    : s.baseline_sample_count > 0
+                                      ? "全历史"
+                                      : "暂无样本"}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="tag-row" style={{ flexWrap: "nowrap" }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => handleExitCompareToSku(s.sku_key, s.vendor)}
+                              >
+                                看单机
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => handleToggleCompareSku(s.sku_key)}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
         <div className="panel">
           <div className="panel-header">
             <div>
@@ -546,13 +1307,46 @@ export function TrendTab({
                 {activeTrend?.sku.region && (
                   <span className="badge badge-neutral">{activeTrend.sku.region}</span>
                 )}
+                {activeTrend && (activeTrend.sku.baseline_sample_count ?? 0) > 0 && (
+                  <span className="badge badge-info mono">
+                    {activeTrend.sku.baseline_window_days && activeTrend.sku.baseline_window_days > 0
+                      ? `${activeTrend.sku.baseline_window_days}D 基准`
+                      : "全历史基准"}{" "}
+                    · {activeTrend.sku.baseline_sample_count} 样本
+                  </span>
+                )}
+                {activeTrend?.sku.baseline_fallback === "90d" && (
+                  <span className="badge badge-medium">已回退 90D</span>
+                )}
+                {activeTrend?.sku.baseline_fallback === "all" && (
+                  <span className="badge badge-neutral">已回退全历史</span>
+                )}
+                {activeTrend?.sku.baseline_fallback === "ineligible" && (
+                  <span className="badge badge-neutral">非标准机型 · 不参与预警基准</span>
+                )}
+                {activeTrend && (activeTrend.sku.outliers_removed ?? 0) > 0 && (
+                  <span className="badge badge-medium mono">
+                    剔除 {activeTrend.sku.outliers_removed} 异常
+                  </span>
+                )}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                红色为卖家挂单 Ask，绿色为买家求购 Bid，折线为按日聚合中位数
+                红色为卖家挂单 Ask，绿色为买家求购 Bid，折线为按日聚合中位数（支持滚轮/滑块缩放，点击散点直达原帖）
               </div>
             </div>
 
             <div className="filter-row">
+              <div className="segmented" title="切换图表时间区间">
+                {TREND_DAYS_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    className={days === opt.value ? "active" : ""}
+                    onClick={() => handleSelectDays(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               <div className="segmented">
                 <button
                   className={metric === "net_premium" ? "active" : ""}
@@ -575,8 +1369,8 @@ export function TrendTab({
                 >
                   <Star
                     size={13}
-                    fill={isCurrentWatched ? "#f59e0b" : "none"}
-                    color={isCurrentWatched ? "#f59e0b" : "currentColor"}
+                    fill={isCurrentWatched ? "var(--accent-amber)" : "none"}
+                    color={isCurrentWatched ? "var(--accent-amber)" : "currentColor"}
                   />
                   {isCurrentWatched ? "已关注机型" : "关注机型"}
                 </button>
@@ -588,13 +1382,13 @@ export function TrendTab({
             <div className="stat-strip">
               <div className="stat-mini">
                 <div className="stat-mini-label">Ask 挂单中位数</div>
-                <div className="stat-mini-value mono" style={{ color: "#fda4af" }}>
+                <div className="stat-mini-value mono" style={{ color: "var(--status-ask-text)" }}>
                   {formatCny(activeTrend.sku.ask_median, metric === "net_premium")}
                 </div>
               </div>
               <div className="stat-mini">
                 <div className="stat-mini-label">Bid 求购中位数</div>
-                <div className="stat-mini-value mono" style={{ color: "#6ee7b7" }}>
+                <div className="stat-mini-value mono" style={{ color: "var(--status-bid-text)" }}>
                   {formatCny(activeTrend.sku.bid_median, metric === "net_premium")}
                 </div>
               </div>
@@ -611,9 +1405,9 @@ export function TrendTab({
                   style={{
                     color:
                       (activeTrend.sku.delta_cny ?? 0) > 0
-                        ? "#f87171"
+                        ? "var(--status-danger-text)"
                         : (activeTrend.sku.delta_cny ?? 0) < 0
-                        ? "#34d399"
+                        ? "var(--status-ok-text)"
                         : undefined,
                   }}
                 >
@@ -623,17 +1417,30 @@ export function TrendTab({
             </div>
           )}
 
+          {activeTrend?.truncated && (
+            <div className="admin-inline-info" style={{ marginBottom: 12 }}>
+              日线已覆盖当前时段全部{" "}
+              <strong className="mono">
+                {activeTrend.total_records_in_window ?? activeTrend.sku.total_count}
+              </strong>{" "}
+              条记录，散点与下方明细展示最新{" "}
+              <strong className="mono">
+                {activeTrend.returned_records ?? activeTrend.records.length}
+              </strong>{" "}
+              条。
+            </div>
+          )}
+
           {loadingTrend ? (
             <div className="empty-state">加载行情趋势中...</div>
           ) : trendError ? (
             <div className="empty-state">行情趋势加载失败：{trendError}</div>
-          ) : !activeTrend ||
-            (activeTrend.ask_points.length === 0 && activeTrend.bid_points.length === 0) ? (
+          ) : !hasChartData ? (
             <div className="empty-state">
               当前口径下暂无可绘制价格样本（部分帖子可能未标明总价或溢价，可切换口径查看）。
             </div>
           ) : (
-            <EChartBox option={chartOption} height={340} />
+            <EChartBox option={chartOption} height={360} onPointClick={handleChartPointClick} />
           )}
         </div>
 
@@ -642,14 +1449,49 @@ export function TrendTab({
           <div className="panel-header">
             <div className="panel-title">
               原始交易记录
-              <span className="badge badge-neutral mono">{activeTrend?.records.length ?? 0} 条</span>
+              <span className="badge badge-neutral mono">
+                {visibleRecords.length}
+                {hideClosedRecords && closedRecordsCount > 0
+                  ? ` / ${activeTrend?.records.length ?? 0}`
+                  : ""}{" "}
+                条
+              </span>
+              {closedRecordsCount > 0 && (
+                <span className="badge badge-closed mono">已完结 {closedRecordsCount} 条</span>
+              )}
             </div>
+            <label className="admin-checkbox-line" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={hideClosedRecords}
+                onChange={(e) => setHideClosedRecords(e.target.checked)}
+              />
+              <span>仅在明细中隐藏已完结</span>
+            </label>
           </div>
+
+          {activeTrend?.truncated && (
+            <div className="admin-inline-info" style={{ marginBottom: 12 }}>
+              日线已覆盖当前时段全部{" "}
+              <strong className="mono">
+                {activeTrend.total_records_in_window ?? activeTrend.sku.total_count}
+              </strong>{" "}
+              条记录，散点与下方明细展示最新{" "}
+              <strong className="mono">
+                {activeTrend.returned_records ?? activeTrend.records.length}
+              </strong>{" "}
+              条。
+            </div>
+          )}
 
           {loadingTrend ? (
             <div className="empty-state">加载原始交易记录中...</div>
-          ) : !activeTrend || activeTrend.records.length === 0 ? (
-            <div className="empty-state">暂无记录</div>
+          ) : !activeTrend || visibleRecords.length === 0 ? (
+            <div className="empty-state">
+              {hideClosedRecords && (activeTrend?.records.length ?? 0) > 0
+                ? "当前筛选下所有记录均为已完结状态，可取消勾选「仅在明细中隐藏已完结」查看。"
+                : "暂无记录"}
+            </div>
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -663,20 +1505,37 @@ export function TrendTab({
                     <th>净溢价</th>
                     <th>一口总价</th>
                     <th>到期日 / 交割</th>
+                    {onOpenCalculator && <th>操作</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {activeTrend.records.map((rec) => {
+                  {visibleRecords.map((rec) => {
                     const safeHref = safeHttpUrl(rec.link);
+                    const isClosed = rec.trade_status === "closed";
                     return (
-                      <tr key={rec.post_id}>
+                      <tr key={rec.post_id} className={isClosed ? "trade-row-closed" : undefined}>
                         <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
                           {formatShortDate(rec.pub_date)}
                         </td>
                         <td>
-                          <span className={`badge ${rec.direction === "sell" ? "badge-sell" : "badge-buy"}`}>
-                            {rec.direction === "sell" ? "出 Ask" : rec.direction === "buy" ? "收 Bid" : "未知"}
-                          </span>
+                          <div className="tag-row" style={{ flexWrap: "nowrap" }}>
+                            <span
+                              className={`badge ${
+                                rec.direction === "sell"
+                                  ? "badge-sell"
+                                  : rec.direction === "buy"
+                                    ? "badge-buy"
+                                    : "badge-neutral"
+                              }`}
+                            >
+                              {rec.direction === "sell" ? "出 Ask" : rec.direction === "buy" ? "收 Bid" : "未知"}
+                            </span>
+                            {isClosed && (
+                              <span className="badge badge-closed">
+                                {rec.direction === "buy" ? "已收" : rec.direction === "sell" ? "已出" : "已完结"}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td style={{ maxWidth: 320 }}>
                           {safeHref ? (
@@ -700,13 +1559,35 @@ export function TrendTab({
                         <td>
                           <span className="badge badge-neutral">{priceModeLabel(rec.price_mode)}</span>
                         </td>
-                        <td className="mono" style={{ fontWeight: 600, color: "#38bdf8" }}>
+                        <td className="mono" style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
                           {formatCny(rec.net_premium_cny, true)}
                         </td>
                         <td className="mono">{formatCny(rec.ask_price_cny)}</td>
                         <td style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                           {rec.expire_date || "—"} {rec.transfer_type ? `· ${rec.transfer_type}` : ""}
                         </td>
+                        {onOpenCalculator && (
+                          <td>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() =>
+                                onOpenCalculator({
+                                  sku_key: activeTrend.sku.sku_key,
+                                  ask_price_cny: rec.ask_price_cny,
+                                  expire_date: rec.expire_date,
+                                  renew_price: rec.renew_price,
+                                  renew_currency: rec.renew_currency,
+                                  billing_cycle: rec.billing_cycle,
+                                  title: rec.title,
+                                })
+                              }
+                            >
+                              <Calculator size={12} />
+                              算残值
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -715,6 +1596,8 @@ export function TrendTab({
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
     </div>
   );

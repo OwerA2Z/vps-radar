@@ -11,32 +11,22 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api, formatCny, formatShortDate, isAbortError } from "../api";
+import { ALERT_TYPE_LABELS, SEVERITY_LABELS } from "../constants";
 import { localPrefs } from "../storage";
 import type { AlertItem, DataMode, OverviewResponse } from "../types";
+import { MarketDigestCard } from "./MarketDigestCard";
 
 interface OverviewTabProps {
   mode: DataMode;
   publicMode: boolean;
   overview: OverviewResponse | null;
   refreshKey: number;
+  prefsVersion?: number;
   onNavigateSku: (vendor: string, skuKey?: string) => void;
   onNavigateUser: (creator: string) => void;
   onAlertsChanged: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
-
-const ALERT_TYPE_LABELS: Record<string, string> = {
-  flip_loop: "同机低收高出",
-  high_freq_trader: "高频出货",
-  price_spike: "高溢价偏离",
-  bargain_drop: "低价漏油",
-};
-
-const SEVERITY_LABELS: Record<string, string> = {
-  high: "高关注",
-  medium: "中关注",
-  low: "提示",
-};
 
 function getAlertKey(item: AlertItem): string {
   return item.alert_key || String(item.id);
@@ -47,6 +37,7 @@ export function OverviewTab({
   publicMode,
   overview,
   refreshKey,
+  prefsVersion = 0,
   onNavigateSku,
   onNavigateUser,
   onAlertsChanged,
@@ -56,6 +47,10 @@ export function OverviewTab({
   const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [readKeys, setReadKeys] = useState<Set<string>>(() => localPrefs.getReadAlerts());
+
+  useEffect(() => {
+    setReadKeys(localPrefs.getReadAlerts());
+  }, [prefsVersion]);
   const [alertType, setAlertType] = useState("all");
   const [severity, setSeverity] = useState("all");
   const [readFilter, setReadFilter] = useState("all");
@@ -132,8 +127,12 @@ export function OverviewTab({
       if (!isListReady) return;
       const nextRead = !item.is_read;
       if (publicMode) {
-        const updated = localPrefs.setAlertRead(getAlertKey(item), nextRead);
-        setReadKeys(new Set(updated));
+        try {
+          const updated = localPrefs.setAlertRead(getAlertKey(item), nextRead);
+          setReadKeys(new Set(updated));
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : "保存预警已读状态失败（本地存储异常）", true);
+        }
         return;
       }
 
@@ -150,15 +149,27 @@ export function OverviewTab({
     [isListReady, publicMode, onAlertsChanged, onNotify]
   );
 
+  const isPublicTruncated = publicMode && Boolean(overview?.alert_keys_truncated);
+
   const handleReadAll = useCallback(async () => {
     if (!isListReady) return;
 
     if (publicMode) {
-      const keysToMark = isScopedReadAll
-        ? effectiveAlerts.map(getAlertKey)
-        : Array.from(new Set([...allPublicAlertKeys, ...effectiveAlerts.map(getAlertKey)]));
-      const updated = localPrefs.markAlertsRead(keysToMark);
-      setReadKeys(new Set(updated));
+      try {
+        // 服务端预警数组按创建时间降序（最新在前），批量写入本地已读集合前反转为「最旧在前、最新在后」，
+        // 与导出 256KB 裁剪从头部丢弃最旧记录、保留尾部最新记录的顺序严格一致。
+        const rawNewestFirst = isScopedReadAll
+          ? effectiveAlerts.map(getAlertKey)
+          : Array.from(new Set([...allPublicAlertKeys, ...effectiveAlerts.map(getAlertKey)]));
+        const keysOldestFirst = [...rawNewestFirst].reverse();
+        const updated = localPrefs.markAlertsRead(keysOldestFirst);
+        setReadKeys(new Set(updated));
+        if (!isScopedReadAll && isPublicTruncated) {
+          onNotify("已将最近 500 条预警标为已读（更早历史预警未计入本地统计）");
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "批量保存已读状态失败（本地存储异常）", true);
+      }
       return;
     }
 
@@ -173,6 +184,7 @@ export function OverviewTab({
     isListReady,
     publicMode,
     isScopedReadAll,
+    isPublicTruncated,
     allPublicAlertKeys,
     effectiveAlerts,
     mode,
@@ -196,6 +208,9 @@ export function OverviewTab({
 
   const stats = overview?.stats;
   const displayUnread = publicMode ? localUnreadCount : stats?.unread_alerts ?? 0;
+  const alertKeysTotal = overview?.alert_keys_total ?? allPublicAlertKeys.length;
+  const unreadHasPlus =
+    isPublicTruncated && displayUnread >= allPublicAlertKeys.length && displayUnread > 0;
   const readAllDisabled =
     !isListReady ||
     (publicMode
@@ -211,7 +226,7 @@ export function OverviewTab({
         <div className="kpi-card">
           <div className="kpi-label">
             <span>监控全站帖数</span>
-            <Radar size={15} color="#38bdf8" />
+            <Radar size={15} color="var(--accent-cyan)" />
           </div>
           <div className="kpi-value mono">{stats?.total_posts ?? 0}</div>
           <div className="kpi-sub mono">
@@ -224,7 +239,7 @@ export function OverviewTab({
         <div className="kpi-card">
           <div className="kpi-label">
             <span>结构化 VPS 交易</span>
-            <Server size={15} color="#10b981" />
+            <Server size={15} color="var(--accent-emerald)" />
           </div>
           <div className="kpi-value mono">{stats?.vps_trades ?? 0}</div>
           <div className="kpi-sub">已自动剔除礼品卡/拼车等非 VPS 帖</div>
@@ -233,7 +248,7 @@ export function OverviewTab({
         <div className="kpi-card">
           <div className="kpi-label">
             <span>高特征账号 / 低收高出记录</span>
-            <ShieldAlert size={15} color="#f59e0b" />
+            <ShieldAlert size={15} color="var(--accent-amber)" />
           </div>
           <div className="kpi-value mono">
             {stats?.suspect_traders ?? 0}
@@ -247,18 +262,26 @@ export function OverviewTab({
         <div className="kpi-card">
           <div className="kpi-label">
             <span>未读雷达预警</span>
-            <Bell size={15} color="#ef4444" />
+            <Bell size={15} color="var(--accent-rose)" />
           </div>
-          <div className="kpi-value mono" style={{ color: displayUnread > 0 ? "#fca5a5" : undefined }}>
+          <div
+            className="kpi-value mono"
+            style={{ color: displayUnread > 0 ? "var(--status-danger-text)" : undefined }}
+          >
             {displayUnread}
+            {unreadHasPlus ? "+" : ""}
           </div>
           <div className="kpi-sub">
-            {publicMode ? "已读状态仅保存于当前浏览器" : "低收高出 / 高频 / 高溢价 / 低价漏油"}
+            {isPublicTruncated
+              ? `仅统计最近 500 条预警（全量 ${alertKeysTotal} 条）`
+              : publicMode
+                ? "已读状态仅保存于当前浏览器"
+                : "低收高出 / 高频 / 高溢价 / 低价漏油"}
           </div>
         </div>
       </div>
 
-      {/* 三大重点商家快捷卡 */}
+      {/* 重点商家快捷卡 */}
       <div className="vendor-grid">
         {(overview?.featured_vendors ?? []).map((vc) => (
           <button
@@ -280,21 +303,21 @@ export function OverviewTab({
               <div>
                 <div className="vendor-metric-label">挂单 / 求购</div>
                 <div className="vendor-metric-val mono">
-                  <span style={{ color: "#fda4af" }}>{vc.ask_count}</span>
+                  <span style={{ color: "var(--status-ask-text)" }}>{vc.ask_count}</span>
                   <span style={{ color: "var(--text-muted)" }}> / </span>
-                  <span style={{ color: "#6ee7b7" }}>{vc.bid_count}</span>
+                  <span style={{ color: "var(--status-bid-text)" }}>{vc.bid_count}</span>
                 </div>
               </div>
               <div>
                 <div className="vendor-metric-label">挂单净溢价中位数</div>
-                <div className="vendor-metric-val mono" style={{ color: "#38bdf8" }}>
+                <div className="vendor-metric-val mono" style={{ color: "var(--accent-cyan)" }}>
                   {formatCny(vc.median_premium_cny, true)}
                 </div>
               </div>
             </div>
             <div className="vendor-hot-sku">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <Flame size={13} color="#f59e0b" />
+                <Flame size={13} color="var(--accent-amber)" />
                 最热机型：{vc.hot_sku ? vc.hot_sku.sku_label : "暂无行情"}
               </span>
               {vc.hot_sku && <span className="mono">{vc.hot_sku.count} 条</span>}
@@ -303,11 +326,19 @@ export function OverviewTab({
         ))}
       </div>
 
+      {/* 行情日报 / 周报简报（内嵌于总览页） */}
+      <MarketDigestCard
+        mode={mode}
+        refreshTick={refreshKey}
+        onSelectSku={(skuKey) => onNavigateSku("ALL", skuKey)}
+        onSelectUser={onNavigateUser}
+      />
+
       {/* 预警中心 */}
       <div className="panel">
         <div className="panel-header">
           <div className="panel-title">
-            <AlertTriangle size={16} color="#f59e0b" />
+            <AlertTriangle size={16} color="var(--accent-amber)" />
             Web 预警中心
             <span className="badge badge-neutral mono">
               {isListReady ? `${effectiveAlerts.length} 条` : "—"}
@@ -354,7 +385,11 @@ export function OverviewTab({
               disabled={readAllDisabled}
             >
               <CheckCheck size={14} />
-              {isScopedReadAll ? "当前列表全读" : "一键全读"}
+              {isScopedReadAll
+                ? "当前列表全读"
+                : isPublicTruncated
+                  ? "最近 500 条全读"
+                  : "一键全读"}
             </button>
           </div>
         </div>

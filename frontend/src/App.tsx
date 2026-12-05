@@ -2,13 +2,17 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import {
   Activity,
   AlertCircle,
+  Calculator,
   Database,
   Globe,
+  Moon,
   Radar,
   RefreshCw,
   Settings,
   ShieldAlert,
   Sparkles,
+  Star,
+  Sun,
   Trash2,
   TrendingUp,
   UserSearch,
@@ -16,7 +20,15 @@ import {
 import { ApiError, api, formatShortDate, generateOperationId, isAbortError } from "./api";
 import { OverviewTab } from "./components/OverviewTab";
 import { TabErrorBoundary } from "./components/TabErrorBoundary";
-import type { AdminOpState, DataMode, OverviewResponse, TabId } from "./types";
+import { applyTheme, readStoredTheme, type ThemeMode } from "./theme";
+import type {
+  AdminOpState,
+  CalculatorPrefill,
+  DataMode,
+  OverviewResponse,
+  TabId,
+  TrendDays,
+} from "./types";
 
 const TrendTab = lazy(() =>
   import("./components/TrendTab").then((m) => ({ default: m.TrendTab }))
@@ -27,18 +39,66 @@ const TradersTab = lazy(() =>
 const UserTimelineTab = lazy(() =>
   import("./components/UserTimelineTab").then((m) => ({ default: m.UserTimelineTab }))
 );
+const WatchlistTab = lazy(() =>
+  import("./components/WatchlistTab").then((m) => ({ default: m.WatchlistTab }))
+);
+const CalculatorTab = lazy(() =>
+  import("./components/CalculatorTab").then((m) => ({ default: m.CalculatorTab }))
+);
 const AdminTab = lazy(() =>
   import("./components/AdminTab").then((m) => ({ default: m.AdminTab }))
 );
 
-const VALID_TABS = new Set<TabId>(["overview", "trends", "traders", "timeline", "admin"]);
-const MANAGED_QUERY_KEYS = ["tab", "vendor", "sku", "user"] as const;
+const VALID_TABS = new Set<TabId>([
+  "overview",
+  "trends",
+  "traders",
+  "timeline",
+  "watchlist",
+  "calculator",
+  "admin",
+]);
+const MANAGED_QUERY_KEYS = [
+  "tab",
+  "vendor",
+  "sku",
+  "days",
+  "user",
+  "calc_sku",
+  "compare",
+] as const;
 
 interface UrlRouteState {
   tab: TabId;
   vendor: string;
   sku: string | null;
+  days: TrendDays;
+  compare: string[];
   user: string;
+  calcSku: string | null;
+}
+
+function parseTrendDays(raw: string | null): TrendDays {
+  const cleaned = (raw || "").trim();
+  if (cleaned === "7") return 7;
+  if (cleaned === "30") return 30;
+  if (cleaned === "90") return 90;
+  if (cleaned === "0") return 0;
+  return 90;
+}
+
+function parseCompareSkus(raw: string | null): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const part of raw.split(",")) {
+    const cleaned = part.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    list.push(cleaned);
+    if (list.length >= 4) break;
+  }
+  return list.length >= 2 ? list : [];
 }
 
 function parseUrlState(search: string): UrlRouteState {
@@ -48,11 +108,15 @@ function parseUrlState(search: string): UrlRouteState {
   const rawVendor = (params.get("vendor") || "").trim();
   const rawSku = (params.get("sku") || "").trim();
   const rawUser = (params.get("user") || "").trim();
+  const rawCalcSku = (params.get("calc_sku") || "").trim();
   return {
     tab,
     vendor: tab === "trends" && rawVendor ? rawVendor : "ALL",
     sku: tab === "trends" && rawSku ? rawSku : null,
+    days: tab === "trends" ? parseTrendDays(params.get("days")) : 90,
+    compare: tab === "trends" ? parseCompareSkus(params.get("compare")) : [],
     user: tab === "timeline" && rawUser ? rawUser : "",
+    calcSku: tab === "calculator" && rawCalcSku ? rawCalcSku : null,
   };
 }
 
@@ -72,9 +136,18 @@ function buildUrlForState(state: UrlRouteState): string {
     if (state.sku) {
       params.set("sku", state.sku);
     }
+    if (state.days !== 90) {
+      params.set("days", String(state.days));
+    }
+    if (state.compare.length >= 2) {
+      params.set("compare", state.compare.slice(0, 4).join(","));
+    }
   }
   if (state.tab === "timeline" && state.user) {
     params.set("user", state.user);
+  }
+  if (state.tab === "calculator" && state.calcSku) {
+    params.set("calc_sku", state.calcSku);
   }
   const qs = params.toString();
   const pathname = window.location.pathname || "/";
@@ -104,14 +177,25 @@ export default function App() {
   }
 
   const [mode, setMode] = useState<DataMode>("all");
+  const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
   const [activeTab, setActiveTab] = useState<TabId>(initialRouteRef.current.tab);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [initialError, setInitialError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [prefsVersion, setPrefsVersion] = useState(0);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
 
   const [trendVendor, setTrendVendor] = useState<string>(initialRouteRef.current.vendor);
   const [trendSku, setTrendSku] = useState<string | null>(initialRouteRef.current.sku);
+  const [trendDays, setTrendDays] = useState<TrendDays>(initialRouteRef.current.days);
+  const [trendCompareSkus, setTrendCompareSkus] = useState<string[]>(initialRouteRef.current.compare);
   const [selectedUser, setSelectedUser] = useState<string>(initialRouteRef.current.user);
+  const [calcPrefill, setCalcPrefill] = useState<CalculatorPrefill | null>(
+    initialRouteRef.current.calcSku ? { sku_key: initialRouteRef.current.calcSku } : null
+  );
 
   const [syncing, setSyncing] = useState(false);
   const [syncPending, setSyncPending] = useState(false);
@@ -137,8 +221,17 @@ export default function App() {
   const trendSkuRef = useRef(trendSku);
   trendSkuRef.current = trendSku;
 
+  const trendDaysRef = useRef(trendDays);
+  trendDaysRef.current = trendDays;
+
+  const trendCompareRef = useRef(trendCompareSkus);
+  trendCompareRef.current = trendCompareSkus;
+
   const selectedUserRef = useRef(selectedUser);
   selectedUserRef.current = selectedUser;
+
+  const calcSkuRef = useRef<string | null>(calcPrefill?.sku_key ?? null);
+  calcSkuRef.current = calcPrefill?.sku_key ?? null;
 
   const isBootReady = overview !== null;
   const publicMode = Boolean(overview?.public_mode);
@@ -164,7 +257,10 @@ export default function App() {
       setActiveTab(parsed.tab);
       setTrendVendor(parsed.vendor);
       setTrendSku(parsed.sku);
+      setTrendDays(parsed.days);
+      setTrendCompareSkus(parsed.compare);
       setSelectedUser(parsed.user);
+      setCalcPrefill(parsed.calcSku ? { sku_key: parsed.calcSku } : null);
     };
 
     window.addEventListener("popstate", onPopState);
@@ -200,6 +296,11 @@ export default function App() {
   }, [mode, refreshKey, notify]);
 
   const bumpAll = useCallback(() => {
+    setRefreshKey((k) => k + 1);
+  }, []);
+
+  const handlePrefsChanged = useCallback(() => {
+    setPrefsVersion((v) => v + 1);
     setRefreshKey((k) => k + 1);
   }, []);
 
@@ -382,96 +483,138 @@ export default function App() {
     }
   };
 
-  const handleSelectTab = useCallback((tab: TabId) => {
-    setActiveTab(tab);
-    syncBrowserUrl(
-      {
-        tab,
-        vendor: trendVendorRef.current,
-        sku: trendSkuRef.current,
-        user: selectedUserRef.current,
-      },
-      "push"
-    );
-  }, []);
+  const buildCurrentRoute = useCallback(
+    (overrides: Partial<UrlRouteState>): UrlRouteState => ({
+      tab: activeTabRef.current,
+      vendor: trendVendorRef.current,
+      sku: trendSkuRef.current,
+      days: trendDaysRef.current,
+      compare: trendCompareRef.current,
+      user: selectedUserRef.current,
+      calcSku: calcSkuRef.current,
+      ...overrides,
+    }),
+    []
+  );
 
-  const navigateToSku = useCallback((vendor: string, skuKey?: string) => {
-    const nextVendor = vendor || "ALL";
-    const nextSku = skuKey ?? null;
-    setTrendVendor(nextVendor);
-    setTrendSku(nextSku);
-    setActiveTab("trends");
-    syncBrowserUrl(
-      {
-        tab: "trends",
-        vendor: nextVendor,
-        sku: nextSku,
-        user: selectedUserRef.current,
-      },
-      "push"
-    );
-  }, []);
+  const handleSelectTab = useCallback(
+    (tab: TabId) => {
+      setActiveTab(tab);
+      syncBrowserUrl(buildCurrentRoute({ tab }), "push");
+    },
+    [buildCurrentRoute]
+  );
+
+  const navigateToSku = useCallback(
+    (vendor: string, skuKey?: string) => {
+      const nextVendor = vendor || "ALL";
+      const nextSku = skuKey ?? null;
+      setTrendVendor(nextVendor);
+      setTrendSku(nextSku);
+      setTrendCompareSkus([]);
+      trendCompareRef.current = [];
+      setActiveTab("trends");
+      syncBrowserUrl(
+        buildCurrentRoute({ tab: "trends", vendor: nextVendor, sku: nextSku, compare: [] }),
+        "push"
+      );
+    },
+    [buildCurrentRoute]
+  );
+
+  const navigateToCompareSkus = useCallback(
+    (skuKeys: string[]) => {
+      const cleaned = skuKeys.filter(Boolean).slice(0, 4);
+      if (cleaned.length < 2) {
+        if (cleaned.length === 1) {
+          navigateToSku("ALL", cleaned[0]);
+        }
+        return;
+      }
+      setTrendCompareSkus(cleaned);
+      trendCompareRef.current = cleaned;
+      setActiveTab("trends");
+      syncBrowserUrl(buildCurrentRoute({ tab: "trends", compare: cleaned }), "push");
+    },
+    [buildCurrentRoute, navigateToSku]
+  );
 
   const handleTrendRouteChange = useCallback(
     (
-      next: { vendor: string; sku: string | null },
+      next: { vendor: string; sku: string | null; days?: TrendDays; compare?: string[] },
       historyMode: "push" | "replace" = "push"
     ) => {
       const nextVendor = next.vendor || "ALL";
+      const nextDays = next.days !== undefined ? next.days : trendDaysRef.current;
+      const nextCompare = next.compare !== undefined ? next.compare : trendCompareRef.current;
       setTrendVendor(nextVendor);
       setTrendSku(next.sku);
+      if (next.days !== undefined) {
+        setTrendDays(next.days);
+        trendDaysRef.current = next.days;
+      }
+      if (next.compare !== undefined) {
+        setTrendCompareSkus(next.compare);
+        trendCompareRef.current = next.compare;
+      }
       if (activeTabRef.current === "trends") {
         syncBrowserUrl(
-          {
+          buildCurrentRoute({
             tab: "trends",
             vendor: nextVendor,
             sku: next.sku,
-            user: selectedUserRef.current,
-          },
+            days: nextDays,
+            compare: nextCompare,
+          }),
           historyMode
         );
       }
     },
-    []
+    [buildCurrentRoute]
   );
 
-  const navigateToUser = useCallback((creator: string) => {
-    const cleaned = creator.trim();
-    setSelectedUser(cleaned);
-    setActiveTab("timeline");
-    syncBrowserUrl(
-      {
-        tab: "timeline",
-        vendor: trendVendorRef.current,
-        sku: trendSkuRef.current,
-        user: cleaned,
-      },
-      "push"
-    );
-  }, []);
+  const handleOpenCalculator = useCallback(
+    (prefill: CalculatorPrefill) => {
+      setCalcPrefill({ ...prefill });
+      const nextSku = prefill.sku_key ?? null;
+      calcSkuRef.current = nextSku;
+      setActiveTab("calculator");
+      syncBrowserUrl(buildCurrentRoute({ tab: "calculator", calcSku: nextSku }), "push");
+    },
+    [buildCurrentRoute]
+  );
+
+  const navigateToUser = useCallback(
+    (creator: string) => {
+      const cleaned = creator.trim();
+      setSelectedUser(cleaned);
+      setActiveTab("timeline");
+      syncBrowserUrl(buildCurrentRoute({ tab: "timeline", user: cleaned }), "push");
+    },
+    [buildCurrentRoute]
+  );
 
   const handleSelectUser = useCallback(
     (creator: string, historyMode: "push" | "replace" = "push") => {
       const cleaned = creator.trim();
       setSelectedUser(cleaned);
       if (activeTabRef.current === "timeline") {
-        syncBrowserUrl(
-          {
-            tab: "timeline",
-            vendor: trendVendorRef.current,
-            sku: trendSkuRef.current,
-            user: cleaned,
-          },
-          historyMode
-        );
+        syncBrowserUrl(buildCurrentRoute({ tab: "timeline", user: cleaned }), historyMode);
       }
     },
-    []
+    [buildCurrentRoute]
   );
 
   const syncMeta = overview?.sync_meta;
   const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
   const unreadCount = overview?.stats.unread_alerts ?? 0;
+  const featuredNames = (overview?.featured_vendors ?? [])
+    .map((v) => v.vendor || v.display_name)
+    .filter(Boolean);
+  const brandSubtitle =
+    featuredNames.length > 0
+      ? `${featuredNames.join(" · ")} 重点行情与交易特征观测（仅采集官方公开 RSS）`
+      : "NodeSeek VPS 实时行情与交易特征观测（仅采集官方公开 RSS）";
 
   return (
     <div className="app-shell">
@@ -498,13 +641,22 @@ export default function App() {
                   </span>
                 )}
               </div>
-              <div className="brand-sub">
-                DMIT · BandwagonHost · VMISS 重点行情与交易特征观测（仅采集官方公开 RSS）
-              </div>
+              <div className="brand-sub">{brandSubtitle}</div>
             </div>
           </div>
 
           <div className="topbar-controls">
+            <button
+              type="button"
+              className="btn btn-sm theme-toggle-btn"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+              title={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
+              aria-label={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
+            >
+              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+              <span className="theme-toggle-label">{theme === "dark" ? "浅色" : "深色"}</span>
+            </button>
+
             {!isBootReady ? (
               <span className="status-pill mono">
                 <span className={`status-dot ${initialError ? "error" : ""}`} />
@@ -603,8 +755,8 @@ export default function App() {
             className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
             onClick={() => handleSelectTab("overview")}
           >
-            <Activity size={15} />
-            总览 & 预警中心
+            <Activity size={14} />
+            总览预警
             {isBootReady && unreadCount > 0 && !publicMode && (
               <span className="tab-badge">{unreadCount}</span>
             )}
@@ -614,31 +766,47 @@ export default function App() {
             className={`tab-btn ${activeTab === "trends" ? "active" : ""}`}
             onClick={() => handleSelectTab("trends")}
           >
-            <TrendingUp size={15} />
-            VPS 价格趋势
+            <TrendingUp size={14} />
+            价格趋势
           </button>
 
           <button
             className={`tab-btn ${activeTab === "traders" ? "active" : ""}`}
             onClick={() => handleSelectTab("traders")}
           >
-            <ShieldAlert size={15} />
-            倒手特征雷达榜
+            <ShieldAlert size={14} />
+            倒手雷达榜
           </button>
 
           <button
             className={`tab-btn ${activeTab === "timeline" ? "active" : ""}`}
             onClick={() => handleSelectTab("timeline")}
           >
-            <UserSearch size={15} />
+            <UserSearch size={14} />
             查人时间线
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "watchlist" ? "active" : ""}`}
+            onClick={() => handleSelectTab("watchlist")}
+          >
+            <Star size={14} />
+            我的关注
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "calculator" ? "active" : ""}`}
+            onClick={() => handleSelectTab("calculator")}
+          >
+            <Calculator size={14} />
+            残值计算器
           </button>
 
           <button
             className={`tab-btn ${activeTab === "admin" ? "active" : ""}`}
             onClick={() => handleSelectTab("admin")}
           >
-            <Settings size={15} />
+            <Settings size={14} />
             管理后台
           </button>
         </div>
@@ -689,6 +857,7 @@ export default function App() {
                 publicMode={publicMode}
                 overview={overview}
                 refreshKey={refreshKey}
+                prefsVersion={prefsVersion}
                 onNavigateSku={navigateToSku}
                 onNavigateUser={navigateToUser}
                 onAlertsChanged={bumpAll}
@@ -703,11 +872,17 @@ export default function App() {
                     <TrendTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      theme={theme}
                       initialVendor={trendVendor}
                       initialSkuKey={trendSku}
+                      initialDays={trendDays}
+                      initialCompareSkus={trendCompareSkus}
                       refreshKey={refreshKey}
+                      prefsVersion={prefsVersion}
                       onRouteChange={handleTrendRouteChange}
                       onNavigateUser={navigateToUser}
+                      onOpenCalculator={handleOpenCalculator}
+                      onWatchChanged={handlePrefsChanged}
                       onNotify={notify}
                     />
                   )}
@@ -717,6 +892,8 @@ export default function App() {
                       mode={effectiveMode}
                       publicMode={publicMode}
                       refreshKey={refreshKey}
+                      prefsVersion={prefsVersion}
+                      onWatchChanged={handlePrefsChanged}
                       onNavigateUser={navigateToUser}
                       onNotify={notify}
                     />
@@ -726,9 +903,34 @@ export default function App() {
                     <UserTimelineTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      theme={theme}
                       selectedUser={selectedUser}
                       refreshKey={refreshKey}
                       onSelectUser={handleSelectUser}
+                      onNavigateSku={navigateToSku}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {activeTab === "watchlist" && (
+                    <WatchlistTab
+                      mode={effectiveMode}
+                      publicMode={publicMode}
+                      refreshKey={refreshKey}
+                      prefsVersion={prefsVersion}
+                      onPrefsChanged={handlePrefsChanged}
+                      onNavigateSku={navigateToSku}
+                      onCompareSkus={navigateToCompareSkus}
+                      onNavigateUser={navigateToUser}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {activeTab === "calculator" && (
+                    <CalculatorTab
+                      mode={effectiveMode}
+                      prefill={calcPrefill}
+                      refreshKey={refreshKey}
                       onNavigateSku={navigateToSku}
                       onNotify={notify}
                     />

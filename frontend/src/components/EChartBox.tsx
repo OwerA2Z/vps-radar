@@ -1,7 +1,12 @@
 import { useEffect, useRef } from "react";
 import * as echarts from "echarts/core";
 import { LineChart, PieChart, ScatterChart } from "echarts/charts";
-import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+import {
+  DataZoomComponent,
+  GridComponent,
+  LegendComponent,
+  TooltipComponent,
+} from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 
 echarts.use([
@@ -11,6 +16,7 @@ echarts.use([
   GridComponent,
   TooltipComponent,
   LegendComponent,
+  DataZoomComponent,
   CanvasRenderer,
 ]);
 
@@ -19,17 +25,25 @@ export type RadarChartOption = echarts.EChartsCoreOption;
 interface EChartBoxProps {
   option: RadarChartOption;
   height?: number;
+  onPointClick?: (params: unknown) => void;
 }
 
-export function EChartBox({ option, height = 340 }: EChartBoxProps) {
+export function EChartBox({ option, height = 340, onPointClick }: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const onPointClickRef = useRef(onPointClick);
+  onPointClickRef.current = onPointClick;
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const chart = echarts.init(el, undefined, { renderer: "canvas" });
     chartRef.current = chart;
+
+    const handleClick = (params: unknown) => {
+      onPointClickRef.current?.(params);
+    };
+    chart.on("click", handleClick);
 
     const ro = new ResizeObserver(() => {
       chart.resize();
@@ -38,6 +52,7 @@ export function EChartBox({ option, height = 340 }: EChartBoxProps) {
 
     return () => {
       ro.disconnect();
+      chart.off("click", handleClick);
       chart.dispose();
       chartRef.current = null;
     };
