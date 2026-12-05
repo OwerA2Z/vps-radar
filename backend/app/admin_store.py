@@ -54,6 +54,27 @@ MAX_REGEX_UNCERTAIN_REPEATS = 2
 VENDOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SKU_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$")
 QUANTIFIER_BRACE_FULL_RE = re.compile(r"^\{(\s*\d*\s*(?:,\s*\d*\s*)?)\}")
+_CHAT_COMPLETIONS_SUFFIX_RE = re.compile(r"(?:/chat/completions)+$", re.IGNORECASE)
+_OPENAI_O_SERIES_RE = re.compile(
+    r"^(?:openai/)?(?:o1|o3|o4)(?:$|[-_.:@])",
+    re.IGNORECASE,
+)
+_OPENAI_NEXTGEN_GPT_RE = re.compile(
+    r"^(?:openai/)?gpt-(?:5|6)(?:$|[-_.:@])",
+    re.IGNORECASE,
+)
+_OPENAI_REASONING_NONE_MODEL_RE = re.compile(
+    r"^(?:openai/)?gpt-6-luna(?:$|[-_.:@])",
+    re.IGNORECASE,
+)
+_DEEPSEEK_THINKING_TOGGLE_MODEL_RE = re.compile(
+    r"^(?:deepseek/)?(?:deepseek-flash|deepseek-v4)(?:$|[-_.:@])",
+    re.IGNORECASE,
+)
+_REASONING_MODEL_RE = re.compile(
+    r"(?:^|/)(?:deepseek-reasoner(?:[-:@].*)?|o1(?:[-_.:@].*)?|o3(?:[-_.:@].*)?|o4(?:[-_.:@].*)?|deepseek-r1(?:[-:@].*)?)$",
+    re.IGNORECASE,
+)
 
 # 历史内置兼容前缀保留为对应内置厂家专属命名空间，禁止其他厂家占用
 RESERVED_VENDOR_IDS: dict[str, str] = {
@@ -242,13 +263,125 @@ def _is_private_or_local_host(hostname: str) -> bool:
     return False
 
 
+def _strip_chat_completions_path(path: str) -> str:
+    """剥离路径末尾误粘贴的 /chat/completions（忽略大小写与尾部多余斜杠）。"""
+    cleaned = (path or "").rstrip("/")
+    cleaned = _CHAT_COMPLETIONS_SUFFIX_RE.sub("", cleaned)
+    return cleaned.rstrip("/")
+
+
+def is_openai_o_series_model(model_name: str | None) -> bool:
+    """识别 OpenAI o 系列模型（o1/o3/o4 及其变体，必须使用 max_completion_tokens 且省略 temperature）。"""
+    cleaned = (model_name or "").strip().lower()
+    if not cleaned:
+        return False
+    return bool(_OPENAI_O_SERIES_RE.match(cleaned))
+
+
+def is_openai_nextgen_gpt_model(model_name: str | None) -> bool:
+    """识别 OpenAI 新代推理兼容模型（gpt-5* / gpt-6*），使用 max_completion_tokens 且省略 temperature。"""
+    cleaned = (model_name or "").strip().lower()
+    if not cleaned:
+        return False
+    return bool(_OPENAI_NEXTGEN_GPT_RE.match(cleaned))
+
+
+def supports_reasoning_effort_none(model_name: str | None) -> bool:
+    """仅对明确支持 reasoning_effort='none' 的模型（如 gpt-6-luna）返回 True。"""
+    cleaned = (model_name or "").strip().lower()
+    if not cleaned:
+        return False
+    return bool(_OPENAI_REASONING_NONE_MODEL_RE.match(cleaned))
+
+
+def is_reasoning_model(model_name: str | None) -> bool:
+    """识别常见不支持 temperature 参数的推理类模型（OpenAI o 系列 / deepseek-reasoner / r1 等）。"""
+    cleaned = (model_name or "").strip().lower()
+    if not cleaned:
+        return False
+    if is_openai_o_series_model(cleaned) or _REASONING_MODEL_RE.search(cleaned):
+        return True
+    leaf = cleaned.rsplit("/", 1)[-1]
+    return leaf.endswith("-reasoner") or leaf == "r1" or leaf.endswith("-r1")
+
+
+def _is_deepseek_official_host(base_url: str | None) -> bool:
+    cleaned = (base_url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        host = (urlsplit(cleaned).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "api.deepseek.com"
+
+
+def build_ai_chat_payload(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: float | int | None = 0.1,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """
+    统一构造 OpenAI 兼容 /chat/completions 请求体：
+    - OpenAI o 系列使用 max_completion_tokens 且省略 temperature；
+    - OpenAI 新代推理兼容模型（gpt-5* / gpt-6* 如 gpt-6-luna）显式设 reasoning_effort='none'、
+      使用 max_completion_tokens 且省略 temperature；
+    - 其他推理模型省略 temperature；常规非推理模型保留 temperature；
+    - DeepSeek 官方域名（api.deepseek.com）调用 deepseek-flash / deepseek-v4-* 时显式关闭 thinking 提速。
+    """
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    o_series = is_openai_o_series_model(model)
+    nextgen_gpt = is_openai_nextgen_gpt_model(model)
+    reasoning = is_reasoning_model(model)
+
+    if max_tokens is not None:
+        if o_series or nextgen_gpt:
+            payload["max_completion_tokens"] = int(max_tokens)
+        else:
+            payload["max_tokens"] = int(max_tokens)
+
+    if supports_reasoning_effort_none(model):
+        payload["reasoning_effort"] = "none"
+
+    if temperature is not None and not reasoning and not nextgen_gpt:
+        payload["temperature"] = temperature
+
+    if _is_deepseek_official_host(base_url) and _DEEPSEEK_THINKING_TOGGLE_MODEL_RE.match((model or "").strip()):
+        payload["thinking"] = {"type": "disabled"}
+
+    return payload
+
+
+def _extract_valid_completion_content(data: dict[str, Any]) -> str:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    msg = first.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    return ""
+
+
 def validate_ai_base_url(raw: Any) -> str:
     """
     统一出站 AI Base URL 安全校验（保存、连通性测试与实际 LLM 调用共用）：
     - 禁止用户信息（username/password）、query string（?）、fragment（#）、NUL 与控制字符；
     - 所有 URL 解析异常统一转为 AdminValidationError（映射为 422）；
     - 默认禁止私有/环回/链路本地/保留 IP 与 localhost（需 LLM_ALLOW_PRIVATE_URLS=1 放行）；
-    - 公网目标要求 https://（除非 LLM_ALLOW_INSECURE_HTTP=1 显式放行）。
+    - 公网目标要求 https://（除非 LLM_ALLOW_INSECURE_HTTP=1 显式放行）；
+    - 自动剥离误粘在末尾的 /chat/completions（忽略大小写与多余尾斜杠）。
     """
     cleaned = _validate_text(raw if raw is not None else "", "base_url", required=False, max_len=500)
     if not cleaned:
@@ -287,7 +420,8 @@ def validate_ai_base_url(raw: Any) -> str:
             "公网 AI 接口必须使用 https:// 协议（如需放行明文 HTTP 请设置 LLM_ALLOW_INSECURE_HTTP=1）"
         )
 
-    return cleaned.rstrip("/")
+    clean_path = _strip_chat_completions_path(parsed.path or "")
+    return f"{scheme}://{parsed.netloc}{clean_path}"
 
 
 # 保持向后兼容别名
@@ -303,12 +437,16 @@ def _normalize_url_origin_path(url: str) -> tuple[str, str, int, str] | None:
         scheme = (parsed.scheme or "").lower()
         host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-        path = (parsed.path or "").rstrip("/")
+        path = _strip_chat_completions_path(parsed.path or "")
         if not scheme or not host:
             return None
         return (scheme, host, port, path)
     except ValueError:
         return None
+
+
+# 保持一致语义的内部别名
+_normalize_target_url = _normalize_url_origin_path
 
 
 def validate_timeout_seconds(raw: Any) -> float:
@@ -355,7 +493,7 @@ def _sanitize_public_base_url(raw: str) -> str:
         port = parsed.port
         host_fmt = f"[{host}]" if ":" in host else host
         port_part = f":{port}" if port is not None else ""
-        path = (parsed.path or "").rstrip("/")
+        path = _strip_chat_completions_path(parsed.path or "")
         return f"{scheme}://{host_fmt}{port_part}{path}"
     except ValueError:
         return ""
@@ -1078,7 +1216,7 @@ def _fixed_http_error_message(status_code: int) -> str:
 
 def test_ai_connection(payload: dict[str, Any] | None = None, db_path: Path | None = None) -> dict[str, Any]:
     """
-    向 {base_url}/chat/completions 发起最小连通性探测（max_tokens=8）：
+    向 {base_url}/chat/completions 发起最小连通性探测（max_tokens=32，推理类模型省略 temperature）：
     - 共用 post_ai_chat_completion 统一出站安全发送器（URL 校验 + DNS 解析 IP 校验 + 流式总超时与 64KB 大小上限）；
     - 按最终生效规范化目标 URL 核对密钥绑定，目标变化且未传新 api_key 时返回 422 拒绝复用旧密钥；
     - 仅返回本地固定文案与请求目标 model，绝不回传上游响应 body/model。
@@ -1121,26 +1259,34 @@ def test_ai_connection(payload: dict[str, Any] | None = None, db_path: Path | No
             "message": "请先完整填写 Base URL、API Key 与 Model",
         }
 
-    req_payload = {
-        "model": model,
-        "max_tokens": 8,
-        "temperature": 0,
-        "messages": [{"role": "user", "content": "ping"}],
-    }
+    req_payload = build_ai_chat_payload(
+        base_url=base_url,
+        model=model,
+        messages=[{"role": "user", "content": "ping"}],
+        temperature=0,
+        max_tokens=32,
+    )
 
     try:
-        _data, latency_ms = post_ai_chat_completion(
+        data, latency_ms = post_ai_chat_completion(
             base_url=base_url,
             api_key=api_key,
             payload=req_payload,
             timeout_seconds=timeout_seconds,
             max_bytes=MAX_AI_TEST_RESPONSE_BYTES,
         )
+        if not _extract_valid_completion_content(data):
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "model": model,
+                "message": "接口已连通但模型未返回有效正文（可能输出预算不足或模型参数不兼容）",
+            }
         return {
             "ok": True,
             "latency_ms": latency_ms,
             "model": model,
-            "message": "连接成功",
+            "message": "连接成功，模型已返回有效响应",
         }
     except AIOutboundError as exc:
         if exc.code == "private_ip":

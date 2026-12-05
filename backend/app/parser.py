@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.admin_store import (
     MAX_AI_REFINE_RESPONSE_BYTES,
+    build_ai_chat_payload,
     get_effective_ai_config,
     get_effective_vendor_catalog,
     post_ai_chat_completion,
@@ -1131,23 +1132,29 @@ def _refine_with_llm(
     )
 
     try:
-        payload = {
-            "model": cfg["model"],
-            "temperature": 0.1,
-            "messages": [
+        base_url = str(cfg["base_url"])
+        model_name = str(cfg["model"])
+        payload = build_ai_chat_payload(
+            base_url=base_url,
+            model=model_name,
+            messages=[
                 {"role": "system", "content": "只输出合法 JSON 对象。"},
                 {"role": "user", "content": prompt},
             ],
-        }
+            temperature=0.1,
+        )
         data, _latency_ms = post_ai_chat_completion(
-            base_url=str(cfg["base_url"]),
+            base_url=base_url,
             api_key=str(cfg["api_key"]),
             payload=payload,
             timeout_seconds=float(cfg["timeout"]),
             max_bytes=MAX_AI_REFINE_RESPONSE_BYTES,
         )
 
-        content = data["choices"][0]["message"]["content"].strip()
+        raw_content = data["choices"][0]["message"].get("content")
+        content = raw_content.strip() if isinstance(raw_content, str) else ""
+        if not content:
+            return rule_result
         # 兼容部分模型带 ```json 包裹
         if content.startswith("```"):
             content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()

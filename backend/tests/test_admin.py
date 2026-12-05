@@ -292,7 +292,11 @@ def test_ai_settings_dns_stream_limits_and_credential_isolation(tmp_path, monkey
 
             def iter_bytes(self):
                 body = json.dumps(
-                    {"id": "1", "model": "upstream-secret-sk-db-verysecret-1234", "choices": []}
+                    {
+                        "id": "1",
+                        "model": "upstream-secret-sk-db-verysecret-1234",
+                        "choices": [{"message": {"role": "assistant", "content": "pong"}}],
+                    }
                 ).encode("utf-8")
                 yield body[:20]
                 yield body[20:]
@@ -311,9 +315,9 @@ def test_ai_settings_dns_stream_limits_and_credential_isolation(tmp_path, monkey
         tok = r_ok.json()
         assert tok["ok"] is True
         assert tok["model"] == "gpt-4o-mini"
-        assert tok["message"] == "连接成功"
+        assert tok["message"] == "连接成功，模型已返回有效响应"
         assert "upstream-secret" not in json.dumps(tok)
-        assert captured["json"]["max_tokens"] == 8
+        assert captured["json"]["max_tokens"] == 32
 
         # (b) 流式响应超过 64KB 立即中止并报错
         chunks_yielded = {"n": 0}
@@ -1162,3 +1166,339 @@ def test_admin_ops_tracked_op_id_preserves_exact_terminal_state_across_subsequen
         assert tracked_missing["status"] == "not_found"
 
     main_mod._reset_admin_ops_state()
+
+
+def test_ai_base_url_strips_chat_completions_suffix_and_preserves_target_identity(tmp_path, monkeypatch):
+    from app import admin_store as admin_store_mod
+    from app.admin_store import (
+        AdminValidationError,
+        _normalize_target_url,
+        save_ai_settings,
+        test_ai_connection,
+        validate_ai_base_url,
+    )
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="ai_url_strip.db", public_mode="0", admin_token="")
+
+    # 1. 自动剥离末尾 /chat/completions（含大小写与多余尾斜杠）
+    assert validate_ai_base_url("https://api.deepseek.com/chat/completions/") == "https://api.deepseek.com"
+    assert validate_ai_base_url("https://api.openai.com/v1/CHAT/COMPLETIONS///") == "https://api.openai.com/v1"
+    assert validate_ai_base_url("https://open.bigmodel.cn/api/paas/v4/chat/completions") == "https://open.bigmodel.cn/api/paas/v4"
+    assert _normalize_target_url("https://api.deepseek.com") == _normalize_target_url(
+        "https://api.deepseek.com/chat/completions/"
+    )
+
+    # 2. 原有安全限制绝不放松（HTTPS、私网、userinfo、query/fragment）
+    for bad_url in (
+        "http://api.deepseek.com/chat/completions",
+        "https://127.0.0.1/v1/chat/completions",
+        "https://user:pass@api.deepseek.com/chat/completions",
+        "https://api.deepseek.com/chat/completions?foo=1",
+        "https://api.deepseek.com/chat/completions#frag",
+    ):
+        with pytest.raises(AdminValidationError):
+            validate_ai_base_url(bad_url)
+
+    # 3. 与裸 Base URL 视为同一目标，不误判为换址；真正换址仍严格拒绝复用旧密钥
+    saved = save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-deepseek-secret-9999",
+            "model": "deepseek-chat",
+            "timeout_seconds": 15.0,
+        },
+        db_path=db_path,
+    )
+    assert saved["base_url"] == "https://api.deepseek.com"
+
+    # 粘贴带 /chat/completions 尾缀保存且未重填 Key -> 视为同一目标，自动规范化且保留原密钥
+    saved_again = save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.deepseek.com/chat/completions/",
+            "model": "deepseek-chat",
+            "timeout_seconds": 20.0,
+        },
+        db_path=db_path,
+    )
+    assert saved_again["base_url"] == "https://api.deepseek.com"
+    assert saved_again["has_api_key"] is True
+
+    # 测试连通性传入带 /chat/completions 尾缀且未重填 Key -> 正常复用已保存密钥且目标 URL 已规范化
+    captured_urls: list[str] = []
+
+    def _fake_post(*, base_url, api_key, payload, timeout_seconds, max_bytes):
+        captured_urls.append(base_url)
+        assert api_key == "sk-deepseek-secret-9999"
+        return {"choices": [{"message": {"content": "pong"}}]}, 12
+
+    monkeypatch.setattr(admin_store_mod, "post_ai_chat_completion", _fake_post)
+    res_test = test_ai_connection(
+        {"base_url": "https://api.deepseek.com/CHAT/COMPLETIONS/", "model": "deepseek-chat"},
+        db_path=db_path,
+    )
+    assert res_test["ok"] is True
+    assert captured_urls == ["https://api.deepseek.com"]
+
+    # 真正切换到其他服务商且未传新 Key -> 依然拒绝复用旧密钥
+    with pytest.raises(AdminValidationError):
+        save_ai_settings(
+            {
+                "enabled": True,
+                "base_url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+            },
+            db_path=db_path,
+        )
+
+
+def test_ai_test_connection_max_tokens_32_and_reasoning_model_omits_temperature(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from app import admin_store as admin_store_mod
+    from app import parser as parser_mod
+    from app.admin_store import (
+        is_openai_nextgen_gpt_model,
+        is_openai_o_series_model,
+        is_reasoning_model,
+        save_ai_settings,
+        supports_reasoning_effort_none,
+        test_ai_connection,
+    )
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="ai_reasoning.db", public_mode="0", admin_token="")
+
+    assert is_openai_o_series_model("o1") is True
+    assert is_openai_o_series_model("o3-mini") is True
+    assert is_openai_o_series_model("o4-mini") is True
+    assert is_openai_o_series_model("openai/o3-mini") is True
+    assert is_openai_o_series_model("gpt-6-luna") is False
+    assert is_openai_nextgen_gpt_model("gpt-6-luna") is True
+    assert is_openai_nextgen_gpt_model("gpt-6.2-sol") is True
+    assert is_openai_nextgen_gpt_model("gpt-6.2-astra") is True
+    assert is_openai_nextgen_gpt_model("openai/gpt-6-luna") is True
+    assert is_openai_nextgen_gpt_model("gpt-5-mini") is True
+    assert is_openai_nextgen_gpt_model("gpt-4o-mini") is False
+    assert supports_reasoning_effort_none("gpt-6-luna") is True
+    assert supports_reasoning_effort_none("openai/gpt-6-luna") is True
+    assert supports_reasoning_effort_none("gpt-6.2-sol") is False
+    assert supports_reasoning_effort_none("gpt-6.2-astra") is False
+    assert supports_reasoning_effort_none("gpt-5-mini") is False
+    assert is_reasoning_model("deepseek-reasoner") is True
+    assert is_reasoning_model("deepseek-ai/DeepSeek-R1") is True
+    assert is_reasoning_model("deepseek-flash") is False
+    assert is_reasoning_model("gpt-6-luna") is False
+
+    # 1. 用真实 OpenAI 地址测试 o3-mini / o4-mini / gpt-6-luna / gpt-6.2-sol：
+    #    - 出现 max_tokens 或 temperature 一律 400；
+    #    - gpt-6-luna 必须带 reasoning_effort='none'；
+    #    - gpt-6.2-sol 若带 reasoning_effort='none' 直接 400
+    _mock_dns(monkeypatch, ["104.18.6.192"])
+    strict_captured: list[dict] = []
+
+    class _StrictOpenAIResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def iter_bytes(self):
+            yield self._raw
+
+    class _StrictOpenAIClient:
+        @contextmanager
+        def stream(self, method, url, headers=None, json=None, timeout=None):
+            strict_captured.append({"url": url, "json": dict(json or {})})
+            req_json = json or {}
+            if "max_tokens" in req_json or "temperature" in req_json:
+                yield _StrictOpenAIResp(400, {"error": {"message": "unsupported param"}})
+                return
+            if req_json.get("max_completion_tokens") != 32:
+                yield _StrictOpenAIResp(400, {"error": {"message": "missing max_completion_tokens"}})
+                return
+            model_s = str(req_json.get("model", ""))
+            if model_s == "gpt-6-luna" and req_json.get("reasoning_effort") != "none":
+                yield _StrictOpenAIResp(400, {"error": {"message": "missing reasoning_effort=none"}})
+                return
+            if model_s == "gpt-6.2-sol" and "reasoning_effort" in req_json:
+                yield _StrictOpenAIResp(400, {"error": {"message": "reasoning_effort=none rejected for gpt-6.2-sol"}})
+                return
+            yield _StrictOpenAIResp(200, {"choices": [{"message": {"content": "pong"}}]})
+
+    monkeypatch.setattr(parser_mod, "_get_llm_client", lambda: _StrictOpenAIClient())
+    for o_model in ("o3-mini", "o4-mini"):
+        res_o = test_ai_connection(
+            {
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-openai-strict",
+                "model": o_model,
+            },
+            db_path=db_path,
+        )
+        assert res_o["ok"] is True
+        assert res_o["message"] == "连接成功，模型已返回有效响应"
+        last_sent = strict_captured[-1]["json"]
+        assert strict_captured[-1]["url"] == "https://api.openai.com/v1/chat/completions"
+        assert last_sent["max_completion_tokens"] == 32
+        assert "max_tokens" not in last_sent
+        assert "temperature" not in last_sent
+
+    res_g6 = test_ai_connection(
+        {
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-openai-gpt6",
+            "model": "gpt-6-luna",
+        },
+        db_path=db_path,
+    )
+    assert res_g6["ok"] is True
+    assert res_g6["message"] == "连接成功，模型已返回有效响应"
+    last_g6 = strict_captured[-1]["json"]
+    assert last_g6["reasoning_effort"] == "none"
+    assert last_g6["max_completion_tokens"] == 32
+    assert "max_tokens" not in last_g6
+    assert "temperature" not in last_g6
+
+    res_sol = test_ai_connection(
+        {
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-openai-sol",
+            "model": "gpt-6.2-sol",
+        },
+        db_path=db_path,
+    )
+    assert res_sol["ok"] is True
+    assert res_sol["message"] == "连接成功，模型已返回有效响应"
+    last_sol = strict_captured[-1]["json"]
+    assert last_sol["max_completion_tokens"] == 32
+    assert "reasoning_effort" not in last_sol
+    assert "max_tokens" not in last_sol
+    assert "temperature" not in last_sol
+
+    # 2. DeepSeek 官方域名 + deepseek-flash / deepseek-v4-pro 显式附带 thinking.type=disabled；
+    #    同时验证返回空正文 / 空 choices 时 test_ai_connection 判 ok=False
+    captured_payloads: list[dict] = []
+    next_response_body: dict = {"choices": [{"message": {"content": '{"vendor": "DMIT"}'}}]}
+
+    def _fake_post(*, base_url, api_key, payload, timeout_seconds, max_bytes):
+        captured_payloads.append(dict(payload))
+        return next_response_body, 15
+
+    monkeypatch.setattr(admin_store_mod, "post_ai_chat_completion", _fake_post)
+    monkeypatch.setattr(parser_mod, "post_ai_chat_completion", _fake_post)
+
+    for ds_model in ("deepseek-flash", "deepseek-v4-pro"):
+        r_ds = test_ai_connection(
+            {
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-test-deepseek",
+                "model": ds_model,
+            },
+            db_path=db_path,
+        )
+        assert r_ds["ok"] is True
+        assert captured_payloads[-1]["max_tokens"] == 32
+        assert captured_payloads[-1]["temperature"] == 0
+        assert captured_payloads[-1]["thinking"] == {"type": "disabled"}
+
+    # 空正文或缺少 choices 时必须返回 ok=False，不得误报可用
+    for empty_resp in (
+        {"choices": [{"message": {"content": ""}}]},
+        {"choices": [{"message": {"content": "   "}}]},
+        {"choices": []},
+        {"id": "no-choices"},
+    ):
+        next_response_body = empty_resp
+        r_empty = test_ai_connection(
+            {
+                "base_url": "https://api.deepseek.com",
+                "api_key": "sk-test-empty",
+                "model": "deepseek-flash",
+            },
+            db_path=db_path,
+        )
+        assert r_empty["ok"] is False
+        assert "未返回有效正文" in r_empty["message"]
+
+    next_response_body = {"choices": [{"message": {"content": '{"vendor": "DMIT"}'}}]}
+
+    # 3. _refine_with_llm：DeepSeek 官方 deepseek-flash 带 thinking disabled + temperature=0.1；
+    #    OpenAI o3-mini 省略 temperature
+    save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-test-refine-ds",
+            "model": "deepseek-flash",
+            "timeout_seconds": 15.0,
+        },
+        db_path=db_path,
+    )
+    dummy_post = {"post_id": "p_r1", "title": "出大妈机", "description": "溢价100", "category": "trade"}
+    dummy_rule = {
+        "post_id": "p_r1",
+        "creator": "u",
+        "direction": "sell",
+        "asset_type": "vps",
+        "vendor": "DMIT",
+        "sku_key": "dmit:general",
+        "sku_label": "DMIT 通用机型",
+        "region": "",
+        "price_mode": "premium",
+        "ask_price_cny": None,
+        "renew_price": None,
+        "renew_currency": None,
+        "billing_cycle": None,
+        "expire_date": None,
+        "residual_value_cny": None,
+        "net_premium_cny": 100.0,
+        "transfer_type": "",
+        "parse_source": "rules",
+        "confidence": 0.65,
+        "pub_date": "2026-05-01T10:00:00+00:00",
+        "is_demo": 0,
+    }
+    parser_mod._refine_with_llm(dummy_post, dummy_rule, db_path=db_path)
+    assert captured_payloads[-1]["temperature"] == 0.1
+    assert captured_payloads[-1]["thinking"] == {"type": "disabled"}
+
+    save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-test-refine-oa",
+            "model": "o3-mini",
+            "timeout_seconds": 15.0,
+        },
+        db_path=db_path,
+    )
+    parser_mod._refine_with_llm(dummy_post, dummy_rule, db_path=db_path)
+    assert "temperature" not in captured_payloads[-1]
+    assert "thinking" not in captured_payloads[-1]
+
+    save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-6-luna",
+            "timeout_seconds": 15.0,
+        },
+        db_path=db_path,
+    )
+    parser_mod._refine_with_llm(dummy_post, dummy_rule, db_path=db_path)
+    assert captured_payloads[-1]["reasoning_effort"] == "none"
+    assert "temperature" not in captured_payloads[-1]
+    assert "max_tokens" not in captured_payloads[-1]
+
+    save_ai_settings(
+        {
+            "enabled": True,
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-6.2-sol",
+            "timeout_seconds": 15.0,
+        },
+        db_path=db_path,
+    )
+    parser_mod._refine_with_llm(dummy_post, dummy_rule, db_path=db_path)
+    assert "reasoning_effort" not in captured_payloads[-1]
+    assert "temperature" not in captured_payloads[-1]
+    assert "max_tokens" not in captured_payloads[-1]

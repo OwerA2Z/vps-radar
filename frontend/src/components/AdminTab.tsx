@@ -18,6 +18,14 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  AI_PROVIDER_PRESETS,
+  type AIProviderPreset,
+  inspectAiBaseUrl,
+  isLikelyReasoningModel,
+  matchProviderPreset,
+  normalizeAiBaseUrlForMatch,
+} from "../aiPresets";
+import {
   ApiError,
   api,
   clearAdminToken,
@@ -172,12 +180,16 @@ export function AdminTab({
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("");
   const [aiApiKeyInput, setAiApiKeyInput] = useState("");
+  const [aiApiKeyTarget, setAiApiKeyTarget] = useState<string | null>(null);
+  const [aiKeyAutoClearedNotice, setAiKeyAutoClearedNotice] = useState<string | null>(null);
   const [aiClearKey, setAiClearKey] = useState(false);
   const [aiModel, setAiModel] = useState("");
   const [aiTimeout, setAiTimeout] = useState("15");
   const [aiSaving, setAiSaving] = useState(false);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
+  const [customPresetFocused, setCustomPresetFocused] = useState(false);
+  const aiTestSeqRef = useRef(0);
 
   // 厂家词典状态
   const [vendors, setVendors] = useState<AdminVendorConfig[]>([]);
@@ -239,13 +251,19 @@ export function AdminTab({
   );
 
   const applyAiSettings = useCallback((cfg: AISettingsResponse) => {
+    aiTestSeqRef.current += 1;
     setAiSettings(cfg);
     setAiEnabled(cfg.enabled);
     setAiBaseUrl(cfg.base_url);
     setAiModel(cfg.model);
     setAiTimeout(String(cfg.timeout_seconds));
     setAiApiKeyInput("");
+    setAiApiKeyTarget(null);
+    setAiKeyAutoClearedNotice(null);
     setAiClearKey(false);
+    setCustomPresetFocused(false);
+    setAiTesting(false);
+    setAiTestResult(null);
   }, []);
 
   const loadAdminData = useCallback(async (signal?: AbortSignal) => {
@@ -376,8 +394,83 @@ export function AdminTab({
 
   // ==================== AI 配置操作 ====================
 
+  const baseUrlInspection = useMemo(() => inspectAiBaseUrl(aiBaseUrl), [aiBaseUrl]);
+  const hasValidBaseUrl = Boolean(baseUrlInspection.normalized && !baseUrlInspection.error);
+  const matchedPreset = useMemo(() => matchProviderPreset(aiBaseUrl), [aiBaseUrl]);
+  const activePreset = useMemo(() => {
+    if (baseUrlInspection.error) return null;
+    if (!customPresetFocused) return matchedPreset;
+    return AI_PROVIDER_PRESETS.find((p) => p.isCustom) || matchedPreset;
+  }, [baseUrlInspection.error, customPresetFocused, matchedPreset]);
+
+  const isProviderSwitched = useMemo(() => {
+    if (!aiSettings?.has_api_key || !aiSettings.base_url) return false;
+    if (aiApiKeyInput.trim() || aiClearKey) return false;
+    const curNorm = baseUrlInspection.normalized;
+    const savedNorm = normalizeAiBaseUrlForMatch(aiSettings.base_url);
+    return Boolean(curNorm && savedNorm && curNorm !== savedNorm);
+  }, [aiSettings, aiApiKeyInput, aiClearKey, baseUrlInspection.normalized]);
+
+  const isReasoningModelHint = useMemo(() => isLikelyReasoningModel(aiModel), [aiModel]);
+
+  const invalidatePendingAiTest = () => {
+    aiTestSeqRef.current += 1;
+    setAiTesting(false);
+    setAiTestResult(null);
+  };
+
+  const applyBaseUrlDraftChange = (nextRawUrl: string) => {
+    const prevNorm = normalizeAiBaseUrlForMatch(aiBaseUrl);
+    const nextNorm = normalizeAiBaseUrlForMatch(nextRawUrl);
+    const targetChanged = prevNorm !== nextNorm;
+
+    setAiBaseUrl(nextRawUrl);
+
+    if (targetChanged) {
+      invalidatePendingAiTest();
+      // 双保险：只要草稿 Key 非空且绑定目标与新规范化目标不一致（含原目标为空/无效），一律清空并提示重填
+      if (aiApiKeyInput.trim() && nextNorm !== aiApiKeyTarget) {
+        setAiApiKeyInput("");
+        setAiApiKeyTarget(null);
+        setAiKeyAutoClearedNotice(
+          "已切换服务商目标，已自动清空原 API Key 输入，请填写新服务商的 API Key"
+        );
+      }
+    }
+  };
+
+  const applyModelDraftChange = (nextModel: string) => {
+    if (nextModel !== aiModel) {
+      invalidatePendingAiTest();
+    }
+    setAiModel(nextModel);
+  };
+
+  const handleSelectPreset = (preset: AIProviderPreset) => {
+    if (preset.isCustom) {
+      setCustomPresetFocused(true);
+      return;
+    }
+    setCustomPresetFocused(false);
+    applyBaseUrlDraftChange(preset.baseUrl);
+    applyModelDraftChange(preset.defaultModel);
+    invalidatePendingAiTest();
+  };
+
+  const ensureDraftKeyBoundToTarget = (): boolean => {
+    if (!aiApiKeyInput.trim()) return true;
+    if (!hasValidBaseUrl || aiApiKeyTarget !== baseUrlInspection.normalized) {
+      onNotify("API Key 与当前服务商地址未绑定，请重新填写当前服务商的 API Key", true);
+      return false;
+    }
+    return true;
+  };
+
   const handleSaveAi = async (e: FormEvent) => {
     e.preventDefault();
+    if (!ensureDraftKeyBoundToTarget()) {
+      return;
+    }
     const timeoutNum = Number(aiTimeout);
     if (!Number.isFinite(timeoutNum) || timeoutNum < 3 || timeoutNum > 60) {
       onNotify("超时时间需为 3~60 之间的数字", true);
@@ -404,6 +497,10 @@ export function AdminTab({
   };
 
   const handleTestAi = async () => {
+    if (!ensureDraftKeyBoundToTarget()) {
+      return;
+    }
+    const seq = ++aiTestSeqRef.current;
     const timeoutNum = Number(aiTimeout);
     setAiTesting(true);
     setAiTestResult(null);
@@ -414,11 +511,17 @@ export function AdminTab({
         model: aiModel.trim() || undefined,
         timeout_seconds: Number.isFinite(timeoutNum) ? timeoutNum : undefined,
       });
-      setAiTestResult(res);
+      if (aiTestSeqRef.current === seq) {
+        setAiTestResult(res);
+      }
     } catch (err) {
-      handleAuthError(err, "AI 连通性测试失败");
+      if (aiTestSeqRef.current === seq) {
+        handleAuthError(err, "AI 连通性测试失败");
+      }
     } finally {
-      setAiTesting(false);
+      if (aiTestSeqRef.current === seq) {
+        setAiTesting(false);
+      }
     }
   };
 
@@ -949,16 +1052,62 @@ export function AdminTab({
               </label>
             </div>
 
+            <div className="ai-preset-section">
+              <div className="ai-preset-header">
+                <span className="ai-preset-title">快速选择服务商</span>
+                <span className="admin-field-hint">一键填入官方兼容地址与推荐模型</span>
+              </div>
+              <div className="ai-preset-grid">
+                {AI_PROVIDER_PRESETS.map((preset) => {
+                  const isActive = activePreset?.id === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`ai-preset-btn ${isActive ? "active" : ""}`}
+                      onClick={() => handleSelectPreset(preset)}
+                    >
+                      <span className="ai-preset-name">{preset.name}</span>
+                      {preset.badge && (
+                        <span
+                          className={`ai-preset-badge ${
+                            preset.badge === "低成本" ? "emerald" : "cyan"
+                          }`}
+                        >
+                          {preset.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="ai-preset-hint">
+                {activePreset
+                  ? activePreset.hint
+                  : "当前 Base URL 格式无效，请修正为合法的 https:// 服务商基础地址。"}
+              </div>
+            </div>
+
             <div className="admin-field">
               <label htmlFor="ai-base-url">API Base URL（OpenAI 兼容接口）</label>
               <input
                 id="ai-base-url"
                 type="text"
                 className="text-input mono"
-                placeholder="https://api.openai.com/v1"
+                placeholder="https://api.deepseek.com 或 https://api.openai.com/v1"
                 value={aiBaseUrl}
-                onChange={(e) => setAiBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  setCustomPresetFocused(false);
+                  applyBaseUrlDraftChange(e.target.value);
+                }}
               />
+              {baseUrlInspection.error ? (
+                <div className="admin-inline-error">{baseUrlInspection.error}</div>
+              ) : (
+                <div className="admin-field-hint">
+                  填写服务商基础地址即可；若误粘末尾 <code>/chat/completions</code> 保存时会自动修正。
+                </div>
+              )}
             </div>
 
             <div className="admin-field">
@@ -967,18 +1116,38 @@ export function AdminTab({
                 id="ai-api-key"
                 type="password"
                 className="text-input mono"
+                disabled={!hasValidBaseUrl}
                 placeholder={
-                  aiSettings?.has_api_key
-                    ? `当前已配置：${aiSettings.api_key_masked}（留空则保持不变）`
-                    : "输入新的 API Key（如 sk-...）"
+                  !hasValidBaseUrl
+                    ? "请先在上方选择服务商或填写有效的 API Base URL"
+                    : aiSettings?.has_api_key
+                      ? `当前已配置：${aiSettings.api_key_masked}（留空则保持不变）`
+                      : "输入新的 API Key（如 sk-...）"
                 }
                 value={aiApiKeyInput}
                 onChange={(e) => {
-                  setAiApiKeyInput(e.target.value);
-                  if (e.target.value.trim()) setAiClearKey(false);
+                  const nextVal = e.target.value;
+                  invalidatePendingAiTest();
+                  setAiApiKeyInput(nextVal);
+                  if (nextVal.trim() && hasValidBaseUrl) {
+                    setAiApiKeyTarget(baseUrlInspection.normalized);
+                    setAiKeyAutoClearedNotice(null);
+                    setAiClearKey(false);
+                  } else {
+                    setAiApiKeyTarget(null);
+                  }
                 }}
                 autoComplete="new-password"
               />
+              {aiKeyAutoClearedNotice ? (
+                <div className="admin-inline-warn">{aiKeyAutoClearedNotice}</div>
+              ) : (
+                isProviderSwitched && (
+                  <div className="admin-inline-warn">
+                    已切换服务商地址，为防密钥误发请填写新服务商的 API Key 后再测试或保存
+                  </div>
+                )
+              )}
               {aiSettings?.has_api_key && (
                 <label className="admin-checkbox-line">
                   <input
@@ -986,7 +1155,10 @@ export function AdminTab({
                     checked={aiClearKey}
                     onChange={(e) => {
                       setAiClearKey(e.target.checked);
-                      if (e.target.checked) setAiApiKeyInput("");
+                      if (e.target.checked) {
+                        setAiApiKeyInput("");
+                        setAiApiKeyTarget(null);
+                      }
                     }}
                   />
                   <span>保存时清空数据库中已保存的 API Key</span>
@@ -1001,10 +1173,32 @@ export function AdminTab({
                   id="ai-model"
                   type="text"
                   className="text-input mono"
-                  placeholder="gpt-4o-mini / deepseek-chat"
+                  placeholder="deepseek-flash / gpt-6-luna"
                   value={aiModel}
-                  onChange={(e) => setAiModel(e.target.value)}
+                  onChange={(e) => applyModelDraftChange(e.target.value)}
                 />
+                {activePreset && activePreset.models.length > 0 && (
+                  <div className="ai-model-chips">
+                    <span className="ai-model-chips-label">常用模型：</span>
+                    {activePreset.models.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`ai-model-chip mono ${
+                          aiModel.trim() === m ? "active" : ""
+                        }`}
+                        onClick={() => applyModelDraftChange(m)}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {isReasoningModelHint && (
+                  <div className="admin-inline-info">
+                    检测到推理类模型，帖子解析建议优先使用非推理高速模型，速度更快且成本更低。
+                  </div>
+                )}
               </div>
               <div className="admin-field">
                 <label htmlFor="ai-timeout">请求超时（3~60 秒）</label>
@@ -1016,7 +1210,10 @@ export function AdminTab({
                   step={1}
                   className="text-input mono"
                   value={aiTimeout}
-                  onChange={(e) => setAiTimeout(e.target.value)}
+                  onChange={(e) => {
+                    invalidatePendingAiTest();
+                    setAiTimeout(e.target.value);
+                  }}
                 />
               </div>
             </div>
