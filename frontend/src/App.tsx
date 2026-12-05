@@ -1,0 +1,774 @@
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  AlertCircle,
+  Database,
+  Globe,
+  Radar,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  UserSearch,
+} from "lucide-react";
+import { ApiError, api, formatShortDate, generateOperationId, isAbortError } from "./api";
+import { OverviewTab } from "./components/OverviewTab";
+import { TabErrorBoundary } from "./components/TabErrorBoundary";
+import type { AdminOpState, DataMode, OverviewResponse, TabId } from "./types";
+
+const TrendTab = lazy(() =>
+  import("./components/TrendTab").then((m) => ({ default: m.TrendTab }))
+);
+const TradersTab = lazy(() =>
+  import("./components/TradersTab").then((m) => ({ default: m.TradersTab }))
+);
+const UserTimelineTab = lazy(() =>
+  import("./components/UserTimelineTab").then((m) => ({ default: m.UserTimelineTab }))
+);
+const AdminTab = lazy(() =>
+  import("./components/AdminTab").then((m) => ({ default: m.AdminTab }))
+);
+
+const VALID_TABS = new Set<TabId>(["overview", "trends", "traders", "timeline", "admin"]);
+const MANAGED_QUERY_KEYS = ["tab", "vendor", "sku", "user"] as const;
+
+interface UrlRouteState {
+  tab: TabId;
+  vendor: string;
+  sku: string | null;
+  user: string;
+}
+
+function parseUrlState(search: string): UrlRouteState {
+  const params = new URLSearchParams(search);
+  const rawTab = (params.get("tab") || "").trim();
+  const tab: TabId = VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : "overview";
+  const rawVendor = (params.get("vendor") || "").trim();
+  const rawSku = (params.get("sku") || "").trim();
+  const rawUser = (params.get("user") || "").trim();
+  return {
+    tab,
+    vendor: tab === "trends" && rawVendor ? rawVendor : "ALL",
+    sku: tab === "trends" && rawSku ? rawSku : null,
+    user: tab === "timeline" && rawUser ? rawUser : "",
+  };
+}
+
+function buildUrlForState(state: UrlRouteState): string {
+  // 仅修改本应用管理的 query 键，保留外部链接附带的其他无关参数与 hash
+  const params = new URLSearchParams(window.location.search);
+  for (const key of MANAGED_QUERY_KEYS) {
+    params.delete(key);
+  }
+  if (state.tab !== "overview") {
+    params.set("tab", state.tab);
+  }
+  if (state.tab === "trends") {
+    if (state.vendor && state.vendor !== "ALL") {
+      params.set("vendor", state.vendor);
+    }
+    if (state.sku) {
+      params.set("sku", state.sku);
+    }
+  }
+  if (state.tab === "timeline" && state.user) {
+    params.set("user", state.user);
+  }
+  const qs = params.toString();
+  const pathname = window.location.pathname || "/";
+  const hash = window.location.hash || "";
+  return qs ? `${pathname}?${qs}${hash}` : `${pathname}${hash}`;
+}
+
+function syncBrowserUrl(state: UrlRouteState, historyMode: "push" | "replace"): void {
+  try {
+    const nextUrl = buildUrlForState(state);
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl === currentUrl) return;
+    if (historyMode === "push") {
+      window.history.pushState(null, "", nextUrl);
+    } else {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch {
+    // 忽略受限环境下的 History API 异常
+  }
+}
+
+export default function App() {
+  const initialRouteRef = useRef<UrlRouteState | null>(null);
+  if (initialRouteRef.current === null) {
+    initialRouteRef.current = parseUrlState(window.location.search);
+  }
+
+  const [mode, setMode] = useState<DataMode>("all");
+  const [activeTab, setActiveTab] = useState<TabId>(initialRouteRef.current.tab);
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [initialError, setInitialError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const [trendVendor, setTrendVendor] = useState<string>(initialRouteRef.current.vendor);
+  const [trendSku, setTrendSku] = useState<string | null>(initialRouteRef.current.sku);
+  const [selectedUser, setSelectedUser] = useState<string>(initialRouteRef.current.user);
+
+  const [syncing, setSyncing] = useState(false);
+  const [syncPending, setSyncPending] = useState(false);
+  const [syncPendingOpId, setSyncPendingOpId] = useState<string | null>(null);
+  const [syncTrackUnmatched, setSyncTrackUnmatched] = useState(false);
+  const [syncPendingNotice, setSyncPendingNotice] = useState<string | null>(null);
+  const [syncChecking, setSyncChecking] = useState(false);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const syncPendingOpIdRef = useRef<string | null>(syncPendingOpId);
+  syncPendingOpIdRef.current = syncPendingOpId;
+
+  const overviewLoadedRef = useRef(false);
+  overviewLoadedRef.current = overview !== null;
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  const trendVendorRef = useRef(trendVendor);
+  trendVendorRef.current = trendVendor;
+
+  const trendSkuRef = useRef(trendSku);
+  trendSkuRef.current = trendSku;
+
+  const selectedUserRef = useRef(selectedUser);
+  selectedUserRef.current = selectedUser;
+
+  const isBootReady = overview !== null;
+  const publicMode = Boolean(overview?.public_mode);
+  const effectiveMode: DataMode = publicMode ? "real" : mode;
+
+  const notify = useCallback((text: string, isError = false) => {
+    setToast({ text, isError });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  // 首次加载时规范化非法或默认总览的查询参数，并监听浏览器前进/后退原子恢复状态
+  useEffect(() => {
+    const initial = initialRouteRef.current!;
+    syncBrowserUrl(initial, "replace");
+
+    const onPopState = () => {
+      const parsed = parseUrlState(window.location.search);
+      setActiveTab(parsed.tab);
+      setTrendVendor(parsed.vendor);
+      setTrendSku(parsed.sku);
+      setSelectedUser(parsed.user);
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // 加载总览数据（首次完成前作为运行模式探针，避免公网首屏闪烁与子视图二次请求）
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!overviewLoadedRef.current) {
+      setInitialError(null);
+    }
+
+    api
+      .getOverview(mode, controller.signal)
+      .then((data) => {
+        setOverview(data);
+        setInitialError(null);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : "加载总览失败";
+        if (!overviewLoadedRef.current) {
+          setInitialError(msg);
+        } else {
+          notify(msg, true);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [mode, refreshKey, notify]);
+
+  const bumpAll = useCallback(() => {
+    setRefreshKey((k) => k + 1);
+  }, []);
+
+  const applyServerSyncState = useCallback((op: AdminOpState) => {
+    // 若本地正按特定 op_id 追踪某次超时提交，不以通用轮询状态盲目覆盖或解锁
+    if (syncPendingOpIdRef.current) return;
+    if (op.running) {
+      setSyncPending(true);
+      setSyncTrackUnmatched(false);
+      setSyncPendingNotice(
+        "服务端已有 RSS 同步任务正在后台执行中，结果待确认。请勿重复提交，点击「刷新状态」查看最新进度。"
+      );
+    } else {
+      setSyncPending(false);
+      setSyncTrackUnmatched(false);
+      setSyncPendingNotice(null);
+    }
+  }, []);
+
+  const handleClearSyncPending = useCallback(() => {
+    setSyncPending(false);
+    setSyncPendingOpId(null);
+    setSyncTrackUnmatched(false);
+    setSyncPendingNotice(null);
+    bumpAll();
+  }, [bumpAll]);
+
+  const handleSyncRss = useCallback(
+    async (onError?: (err: unknown, fallback: string) => void) => {
+      if (syncing || syncPending) return;
+      const opId = generateOperationId("sync");
+      setSyncing(true);
+      try {
+        const res = await api.syncRss({ opId });
+        setSyncPending(false);
+        setSyncPendingOpId(null);
+        setSyncTrackUnmatched(false);
+        setSyncPendingNotice(null);
+        if (res.lease_lost) {
+          notify("RSS 同步任务租约已失效，已跳过陈旧写回，请稍后重试。", true);
+        } else if (res.status === "ok") {
+          notify(`RSS 同步完成：拉取 ${res.fetched} 帖，新增 ${res.added} 帖，解析交易 ${res.parsed_trades} 条。`);
+        } else {
+          notify(`RSS 同步失败：${res.error || "请检查服务端日志"}`, true);
+        }
+        bumpAll();
+      } catch (err) {
+        if (err instanceof ApiError && (err.isTimeout || err.status === 409)) {
+          setSyncPending(true);
+          setSyncTrackUnmatched(false);
+          if (err.isTimeout) {
+            setSyncPendingOpId(opId);
+          } else {
+            setSyncPendingOpId(null);
+          }
+          const notice =
+            err.status === 409
+              ? "服务端已有 RSS 同步任务正在后台执行中，请勿重复提交，点击「刷新状态」核对最新进度。"
+              : "RSS 同步请求等待超时，后台任务可能仍在执行中，结果待确认。请勿重复提交，点击「刷新状态」核对本次提交的精确状态。";
+          setSyncPendingNotice(notice);
+          notify(
+            err.status === 409
+              ? "已有 RSS 同步任务在后台执行中，请勿重复提交"
+              : "RSS 同步仍在后台执行，结果待确认，请勿重复提交"
+          );
+          return;
+        }
+        if (onError) {
+          onError(err, "RSS 同步异常");
+        } else {
+          notify(err instanceof Error ? err.message : "RSS 同步异常", true);
+        }
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [syncing, syncPending, notify, bumpAll]
+  );
+
+  const handleCheckSyncStatus = useCallback(
+    async (onError?: (err: unknown, fallback: string) => void) => {
+      if (syncChecking) return;
+      setSyncChecking(true);
+      try {
+        const targetOpId = syncPendingOpIdRef.current;
+        const ops = await api.getAdminOpsStatus({ syncOpId: targetOpId });
+        const op = ops.sync;
+
+        if (targetOpId) {
+          const tracked = op.tracked;
+          if (tracked && tracked.found) {
+            if (tracked.running) {
+              setSyncPending(true);
+              setSyncTrackUnmatched(false);
+              setSyncPendingNotice(
+                "本次 RSS 同步任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+              );
+              notify("本次 RSS 同步仍在后台执行中，请稍候再次刷新");
+            } else {
+              setSyncPending(false);
+              setSyncPendingOpId(null);
+              setSyncTrackUnmatched(false);
+              setSyncPendingNotice(null);
+              if (tracked.status === "ok") {
+                notify(tracked.message || "本次 RSS 同步已完成");
+              } else {
+                notify(tracked.message || "本次 RSS 同步执行失败", true);
+              }
+              bumpAll();
+            }
+          } else {
+            // 未查到该次 op_id 记录：绝不把其他后续轮次结果冒充为本次结果
+            setSyncPending(true);
+            setSyncTrackUnmatched(true);
+            const unmatchedMsg =
+              "未查到该次提交的终态记录，请核对最新同步时间后决定是否重新发起。";
+            setSyncPendingNotice(unmatchedMsg);
+            notify(unmatchedMsg, true);
+            bumpAll();
+          }
+          return;
+        }
+
+        if (op.running) {
+          setSyncPending(true);
+          setSyncTrackUnmatched(false);
+          setSyncPendingNotice(
+            "RSS 同步任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+          );
+          notify("RSS 同步仍在后台执行中，请稍候再次刷新");
+        } else {
+          setSyncPending(false);
+          setSyncTrackUnmatched(false);
+          setSyncPendingNotice(null);
+          if (op.status === "ok") {
+            notify(op.message || "RSS 同步已完成");
+          } else if (op.status === "error") {
+            notify(op.message || "最近一次 RSS 同步执行失败", true);
+          } else {
+            notify("当前无进行中的 RSS 同步任务");
+          }
+          bumpAll();
+        }
+      } catch (err) {
+        if (onError) {
+          onError(err, "查询同步任务状态失败");
+        } else {
+          notify(err instanceof Error ? err.message : "查询同步任务状态失败", true);
+        }
+      } finally {
+        setSyncChecking(false);
+      }
+    },
+    [syncChecking, notify, bumpAll]
+  );
+
+  const handleLoadDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const res = await api.loadDemo();
+      notify(`已导入演示数据：${res.fetched} 帖 / ${res.parsed_trades} 条交易 / ${res.flip_pairs} 组低收高出记录。`);
+      bumpAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "导入演示数据失败", true);
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const handleClearDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const res = await api.clearDemo();
+      notify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实 RSS 数据未受影响。`);
+      bumpAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "清空演示数据失败", true);
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const handleSelectTab = useCallback((tab: TabId) => {
+    setActiveTab(tab);
+    syncBrowserUrl(
+      {
+        tab,
+        vendor: trendVendorRef.current,
+        sku: trendSkuRef.current,
+        user: selectedUserRef.current,
+      },
+      "push"
+    );
+  }, []);
+
+  const navigateToSku = useCallback((vendor: string, skuKey?: string) => {
+    const nextVendor = vendor || "ALL";
+    const nextSku = skuKey ?? null;
+    setTrendVendor(nextVendor);
+    setTrendSku(nextSku);
+    setActiveTab("trends");
+    syncBrowserUrl(
+      {
+        tab: "trends",
+        vendor: nextVendor,
+        sku: nextSku,
+        user: selectedUserRef.current,
+      },
+      "push"
+    );
+  }, []);
+
+  const handleTrendRouteChange = useCallback(
+    (
+      next: { vendor: string; sku: string | null },
+      historyMode: "push" | "replace" = "push"
+    ) => {
+      const nextVendor = next.vendor || "ALL";
+      setTrendVendor(nextVendor);
+      setTrendSku(next.sku);
+      if (activeTabRef.current === "trends") {
+        syncBrowserUrl(
+          {
+            tab: "trends",
+            vendor: nextVendor,
+            sku: next.sku,
+            user: selectedUserRef.current,
+          },
+          historyMode
+        );
+      }
+    },
+    []
+  );
+
+  const navigateToUser = useCallback((creator: string) => {
+    const cleaned = creator.trim();
+    setSelectedUser(cleaned);
+    setActiveTab("timeline");
+    syncBrowserUrl(
+      {
+        tab: "timeline",
+        vendor: trendVendorRef.current,
+        sku: trendSkuRef.current,
+        user: cleaned,
+      },
+      "push"
+    );
+  }, []);
+
+  const handleSelectUser = useCallback(
+    (creator: string, historyMode: "push" | "replace" = "push") => {
+      const cleaned = creator.trim();
+      setSelectedUser(cleaned);
+      if (activeTabRef.current === "timeline") {
+        syncBrowserUrl(
+          {
+            tab: "timeline",
+            vendor: trendVendorRef.current,
+            sku: trendSkuRef.current,
+            user: cleaned,
+          },
+          historyMode
+        );
+      }
+    },
+    []
+  );
+
+  const syncMeta = overview?.sync_meta;
+  const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
+  const unreadCount = overview?.stats.unread_alerts ?? 0;
+
+  return (
+    <div className="app-shell">
+      {/* 顶部全局栏 */}
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <div className="brand-icon">
+              <Radar size={20} />
+            </div>
+            <div>
+              <div className="brand-title">
+                VPS 行情雷达
+                {isBootReady && (
+                  <span className={`status-pill ${overview.llm_enabled ? "llm-on" : ""}`}>
+                    <Sparkles size={11} />
+                    {overview.llm_enabled ? `AI 增强 (${overview.llm_model})` : "规则解析模式"}
+                  </span>
+                )}
+                {isBootReady && publicMode && (
+                  <span className="status-pill">
+                    <Globe size={11} />
+                    公开开放模式
+                  </span>
+                )}
+              </div>
+              <div className="brand-sub">
+                DMIT · BandwagonHost · VMISS 重点行情与交易特征观测（仅采集官方公开 RSS）
+              </div>
+            </div>
+          </div>
+
+          <div className="topbar-controls">
+            {!isBootReady ? (
+              <span className="status-pill mono">
+                <span className={`status-dot ${initialError ? "error" : ""}`} />
+                {initialError ? "雷达服务连接失败" : "正在连接雷达服务..."}
+              </span>
+            ) : (
+              <>
+                {/* 公开模式下隐藏演示开关与数据隔离切换 */}
+                {!publicMode && (
+                  <div className="segmented" title="切换真实数据与演示数据隔离视图">
+                    <button className={mode === "all" ? "active" : ""} onClick={() => setMode("all")}>
+                      全部
+                    </button>
+                    <button className={mode === "real" ? "active" : ""} onClick={() => setMode("real")}>
+                      仅真实
+                    </button>
+                    <button className={mode === "demo" ? "active" : ""} onClick={() => setMode("demo")}>
+                      仅演示
+                    </button>
+                  </div>
+                )}
+
+                {/* RSS 状态 */}
+                <span className="status-pill mono" title={syncMeta?.error_message || "NodeSeek 官方公开 RSS 状态"}>
+                  <span
+                    className={`status-dot ${
+                      syncMeta?.status === "ok" ? "ok" : syncMeta?.status === "error" ? "error" : ""
+                    }`}
+                  />
+                  RSS:{" "}
+                  {syncMeta?.last_sync_at ? formatShortDate(syncMeta.last_sync_at) : "等待同步"}
+                </span>
+
+                {publicMode ? (
+                  <button className="btn" onClick={bumpAll} title="刷新当前页面数据">
+                    <RefreshCw size={13} />
+                    刷新视图
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      className="btn btn-primary"
+                      onClick={() => void handleSyncRss()}
+                      disabled={syncing || syncPending}
+                      title={syncPendingNotice || undefined}
+                    >
+                      <RefreshCw size={13} className={syncing ? "spin" : ""} />
+                      {syncing ? "同步中..." : syncPending ? "同步待确认" : "立即同步 RSS"}
+                    </button>
+
+                    {syncPending && (
+                      <button
+                        className="btn"
+                        onClick={() => void handleCheckSyncStatus()}
+                        disabled={syncChecking}
+                        title="查询服务端同步任务最新状态"
+                      >
+                        <RefreshCw size={13} className={syncChecking ? "spin" : ""} />
+                        {syncChecking ? "查询中..." : "刷新状态"}
+                      </button>
+                    )}
+
+                    {syncPending && syncTrackUnmatched && (
+                      <button
+                        className="btn btn-ghost"
+                        onClick={handleClearSyncPending}
+                        title="核对最新同步时间后手动解除待确认状态"
+                      >
+                        清除待确认状态
+                      </button>
+                    )}
+
+                    {!hasDemo ? (
+                      <button className="btn" onClick={handleLoadDemo} disabled={demoBusy}>
+                        <Database size={13} />
+                        导入演示数据
+                      </button>
+                    ) : (
+                      <button className="btn btn-danger" onClick={handleClearDemo} disabled={demoBusy}>
+                        <Trash2 size={13} />
+                        清空演示数据
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* 主视图 Tab 导航 */}
+      <nav className="tabbar-wrap">
+        <div className="tabbar">
+          <button
+            className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
+            onClick={() => handleSelectTab("overview")}
+          >
+            <Activity size={15} />
+            总览 & 预警中心
+            {isBootReady && unreadCount > 0 && !publicMode && (
+              <span className="tab-badge">{unreadCount}</span>
+            )}
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "trends" ? "active" : ""}`}
+            onClick={() => handleSelectTab("trends")}
+          >
+            <TrendingUp size={15} />
+            VPS 价格趋势
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "traders" ? "active" : ""}`}
+            onClick={() => handleSelectTab("traders")}
+          >
+            <ShieldAlert size={15} />
+            倒手特征雷达榜
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "timeline" ? "active" : ""}`}
+            onClick={() => handleSelectTab("timeline")}
+          >
+            <UserSearch size={15} />
+            查人时间线
+          </button>
+
+          <button
+            className={`tab-btn ${activeTab === "admin" ? "active" : ""}`}
+            onClick={() => handleSelectTab("admin")}
+          >
+            <Settings size={15} />
+            管理后台
+          </button>
+        </div>
+      </nav>
+
+      {/* 内容区 */}
+      <main className="main-content">
+        {toast && (
+          <div className={`toast-banner ${toast.isError ? "error" : ""}`}>
+            <span>{toast.text}</span>
+            <button className="btn btn-ghost btn-sm" onClick={() => setToast(null)}>
+              关闭
+            </button>
+          </div>
+        )}
+
+        {!isBootReady ? (
+          initialError ? (
+            <div className="boot-state-wrap">
+              <div className="panel boot-state-card">
+                <div className="boot-state-icon error">
+                  <AlertCircle size={24} />
+                </div>
+                <h2 className="boot-state-title">无法加载雷达总览数据</h2>
+                <p className="boot-state-desc">{initialError}</p>
+                <button className="btn btn-primary" onClick={bumpAll}>
+                  <RefreshCw size={14} />
+                  重试加载
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="boot-state-wrap">
+              <div className="panel boot-state-card">
+                <div className="boot-state-icon">
+                  <Radar size={24} className="spin" />
+                </div>
+                <h2 className="boot-state-title">正在初始化 VPS 行情雷达</h2>
+                <p className="boot-state-desc">正在同步实时行情与运行模式，请稍候...</p>
+              </div>
+            </div>
+          )
+        ) : (
+          <>
+            {activeTab === "overview" && (
+              <OverviewTab
+                mode={effectiveMode}
+                publicMode={publicMode}
+                overview={overview}
+                refreshKey={refreshKey}
+                onNavigateSku={navigateToSku}
+                onNavigateUser={navigateToUser}
+                onAlertsChanged={bumpAll}
+                onNotify={notify}
+              />
+            )}
+
+            {activeTab !== "overview" && (
+              <TabErrorBoundary resetKey={activeTab}>
+                <Suspense fallback={<div className="panel empty-state">正在加载视图模块...</div>}>
+                  {activeTab === "trends" && (
+                    <TrendTab
+                      mode={effectiveMode}
+                      publicMode={publicMode}
+                      initialVendor={trendVendor}
+                      initialSkuKey={trendSku}
+                      refreshKey={refreshKey}
+                      onRouteChange={handleTrendRouteChange}
+                      onNavigateUser={navigateToUser}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {activeTab === "traders" && (
+                    <TradersTab
+                      mode={effectiveMode}
+                      publicMode={publicMode}
+                      refreshKey={refreshKey}
+                      onNavigateUser={navigateToUser}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {activeTab === "timeline" && (
+                    <UserTimelineTab
+                      mode={effectiveMode}
+                      publicMode={publicMode}
+                      selectedUser={selectedUser}
+                      refreshKey={refreshKey}
+                      onSelectUser={handleSelectUser}
+                      onNavigateSku={navigateToSku}
+                      onNotify={notify}
+                    />
+                  )}
+
+                  {activeTab === "admin" && (
+                    <AdminTab
+                      publicMode={publicMode}
+                      overview={overview}
+                      syncBusy={syncing}
+                      syncPending={syncPending}
+                      syncTrackUnmatched={syncTrackUnmatched}
+                      syncPendingNotice={syncPendingNotice}
+                      syncChecking={syncChecking}
+                      onSyncRss={handleSyncRss}
+                      onCheckSyncStatus={handleCheckSyncStatus}
+                      onClearSyncPending={handleClearSyncPending}
+                      onSyncOpStateObserved={applyServerSyncState}
+                      onDataChanged={bumpAll}
+                      onNotify={notify}
+                    />
+                  )}
+                </Suspense>
+              </TabErrorBoundary>
+            )}
+          </>
+        )}
+      </main>
+
+      <footer className="site-footer">
+        <div className="site-footer-inner">
+          <span>
+            数据源自 NodeSeek 官方公开 RSS，特征分与标签仅基于公开交易帖统计计算，仅供参考，不构成任何主观定性。
+          </span>
+          <span className="mono">
+            免登录开放访问 · 关注与已读状态保存于本机浏览器
+            {overview?.db_backend ? ` · DB: ${overview.db_backend}` : ""}
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}

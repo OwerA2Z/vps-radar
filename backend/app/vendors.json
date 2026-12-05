@@ -1,0 +1,728 @@
+{
+  "vendors": [
+    {
+      "id": "dmit",
+      "name": "DMIT",
+      "display_name": "DMIT（大妈）",
+      "priority": 1,
+      "aliases": ["dmit", "大妈", "达米特"],
+      "skus": [
+        {
+          "sku_key": "dmit:lax-eb-wee",
+          "label": "DMIT LAX.EB.WEE",
+          "region": "LAX",
+          "default_renew_price": 39.9,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*wee",
+            "eb[.\\s_-]*wee",
+            "美西[\\s]*eb[\\s]*wee",
+            "大妈[\\s]*eb[\\s]*wee",
+            "39\\.9[\\s]*(?:u|usd|刀)?.*(?:eb|wee|大妈|dmit)",
+            "(?:dmit|大妈).*39\\.9"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*wee",
+            "eb[.\\s_-]*wee",
+            "美西[\\s]*eb[\\s]*wee",
+            "大妈[\\s]*eb[\\s]*wee"
+          ],
+          "negative_patterns": ["pro[.\\s_-]*wee"]
+        },
+        {
+          "sku_key": "dmit:lax-eb-corona",
+          "label": "DMIT LAX.EB.CORONA",
+          "region": "LAX",
+          "default_renew_price": 49.9,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*corona",
+            "eb[.\\s_-]*corona",
+            "corona",
+            "科罗娜"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*corona",
+            "eb[.\\s_-]*corona"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "dmit:lax-eb-tiny",
+          "label": "DMIT LAX.EB.TINY",
+          "region": "LAX",
+          "default_renew_price": 99.9,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*tiny",
+            "eb[.\\s_-]*tiny"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*eb[.\\s_-]*tiny",
+            "eb[.\\s_-]*tiny"
+          ],
+          "negative_patterns": ["pro[.\\s_-]*tiny"]
+        },
+        {
+          "sku_key": "dmit:lax-pro-malibu",
+          "label": "DMIT LAX.Pro.MALIBU",
+          "region": "LAX",
+          "default_renew_price": 49.9,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*malibu",
+            "pro[.\\s_-]*malibu",
+            "malibu",
+            "马里布"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*malibu",
+            "pro[.\\s_-]*malibu"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "dmit:lax-pro-wee",
+          "label": "DMIT LAX.Pro.WEE",
+          "region": "LAX",
+          "default_renew_price": 36.9,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*wee",
+            "pro[.\\s_-]*wee",
+            "36\\.9[\\s]*(?:u|usd|刀)?.*(?:wee|pro|大妈|dmit)",
+            "(?:dmit|大妈).*36\\.9"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*wee",
+            "pro[.\\s_-]*wee"
+          ],
+          "negative_patterns": ["eb[.\\s_-]*wee"]
+        },
+        {
+          "sku_key": "dmit:lax-pro-tiny",
+          "label": "DMIT LAX.Pro.TINY",
+          "region": "LAX",
+          "default_renew_price": 28.88,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "quarterly",
+          "patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*tiny",
+            "pro[.\\s_-]*tiny"
+          ],
+          "standalone_patterns": [
+            "lax[.\\s_-]*pro[.\\s_-]*tiny",
+            "pro[.\\s_-]*tiny"
+          ],
+          "negative_patterns": ["eb[.\\s_-]*tiny"]
+        },
+        {
+          "sku_key": "dmit:tyo-pro",
+          "label": "DMIT TYO.Pro",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "tyo[.\\s_-]*pro",
+            "东京[\\s]*pro",
+            "jp[.\\s_-]*pro"
+          ],
+          "standalone_patterns": [
+            "tyo[.\\s_-]*pro"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "dmit:tyo-eb",
+          "label": "DMIT TYO.EB",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "tyo[.\\s_-]*eb",
+            "东京[\\s]*eb"
+          ],
+          "standalone_patterns": [
+            "tyo[.\\s_-]*eb"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "dmit:hkg-eb",
+          "label": "DMIT HKG.EB",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "hkg[.\\s_-]*eb",
+            "hk[.\\s_-]*eb",
+            "香港[\\s]*eb"
+          ],
+          "standalone_patterns": [
+            "hkg[.\\s_-]*eb"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "dmit:hkg-pro",
+          "label": "DMIT HKG.Pro",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "hkg[.\\s_-]*pro",
+            "hk[.\\s_-]*pro",
+            "香港[\\s]*pro"
+          ],
+          "standalone_patterns": [
+            "hkg[.\\s_-]*pro"
+          ],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "bandwagonhost",
+      "name": "BandwagonHost",
+      "display_name": "BandwagonHost（搬瓦工）",
+      "priority": 1,
+      "aliases": ["bandwagonhost", "bandwagon", "bwh", "搬瓦工", "瓦工"],
+      "skus": [
+        {
+          "sku_key": "bwh:biggerbox-pro",
+          "label": "BWH BiggerBox Pro",
+          "region": "LAX",
+          "default_renew_price": 39.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "biggerbox[\\s_-]*pro",
+            "bigger[\\s_-]*box[\\s_-]*pro",
+            "大盒子[\\s]*pro"
+          ],
+          "standalone_patterns": [
+            "biggerbox[\\s_-]*pro",
+            "bigger[\\s_-]*box[\\s_-]*pro"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "bwh:biggerbox",
+          "label": "BWH BiggerBox",
+          "region": "LAX",
+          "default_renew_price": 37.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "biggerbox",
+            "bigger[\\s_-]*box",
+            "大盒子"
+          ],
+          "standalone_patterns": [
+            "biggerbox",
+            "bigger[\\s_-]*box"
+          ],
+          "negative_patterns": ["biggerbox[\\s_-]*pro", "bigger[\\s_-]*box[\\s_-]*pro", "大盒子[\\s]*pro"]
+        },
+        {
+          "sku_key": "bwh:megabox-pro",
+          "label": "BWH MegaBox Pro",
+          "region": "LAX",
+          "default_renew_price": 49.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "megabox[\\s_-]*pro",
+            "mega[\\s_-]*box[\\s_-]*pro",
+            "megabox",
+            "超大盒子"
+          ],
+          "standalone_patterns": [
+            "megabox[\\s_-]*pro",
+            "mega[\\s_-]*box[\\s_-]*pro",
+            "megabox"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "bwh:minibox",
+          "label": "BWH MiniBox",
+          "region": "LAX",
+          "default_renew_price": 29.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "minibox",
+            "mini[\\s_-]*box",
+            "迷你盒",
+            "小盒子"
+          ],
+          "standalone_patterns": [
+            "minibox"
+          ],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "bwh:the-plan",
+          "label": "BWH The Plan",
+          "region": "MULTI",
+          "default_renew_price": 92.8,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "the[\\s_-]*plan(?:[\\s_-]*v2)?",
+            "限量[\\s]*plan"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "bwh:dc6-cn2-gia-e",
+          "label": "BWH DC6 CN2 GIA-E",
+          "region": "LAX",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "dc6[\\s_-]?(?:cn2)?[\\s_-]?gia(?:[\\s_-]?e)?",
+            "cn2[\\s_-]*gia[\\s_-]*e",
+            "gia-e"
+          ],
+          "standalone_patterns": [
+            "dc6[\\s_-]?cn2[\\s_-]?gia(?:[\\s_-]?e)?",
+            "cn2[\\s_-]*gia[\\s_-]*e"
+          ],
+          "negative_patterns": ["dc9"]
+        },
+        {
+          "sku_key": "bwh:dc9-cn2-gia",
+          "label": "BWH DC9 CN2 GIA",
+          "region": "LAX",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": [
+            "dc9[\\s_-]*(?:cn2)?[\\s_-]*(?:gia|plan)?",
+            "dc9"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": ["dc6"]
+        }
+      ]
+    },
+    {
+      "id": "vmiss",
+      "name": "VMISS",
+      "display_name": "VMISS",
+      "priority": 1,
+      "aliases": ["vmiss"],
+      "skus": [
+        {
+          "sku_key": "vmiss:la-cn2-gia",
+          "label": "VMISS LA.CN2.GIA",
+          "region": "LAX",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "la[.\\s_-]*cn2[.\\s_-]*gia",
+            "us[.\\s_-]*la[.\\s_-]*cn2",
+            "美西[\\s]*cn2(?:[\\s]*gia)?",
+            "洛杉矶[\\s]*cn2"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": ["9929", "cmin2"]
+        },
+        {
+          "sku_key": "vmiss:la-9929",
+          "label": "VMISS LA.9929",
+          "region": "LAX",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "la[.\\s_-]*9929",
+            "us[.\\s_-]*la[.\\s_-]*9929",
+            "美西[\\s]*9929",
+            "洛杉矶[\\s]*9929",
+            "cuii[.\\s_-]*9929",
+            "9929"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vmiss:la-cmin2",
+          "label": "VMISS LA.CMIN2",
+          "region": "LAX",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "la[.\\s_-]*cmin2",
+            "us[.\\s_-]*la[.\\s_-]*cmin2",
+            "美西[\\s]*cmin2",
+            "cmin2"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vmiss:jp-iij",
+          "label": "VMISS JP.IIJ",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "jp[.\\s_-]*iij",
+            "日本[\\s]*iij",
+            "东京[\\s]*iij",
+            "大阪[\\s]*iij"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vmiss:jp-bgp",
+          "label": "VMISS JP.BGP",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "jp[.\\s_-]*bgp",
+            "日本[\\s]*bgp",
+            "东京[\\s]*bgp"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vmiss:hk-intl",
+          "label": "VMISS HK.INTL",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "hk[.\\s_-]*intl",
+            "香港[\\s]*intl",
+            "香港国际"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vmiss:hk-bgp",
+          "label": "VMISS HK.BGP",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "CAD",
+          "default_billing_cycle": "monthly",
+          "patterns": [
+            "hk[.\\s_-]*bgp",
+            "香港[\\s]*bgp"
+          ],
+          "standalone_patterns": [],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "clawcloud",
+      "name": "ClawCloud",
+      "display_name": "ClawCloud（爪云）",
+      "priority": 2,
+      "aliases": ["clawcloud", "claw", "爪云"],
+      "skus": [
+        {
+          "sku_key": "clawcloud:hk-4u",
+          "label": "ClawCloud HK 4刀",
+          "region": "HKG",
+          "default_renew_price": 4.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": ["hk.*(?:4刀|4u|\\$4)", "香港.*(?:4刀|4u|\\$4)", "4刀.*(?:hk|香港)"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "clawcloud:jp-4u",
+          "label": "ClawCloud JP 4刀",
+          "region": "TYO",
+          "default_renew_price": 4.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": ["jp.*(?:4刀|4u|\\$4)", "日本.*(?:4刀|4u|\\$4)", "4刀.*(?:jp|日本)"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "clawcloud:sg-4u",
+          "label": "ClawCloud SG 4刀",
+          "region": "SIN",
+          "default_renew_price": 4.0,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": ["sg.*(?:4刀|4u|\\$4)", "新加坡.*(?:4刀|4u|\\$4)", "4刀.*(?:sg|新加坡)"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "neburst",
+      "name": "Neburst",
+      "display_name": "Neburst（奶爸）",
+      "priority": 2,
+      "aliases": ["neburst", "奶爸", "奶爸云"],
+      "skus": [
+        {
+          "sku_key": "neburst:hk",
+          "label": "Neburst HK",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["hk", "香港"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "neburst:jp",
+          "label": "Neburst JP",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["jp", "日本", "东京"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "greencloud",
+      "name": "GreenCloud",
+      "display_name": "GreenCloud（绿云）",
+      "priority": 2,
+      "aliases": ["greencloud", "绿云", "绿帽云"],
+      "skus": [
+        {
+          "sku_key": "greencloud:jp-2222",
+          "label": "GreenCloud JP 2222",
+          "region": "TYO",
+          "default_renew_price": 22.22,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["2222", "jp[\\s_-]*22", "日本[\\s]*2222"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "greencloud:jp-softbank",
+          "label": "GreenCloud JP SoftBank",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["软银", "softbank", "jp[\\s_-]*sb"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "greencloud:sg-dc2",
+          "label": "GreenCloud SG",
+          "region": "SIN",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["sg", "新加坡"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "wawo",
+      "name": "WAWO",
+      "display_name": "WAWO",
+      "priority": 2,
+      "aliases": ["wawo", "娃窝"],
+      "skus": [
+        {
+          "sku_key": "wawo:hk-ipv6",
+          "label": "WAWO HK",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "CNY",
+          "default_billing_cycle": "yearly",
+          "patterns": ["hk", "香港"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "wawo:tw",
+          "label": "WAWO TW",
+          "region": "TPE",
+          "default_renew_price": null,
+          "default_renew_currency": "CNY",
+          "default_billing_cycle": "yearly",
+          "patterns": ["tw", "台湾"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "racknerd",
+      "name": "RackNerd",
+      "display_name": "RackNerd",
+      "priority": 2,
+      "aliases": ["racknerd", "rn"],
+      "skus": [
+        {
+          "sku_key": "racknerd:dc02",
+          "label": "RackNerd DC02",
+          "region": "LAX",
+          "default_renew_price": 10.98,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["dc02", "dc2", "洛杉矶"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "racknerd:san-jose",
+          "label": "RackNerd San Jose",
+          "region": "SJC",
+          "default_renew_price": 10.98,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "yearly",
+          "patterns": ["圣何塞", "sjc", "san[\\s_-]*jose"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "vps",
+      "name": "V.PS",
+      "display_name": "V.PS",
+      "priority": 2,
+      "aliases": ["v.ps", "xtom"],
+      "skus": [
+        {
+          "sku_key": "vps:mini-pro",
+          "label": "V.PS Mini Pro",
+          "region": "MULTI",
+          "default_renew_price": 29.95,
+          "default_renew_currency": "EUR",
+          "default_billing_cycle": "yearly",
+          "patterns": ["mini[\\s_-]*pro"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vps:sjc",
+          "label": "V.PS SJC",
+          "region": "SJC",
+          "default_renew_price": null,
+          "default_renew_currency": "EUR",
+          "default_billing_cycle": "yearly",
+          "patterns": ["sjc", "圣何塞"],
+          "negative_patterns": []
+        },
+        {
+          "sku_key": "vps:tyo",
+          "label": "V.PS TYO",
+          "region": "TYO",
+          "default_renew_price": null,
+          "default_renew_currency": "EUR",
+          "default_billing_cycle": "yearly",
+          "patterns": ["tyo", "东京", "大阪", "kix"],
+          "negative_patterns": []
+        }
+      ]
+    },
+    {
+      "id": "alice",
+      "name": "Alice",
+      "display_name": "Alice",
+      "priority": 2,
+      "aliases": ["alice", "爱丽丝"],
+      "skus": [
+        {
+          "sku_key": "alice:hk-free",
+          "label": "Alice HK",
+          "region": "HKG",
+          "default_renew_price": null,
+          "default_renew_currency": "USD",
+          "default_billing_cycle": "monthly",
+          "patterns": ["hk", "香港", "epyc"],
+          "negative_patterns": []
+        }
+      ]
+    }
+  ],
+  "non_vps_keywords": [
+    "苹果余额",
+    "apple余额",
+    "礼品卡",
+    "gift card",
+    "itunes",
+    "app store",
+    "1password",
+    "1p家庭",
+    "家庭组",
+    "家庭车",
+    "拼车",
+    "合租",
+    "上车",
+    "车位",
+    "netflix",
+    "奈飞",
+    "spotify",
+    "youtube",
+    "油管会员",
+    "disney+",
+    "chatgpt",
+    "claude pro",
+    "cursor pro",
+    "gemini",
+    "office365",
+    "office 365",
+    "onedrive",
+    "百度网盘",
+    "夸克网盘",
+    "阿里云盘",
+    "emby",
+    "域名",
+    "com域名",
+    "xyz域名",
+    "esim",
+    "手机卡",
+    "实体卡",
+    "流量卡",
+    "保号卡",
+    "giffgaff",
+    "gv号",
+    "google voice",
+    "tg号",
+    "telegram号",
+    "steam",
+    "京东e卡",
+    "京东卡",
+    "话费",
+    "路由器",
+    "软路由",
+    "内存条",
+    "固态硬盘",
+    "显卡",
+    "pt站",
+    "邀请码",
+    "兑换码",
+    "激活码",
+    "edu邮箱",
+    "学术邮箱",
+    "机场",
+    "节点订阅"
+  ]
+}

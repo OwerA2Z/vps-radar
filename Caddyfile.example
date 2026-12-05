@@ -1,0 +1,25 @@
+# 可选反向代理示例（Caddy 自动申请 HTTPS 证书）
+# 将 radar.example.com 替换为你的实际域名后，配合 Caddy 运行即可。
+#
+# 缓存策略说明（重要）：
+# - 请勿在反代层无条件为 /assets/* 覆写 Cache-Control，否则缺失资源的 404 响应也会被长期缓存。
+# - 所有静态资源的 Cache-Control 均由上游 FastAPI 按实际响应状态精确输出：
+#   * 存在的带内容 hash 资源（/assets/* → 200）：public, max-age=31536000, immutable
+#   * 缺失或越界的 /assets/*（404）：不附加长期缓存头
+#   * SPA 入口 HTML（/、/index.html 与回退页 → 200）：no-cache
+
+radar.example.com {
+    encode zstd gzip
+
+    # 基础安全响应头
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        # 若已确认全站启用 HTTPS，可取消下一行注释启用 HSTS：
+        # Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    }
+
+    reverse_proxy 127.0.0.1:8000
+}

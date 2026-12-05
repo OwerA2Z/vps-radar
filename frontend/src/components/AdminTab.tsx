@@ -1,0 +1,1741 @@
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  KeyRound,
+  Lock,
+  LogOut,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Server,
+  Sparkles,
+  Trash2,
+  Wrench,
+  XCircle,
+} from "lucide-react";
+import {
+  ApiError,
+  api,
+  clearAdminToken,
+  formatDateTime,
+  generateOperationId,
+  isAbortError,
+  setAdminToken,
+} from "../api";
+import type {
+  AdminAuthStatus,
+  AdminOpState,
+  AdminSkuConfig,
+  AdminVendorConfig,
+  AISettingsResponse,
+  AITestResponse,
+  OverviewResponse,
+  ReparseResponse,
+} from "../types";
+
+interface AdminTabProps {
+  publicMode: boolean;
+  overview: OverviewResponse | null;
+  syncBusy: boolean;
+  syncPending: boolean;
+  syncTrackUnmatched: boolean;
+  syncPendingNotice: string | null;
+  syncChecking: boolean;
+  onSyncRss: (onError?: (err: unknown, fallback: string) => void) => Promise<void>;
+  onCheckSyncStatus: (onError?: (err: unknown, fallback: string) => void) => Promise<void>;
+  onClearSyncPending: () => void;
+  onSyncOpStateObserved: (op: AdminOpState) => void;
+  onDataChanged: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+interface EditableSku {
+  sku_key: string;
+  label: string;
+  region: string;
+  default_renew_price: string;
+  default_renew_currency: string;
+  default_billing_cycle: string;
+  patternsText: string;
+  standalonePatternsText: string;
+  negativePatternsText: string;
+}
+
+interface EditableVendor {
+  vendor_id: string;
+  name: string;
+  display_name: string;
+  priority: number;
+  enabled: boolean;
+  aliasesText: string;
+  skus: EditableSku[];
+}
+
+function splitLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function splitAliases(raw: string): string[] {
+  return raw
+    .split(/[\r\n,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function vendorToEditable(v: AdminVendorConfig): EditableVendor {
+  return {
+    vendor_id: v.vendor_id,
+    name: v.name,
+    display_name: v.display_name || v.name,
+    priority: v.priority,
+    enabled: v.enabled,
+    aliasesText: (v.aliases || []).join(", "),
+    skus: (v.skus || []).map((s) => ({
+      sku_key: s.sku_key,
+      label: s.label,
+      region: s.region || "",
+      default_renew_price:
+        s.default_renew_price !== null && s.default_renew_price !== undefined
+          ? String(s.default_renew_price)
+          : "",
+      default_renew_currency: s.default_renew_currency || "",
+      default_billing_cycle: s.default_billing_cycle || "",
+      patternsText: (s.patterns || []).join("\n"),
+      standalonePatternsText: (s.standalone_patterns || []).join("\n"),
+      negativePatternsText: (s.negative_patterns || []).join("\n"),
+    })),
+  };
+}
+
+function editableToSkus(skus: EditableSku[]): AdminSkuConfig[] {
+  return skus.map((s) => {
+    const rpTrim = s.default_renew_price.trim();
+    const renewPrice = rpTrim !== "" ? Number(rpTrim) : null;
+    return {
+      sku_key: s.sku_key.trim(),
+      label: s.label.trim(),
+      region: s.region.trim(),
+      default_renew_price:
+        renewPrice !== null && Number.isFinite(renewPrice) ? renewPrice : null,
+      default_renew_currency: s.default_renew_currency.trim() || null,
+      default_billing_cycle: s.default_billing_cycle.trim() || null,
+      patterns: splitLines(s.patternsText),
+      standalone_patterns: splitLines(s.standalonePatternsText),
+      negative_patterns: splitLines(s.negativePatternsText),
+    };
+  });
+}
+
+function emptyVendorDraft(): EditableVendor {
+  return {
+    vendor_id: "",
+    name: "",
+    display_name: "",
+    priority: 2,
+    enabled: true,
+    aliasesText: "",
+    skus: [],
+  };
+}
+
+export function AdminTab({
+  publicMode,
+  overview,
+  syncBusy,
+  syncPending,
+  syncTrackUnmatched,
+  syncPendingNotice,
+  syncChecking,
+  onSyncRss,
+  onCheckSyncStatus,
+  onClearSyncPending,
+  onSyncOpStateObserved,
+  onDataChanged,
+  onNotify,
+}: AdminTabProps) {
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState("");
+  const [tokenInput, setTokenInput] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState("");
+
+  // AI 配置状态
+  const [aiSettings, setAiSettings] = useState<AISettingsResponse | null>(null);
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [aiBaseUrl, setAiBaseUrl] = useState("");
+  const [aiApiKeyInput, setAiApiKeyInput] = useState("");
+  const [aiClearKey, setAiClearKey] = useState(false);
+  const [aiModel, setAiModel] = useState("");
+  const [aiTimeout, setAiTimeout] = useState("15");
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
+
+  // 厂家词典状态
+  const [vendors, setVendors] = useState<AdminVendorConfig[]>([]);
+  const [vendorSearch, setVendorSearch] = useState("");
+  const [selectedVendorId, setSelectedVendorId] = useState<string | null>(null);
+  const [isCreatingVendor, setIsCreatingVendor] = useState(false);
+  const [draft, setDraft] = useState<EditableVendor>(emptyVendorDraft());
+  const [vendorSaving, setVendorSaving] = useState(false);
+  const [togglingVendorId, setTogglingVendorId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [resetMenuOpen, setResetMenuOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+
+  // 运维操作状态
+  const [reparseBusy, setReparseBusy] = useState(false);
+  const [reparsePending, setReparsePending] = useState(false);
+  const [reparsePendingOpId, setReparsePendingOpId] = useState<string | null>(null);
+  const [reparseTrackUnmatched, setReparseTrackUnmatched] = useState(false);
+  const [reparsePendingNotice, setReparsePendingNotice] = useState<string | null>(null);
+  const [reparseChecking, setReparseChecking] = useState(false);
+  const [reparseAllowLlm, setReparseAllowLlm] = useState(false);
+  const [lastReparse, setLastReparse] = useState<ReparseResponse | null>(null);
+  const [demoBusy, setDemoBusy] = useState(false);
+
+  const reparsePendingOpIdRef = useRef<string | null>(reparsePendingOpId);
+  reparsePendingOpIdRef.current = reparsePendingOpId;
+
+  const handleAuthError = useCallback(
+    (err: unknown, fallback: string) => {
+      if (err instanceof ApiError && err.status === 401) {
+        clearAdminToken();
+        setAuthStatus((prev) =>
+          prev ? { ...prev, authenticated: false } : prev
+        );
+        onNotify("管理员令牌无效或已过期，请重新登录", true);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 403) {
+        onNotify(err.message || "管理接口权限受限，正在重新校验服务端状态", true);
+        void api
+          .getAdminAuthStatus()
+          .then((status) => {
+            if (!status.authenticated || !status.admin_token_configured) {
+              clearAdminToken();
+            }
+            setAuthStatus(status);
+          })
+          .catch(() => {
+            clearAdminToken();
+            setAuthStatus((prev) =>
+              prev ? { ...prev, authenticated: false } : prev
+            );
+          });
+        return;
+      }
+      onNotify(err instanceof Error ? err.message : fallback, true);
+    },
+    [onNotify]
+  );
+
+  const applyAiSettings = useCallback((cfg: AISettingsResponse) => {
+    setAiSettings(cfg);
+    setAiEnabled(cfg.enabled);
+    setAiBaseUrl(cfg.base_url);
+    setAiModel(cfg.model);
+    setAiTimeout(String(cfg.timeout_seconds));
+    setAiApiKeyInput("");
+    setAiClearKey(false);
+  }, []);
+
+  const loadAdminData = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const [aiRes, vendorsRes, opsRes] = await Promise.all([
+        api.getAISettings(signal),
+        api.getAdminVendors(signal),
+        api.getAdminOpsStatus({ signal }),
+      ]);
+      if (signal?.aborted) return;
+      applyAiSettings(aiRes);
+      setVendors(vendorsRes.vendors);
+      setSelectedVendorId((cur) => {
+        if (cur && vendorsRes.vendors.some((v) => v.vendor_id === cur)) {
+          return cur;
+        }
+        return vendorsRes.vendors[0]?.vendor_id ?? null;
+      });
+      onSyncOpStateObserved(opsRes.sync);
+      if (!reparsePendingOpIdRef.current) {
+        if (opsRes.reparse.running) {
+          setReparsePending(true);
+          setReparseTrackUnmatched(false);
+          setReparsePendingNotice(
+            "服务端已有历史重解析任务正在后台执行中，结果待确认。请勿重复提交，点击「刷新状态」查看最新进度。"
+          );
+        } else {
+          setReparsePending(false);
+          setReparseTrackUnmatched(false);
+          setReparsePendingNotice(null);
+        }
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      handleAuthError(err, "加载管理后台数据失败");
+    }
+  }, [applyAiSettings, handleAuthError, onSyncOpStateObserved]);
+
+  const checkAuth = useCallback(async (signal?: AbortSignal) => {
+    setAuthLoading(true);
+    setAuthError("");
+    try {
+      const status = await api.getAdminAuthStatus(signal);
+      if (signal?.aborted) return;
+      if (!status.authenticated || !status.admin_token_configured) {
+        clearAdminToken();
+      }
+      setAuthStatus(status);
+      if (status.authenticated) {
+        await loadAdminData(signal);
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      const msg = err instanceof Error ? err.message : "检查管理权限状态失败";
+      setAuthStatus(null);
+      setAuthError(msg);
+      onNotify(msg, true);
+    } finally {
+      if (!signal?.aborted) {
+        setAuthLoading(false);
+      }
+    }
+  }, [loadAdminData, onNotify]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void checkAuth(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [checkAuth]);
+
+  // 同步当前选中厂家到编辑草稿
+  useEffect(() => {
+    if (isCreatingVendor) return;
+    if (!selectedVendorId) {
+      setDraft(emptyVendorDraft());
+      return;
+    }
+    const found = vendors.find((v) => v.vendor_id === selectedVendorId);
+    if (found) {
+      setDraft(vendorToEditable(found));
+    }
+  }, [selectedVendorId, vendors, isCreatingVendor]);
+
+  const filteredVendors = useMemo(() => {
+    const q = vendorSearch.trim().toLowerCase();
+    if (!q) return vendors;
+    return vendors.filter(
+      (v) =>
+        v.vendor_id.toLowerCase().includes(q) ||
+        v.name.toLowerCase().includes(q) ||
+        (v.display_name || "").toLowerCase().includes(q) ||
+        v.aliases.some((a) => a.toLowerCase().includes(q))
+    );
+  }, [vendors, vendorSearch]);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = tokenInput.trim();
+    if (!cleaned) {
+      setLoginError("请输入管理员令牌");
+      return;
+    }
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      await api.verifyAdminToken(cleaned);
+      setAdminToken(cleaned);
+      setTokenInput("");
+      const status = await api.getAdminAuthStatus();
+      setAuthStatus(status);
+      await loadAdminData();
+      onNotify("管理员登录成功");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "令牌验证失败");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = () => {
+    clearAdminToken();
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    setAiTestResult(null);
+    onNotify("已退出管理员登录");
+  };
+
+  // ==================== AI 配置操作 ====================
+
+  const handleSaveAi = async (e: FormEvent) => {
+    e.preventDefault();
+    const timeoutNum = Number(aiTimeout);
+    if (!Number.isFinite(timeoutNum) || timeoutNum < 3 || timeoutNum > 60) {
+      onNotify("超时时间需为 3~60 之间的数字", true);
+      return;
+    }
+    setAiSaving(true);
+    try {
+      const updated = await api.updateAISettings({
+        enabled: aiEnabled,
+        base_url: aiBaseUrl.trim(),
+        api_key: aiApiKeyInput.trim() ? aiApiKeyInput.trim() : null,
+        clear_api_key: aiClearKey,
+        model: aiModel.trim(),
+        timeout_seconds: timeoutNum,
+      });
+      applyAiSettings(updated);
+      onNotify("AI API 配置已保存并实时生效");
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "保存 AI 配置失败");
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleTestAi = async () => {
+    const timeoutNum = Number(aiTimeout);
+    setAiTesting(true);
+    setAiTestResult(null);
+    try {
+      const res = await api.testAISettings({
+        base_url: aiBaseUrl.trim() || undefined,
+        api_key: aiApiKeyInput.trim() || undefined,
+        model: aiModel.trim() || undefined,
+        timeout_seconds: Number.isFinite(timeoutNum) ? timeoutNum : undefined,
+      });
+      setAiTestResult(res);
+    } catch (err) {
+      handleAuthError(err, "AI 连通性测试失败");
+    } finally {
+      setAiTesting(false);
+    }
+  };
+
+  // ==================== 厂家词典操作 ====================
+
+  const handleStartCreateVendor = () => {
+    setIsCreatingVendor(true);
+    setConfirmDeleteId(null);
+    setDraft(emptyVendorDraft());
+  };
+
+  const handleSelectVendor = (vendorId: string) => {
+    setIsCreatingVendor(false);
+    setConfirmDeleteId(null);
+    setSelectedVendorId(vendorId);
+  };
+
+  const handleQuickToggleVendor = async (v: AdminVendorConfig) => {
+    setTogglingVendorId(v.vendor_id);
+    try {
+      const res = await api.updateAdminVendor(v.vendor_id, {
+        name: v.name,
+        display_name: v.display_name,
+        priority: v.priority,
+        enabled: !v.enabled,
+        aliases: v.aliases,
+        skus: v.skus,
+      });
+      setVendors((prev) =>
+        prev.map((item) =>
+          item.vendor_id === v.vendor_id ? res.vendor : item
+        )
+      );
+      onNotify(
+        `已${res.vendor.enabled ? "启用" : "停用"}厂家 ${res.vendor.name}`
+      );
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "切换厂家状态失败");
+    } finally {
+      setTogglingVendorId(null);
+    }
+  };
+
+  const handleAddSkuRow = () => {
+    const prefix = draft.vendor_id.trim() || "vendor";
+    setDraft((prev) => ({
+      ...prev,
+      skus: [
+        ...prev.skus,
+        {
+          sku_key: `${prefix}:`,
+          label: "",
+          region: "",
+          default_renew_price: "",
+          default_renew_currency: "USD",
+          default_billing_cycle: "yearly",
+          patternsText: "",
+          standalonePatternsText: "",
+          negativePatternsText: "",
+        },
+      ],
+    }));
+  };
+
+  const handleUpdateSkuField = (
+    idx: number,
+    field: keyof EditableSku,
+    value: string
+  ) => {
+    setDraft((prev) => ({
+      ...prev,
+      skus: prev.skus.map((s, i) => (i === idx ? { ...s, [field]: value } : s)),
+    }));
+  };
+
+  const handleRemoveSkuRow = (idx: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      skus: prev.skus.filter((_, i) => i !== idx),
+    }));
+  };
+
+  const handleSaveVendor = async (e: FormEvent) => {
+    e.preventDefault();
+    const vid = draft.vendor_id.trim();
+    const name = draft.name.trim();
+    if (!vid || !name) {
+      onNotify("厂家 ID 与厂家名称不能为空", true);
+      return;
+    }
+
+    const aliases = splitAliases(draft.aliasesText);
+    const skus = editableToSkus(draft.skus);
+
+    setVendorSaving(true);
+    try {
+      if (isCreatingVendor) {
+        const res = await api.createAdminVendor({
+          vendor_id: vid,
+          name,
+          display_name: draft.display_name.trim() || name,
+          priority: draft.priority,
+          enabled: draft.enabled,
+          aliases,
+          skus,
+        });
+        const listRes = await api.getAdminVendors();
+        setVendors(listRes.vendors);
+        setIsCreatingVendor(false);
+        setSelectedVendorId(res.vendor.vendor_id);
+        onNotify(`已新增厂家「${res.vendor.name}」，可点击「执行历史重解析」回刷历史帖子`);
+      } else {
+        const res = await api.updateAdminVendor(vid, {
+          name,
+          display_name: draft.display_name.trim() || name,
+          priority: draft.priority,
+          enabled: draft.enabled,
+          aliases,
+          skus,
+        });
+        const listRes = await api.getAdminVendors();
+        setVendors(listRes.vendors);
+        setSelectedVendorId(res.vendor.vendor_id);
+        onNotify(`已保存厂家「${res.vendor.name}」配置（含 ${res.vendor.skus.length} 个机型）`);
+      }
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "保存厂家配置失败");
+    } finally {
+      setVendorSaving(false);
+    }
+  };
+
+  const handleDeleteVendor = async (vendorId: string) => {
+    setVendorSaving(true);
+    try {
+      await api.deleteAdminVendor(vendorId);
+      const listRes = await api.getAdminVendors();
+      setVendors(listRes.vendors);
+      setConfirmDeleteId(null);
+      setIsCreatingVendor(false);
+      setSelectedVendorId(listRes.vendors[0]?.vendor_id ?? null);
+      onNotify(`已删除厂家 ${vendorId}`);
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "删除厂家失败");
+    } finally {
+      setVendorSaving(false);
+    }
+  };
+
+  const handleResetDefaults = async (mode: "merge" | "replace") => {
+    setResetBusy(true);
+    try {
+      const res = await api.resetAdminVendors(mode);
+      setVendors(res.vendors);
+      setResetMenuOpen(false);
+      setIsCreatingVendor(false);
+      if (res.vendors.length > 0) {
+        setSelectedVendorId(res.vendors[0].vendor_id);
+      }
+      onNotify(
+        mode === "merge"
+          ? `已补充缺失的默认厂家（新增 ${res.affected} 家）`
+          : `已全量重置为系统默认词典（共 ${res.vendors.length} 家）`
+      );
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "恢复默认词典失败");
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  // ==================== 运维操作 ====================
+
+  const handleSyncRss = () => {
+    void onSyncRss(handleAuthError);
+  };
+
+  const handleCheckSyncStatus = () => {
+    void onCheckSyncStatus(handleAuthError);
+  };
+
+  const handleClearReparsePending = () => {
+    setReparsePending(false);
+    setReparsePendingOpId(null);
+    setReparseTrackUnmatched(false);
+    setReparsePendingNotice(null);
+    onDataChanged();
+  };
+
+  const handleReparse = async () => {
+    if (reparseBusy || reparsePending) return;
+    const opId = generateOperationId("reparse");
+    setReparseBusy(true);
+    setReparsePendingNotice(null);
+    setReparseTrackUnmatched(false);
+    try {
+      const res = await api.reparsePosts(reparseAllowLlm, 0, opId);
+      setReparsePending(false);
+      setReparsePendingOpId(null);
+      setReparseTrackUnmatched(false);
+      setLastReparse(res);
+      if (res.lease_lost) {
+        onNotify("历史重解析任务租约已失效，已跳过陈旧写回，请重新点击执行重解析。", true);
+      } else if (res.stale_catalog) {
+        onNotify("重解析期间厂家词典发生变更，已自动跳过陈旧写回，请重新点击执行重解析。", true);
+      } else {
+        onNotify(
+          `历史真实帖子重解析完成：处理 ${res.applied}/${res.total} 帖，有效交易 ${res.parsed_trades} 条，闭环 ${res.flip_pairs} 组。`
+        );
+      }
+      onDataChanged();
+    } catch (err) {
+      if (err instanceof ApiError && (err.isTimeout || err.status === 409)) {
+        setReparsePending(true);
+        setReparseTrackUnmatched(false);
+        if (err.isTimeout) {
+          setReparsePendingOpId(opId);
+        } else {
+          setReparsePendingOpId(null);
+        }
+        setReparsePendingNotice(
+          err.status === 409
+            ? "服务端已有历史重解析任务正在后台执行中，请勿重复提交，点击「刷新状态」核对最新进度。"
+            : "历史重解析请求等待超时，后台任务可能仍在执行中，结果待确认。请勿重复提交，点击「刷新状态」核对本次提交的精确状态。"
+        );
+        onNotify(
+          err.status === 409
+            ? "已有历史重解析任务在后台执行中，请勿重复提交"
+            : "历史重解析仍在后台执行，结果待确认，请勿重复提交"
+        );
+        return;
+      }
+      handleAuthError(err, "历史重解析失败");
+    } finally {
+      setReparseBusy(false);
+    }
+  };
+
+  const handleCheckReparseStatus = async () => {
+    if (reparseChecking) return;
+    setReparseChecking(true);
+    try {
+      const targetOpId = reparsePendingOpIdRef.current;
+      const ops = await api.getAdminOpsStatus({ reparseOpId: targetOpId });
+      onSyncOpStateObserved(ops.sync);
+      const op = ops.reparse;
+
+      if (targetOpId) {
+        const tracked = op.tracked;
+        if (tracked && tracked.found) {
+          if (tracked.running) {
+            setReparsePending(true);
+            setReparseTrackUnmatched(false);
+            setReparsePendingNotice(
+              "本次历史重解析任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+            );
+            onNotify("本次历史重解析仍在后台执行中，请稍候再次刷新");
+          } else {
+            setReparsePending(false);
+            setReparsePendingOpId(null);
+            setReparseTrackUnmatched(false);
+            setReparsePendingNotice(null);
+            if (tracked.result && typeof tracked.result.total === "number") {
+              setLastReparse(tracked.result as unknown as ReparseResponse);
+            }
+            if (tracked.status === "ok") {
+              onNotify(tracked.message || "本次历史重解析已完成");
+            } else {
+              onNotify(tracked.message || "本次历史重解析执行失败", true);
+            }
+            onDataChanged();
+          }
+        } else {
+          setReparsePending(true);
+          setReparseTrackUnmatched(true);
+          const unmatchedMsg =
+            "未查到该次提交的终态记录，请核对最新同步时间后决定是否重新发起。";
+          setReparsePendingNotice(unmatchedMsg);
+          onNotify(unmatchedMsg, true);
+          onDataChanged();
+        }
+        return;
+      }
+
+      if (op.running) {
+        setReparsePending(true);
+        setReparseTrackUnmatched(false);
+        setReparsePendingNotice(
+          "历史重解析任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+        );
+        onNotify("历史重解析仍在后台执行中，请稍候再次刷新");
+      } else {
+        setReparsePending(false);
+        setReparseTrackUnmatched(false);
+        setReparsePendingNotice(null);
+        if (op.result && typeof op.result.total === "number") {
+          setLastReparse(op.result as unknown as ReparseResponse);
+        }
+        if (op.status === "ok") {
+          onNotify(op.message || "历史重解析已完成");
+        } else if (op.status === "error") {
+          onNotify(op.message || "最近一次历史重解析失败", true);
+        } else {
+          onNotify("当前无进行中的历史重解析任务");
+        }
+        onDataChanged();
+      }
+    } catch (err) {
+      handleAuthError(err, "查询历史重解析状态失败");
+    } finally {
+      setReparseChecking(false);
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const res = await api.loadDemo();
+      onNotify(
+        `已导入演示数据：${res.fetched} 帖 / ${res.parsed_trades} 条交易 / ${res.flip_pairs} 组低收高出记录。`
+      );
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "导入演示数据失败");
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const handleClearDemo = async () => {
+    setDemoBusy(true);
+    try {
+      const res = await api.clearDemo();
+      onNotify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实数据未受影响。`);
+      onDataChanged();
+    } catch (err) {
+      handleAuthError(err, "清空演示数据失败");
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  // ==================== 渲染鉴权门禁 ====================
+
+  if (authLoading) {
+    return (
+      <div className="panel">
+        <div className="empty-state">正在检查管理后台权限状态...</div>
+      </div>
+    );
+  }
+
+  if (authError || !authStatus) {
+    return (
+      <div className="admin-auth-wrap">
+        <div className="panel admin-auth-card">
+          <div className="admin-auth-icon warn">
+            <XCircle size={24} />
+          </div>
+          <h2 className="admin-auth-title">无法获取管理后台权限状态</h2>
+          <p className="admin-auth-desc">
+            {authError || "服务端状态探针暂不可达，请确认后端 API 正常运行后重试。"}
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary admin-auth-submit"
+            onClick={() => void checkAuth()}
+          >
+            <RefreshCw size={14} />
+            重试检查权限
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus.authenticated) {
+    if (!authStatus.admin_token_configured) {
+      return (
+        <div className="admin-auth-wrap">
+          <div className="panel admin-auth-card">
+            <div className="admin-auth-icon warn">
+              <Lock size={24} />
+            </div>
+            <h2 className="admin-auth-title">管理后台未启用（公开模式）</h2>
+            <p className="admin-auth-desc">
+              当前实例运行在公开模式（<code>PUBLIC_MODE=1</code>），但服务端尚未配置{" "}
+              <code>ADMIN_TOKEN</code>，因此已自动锁定全部管理接口。
+            </p>
+            <div className="admin-code-box mono">
+              <div># 在 .env 或 Docker 环境变量中配置高强度口令：</div>
+              <div>ADMIN_TOKEN=your-strong-random-token</div>
+              <div># 重启 Web 服务后刷新本页即可使用令牌登录</div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="admin-auth-wrap">
+        <form className="panel admin-auth-card" onSubmit={handleLogin}>
+          <div className="admin-auth-icon">
+            <KeyRound size={24} />
+          </div>
+          <h2 className="admin-auth-title">管理员登录</h2>
+          <p className="admin-auth-desc">
+            当前服务端已配置 <code>ADMIN_TOKEN</code>，修改 AI API 配置、厂家词典与触发运维操作需要验证管理员口令。令牌仅保存在当前标签页会话（sessionStorage）中。
+          </p>
+          <div className="admin-field">
+            <label htmlFor="admin-token-input">管理员令牌（ADMIN_TOKEN）</label>
+            <input
+              id="admin-token-input"
+              type="password"
+              className="text-input"
+              placeholder="请输入管理员口令..."
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              autoComplete="current-password"
+            />
+          </div>
+          {loginError && <div className="admin-inline-error">{loginError}</div>}
+          <button
+            type="submit"
+            className="btn btn-primary admin-auth-submit"
+            disabled={loginBusy}
+          >
+            <KeyRound size={14} />
+            {loginBusy ? "验证中..." : "验证并进入管理后台"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  // ==================== 管理后台主界面 ====================
+
+  const effectivePublic = Boolean(authStatus.public_mode ?? publicMode);
+  const tokenProtected = Boolean(authStatus.admin_token_configured);
+  const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
+  const parsedAliasesPreview = splitAliases(draft.aliasesText);
+  const aiSourceError = aiSettings?.source === "error";
+  const sourceLabel =
+    aiSettings?.source === "db"
+      ? "数据库配置"
+      : aiSettings?.source === "env"
+        ? "环境变量回退"
+        : aiSettings?.source === "error"
+          ? "读取异常（已安全降级禁用）"
+          : "未配置";
+
+  return (
+    <div className="admin-page">
+      {/* 顶部模式状态栏 */}
+      <div className="admin-banner">
+        <div className="admin-banner-left">
+          <span className={`badge ${effectivePublic || tokenProtected ? "badge-info" : "badge-low"}`}>
+            {effectivePublic
+              ? "公开模式 · 管理员已认证"
+              : tokenProtected
+                ? "本地模式 · 管理员令牌已认证"
+                : "本地模式 · 免登录直通"}
+          </span>
+          <span className="admin-banner-hint">
+            配置修改持久化至数据库，Web 与独立 Worker 进程无需重启即可实时同步生效。
+          </span>
+        </div>
+        {tokenProtected && (
+          <button className="btn btn-danger btn-sm" onClick={handleLogout}>
+            <LogOut size={13} />
+            退出登录
+          </button>
+        )}
+      </div>
+
+      {/* 分区 1 & 分区 3：AI 配置 + 数据采集与运维 */}
+      <div className="admin-grid-top">
+        {/* 分区 1：AI API 配置 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Sparkles size={16} color="var(--accent-cyan)" />
+              AI API 配置
+            </div>
+            <div className="tag-row">
+              <span
+                className={`badge ${
+                  aiSourceError
+                    ? "badge-high"
+                    : aiSettings?.enabled
+                      ? "badge-low"
+                      : "badge-neutral"
+                }`}
+              >
+                {aiSourceError ? "故障降级" : aiSettings?.enabled ? "已生效" : "已停用"}
+              </span>
+              <span className={`badge ${aiSourceError ? "badge-high" : "badge-info"}`}>
+                来源：{sourceLabel}
+              </span>
+            </div>
+          </div>
+
+          {aiSourceError && (
+            <div className="admin-inline-error" style={{ marginBottom: 12 }}>
+              读取数据库中的 AI 配置时发生异常或内容损坏，系统已自动安全降级为纯规则模式（已禁用 AI 调用）。请检查服务端日志或重新保存一份有效配置覆盖。
+            </div>
+          )}
+
+          <form className="admin-form" onSubmit={handleSaveAi}>
+            <div className="admin-toggle-row">
+              <div>
+                <div className="admin-toggle-label">启用 AI 辅助解析</div>
+                <div className="admin-field-hint">
+                  关闭后即使环境变量存在 LLM_API_KEY 也会强制使用纯规则模式。
+                </div>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={aiEnabled}
+                  onChange={(e) => setAiEnabled(e.target.checked)}
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+
+            <div className="admin-field">
+              <label htmlFor="ai-base-url">API Base URL（OpenAI 兼容接口）</label>
+              <input
+                id="ai-base-url"
+                type="text"
+                className="text-input mono"
+                placeholder="https://api.openai.com/v1"
+                value={aiBaseUrl}
+                onChange={(e) => setAiBaseUrl(e.target.value)}
+              />
+            </div>
+
+            <div className="admin-field">
+              <label htmlFor="ai-api-key">API Key</label>
+              <input
+                id="ai-api-key"
+                type="password"
+                className="text-input mono"
+                placeholder={
+                  aiSettings?.has_api_key
+                    ? `当前已配置：${aiSettings.api_key_masked}（留空则保持不变）`
+                    : "输入新的 API Key（如 sk-...）"
+                }
+                value={aiApiKeyInput}
+                onChange={(e) => {
+                  setAiApiKeyInput(e.target.value);
+                  if (e.target.value.trim()) setAiClearKey(false);
+                }}
+                autoComplete="new-password"
+              />
+              {aiSettings?.has_api_key && (
+                <label className="admin-checkbox-line">
+                  <input
+                    type="checkbox"
+                    checked={aiClearKey}
+                    onChange={(e) => {
+                      setAiClearKey(e.target.checked);
+                      if (e.target.checked) setAiApiKeyInput("");
+                    }}
+                  />
+                  <span>保存时清空数据库中已保存的 API Key</span>
+                </label>
+              )}
+            </div>
+
+            <div className="admin-form-grid-2">
+              <div className="admin-field">
+                <label htmlFor="ai-model">Model 名称</label>
+                <input
+                  id="ai-model"
+                  type="text"
+                  className="text-input mono"
+                  placeholder="gpt-4o-mini / deepseek-chat"
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                />
+              </div>
+              <div className="admin-field">
+                <label htmlFor="ai-timeout">请求超时（3~60 秒）</label>
+                <input
+                  id="ai-timeout"
+                  type="number"
+                  min={3}
+                  max={60}
+                  step={1}
+                  className="text-input mono"
+                  value={aiTimeout}
+                  onChange={(e) => setAiTimeout(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {aiTestResult && (
+              <div
+                className={`test-result-box ${aiTestResult.ok ? "ok" : "error"}`}
+              >
+                {aiTestResult.ok ? (
+                  <CheckCircle2 size={15} />
+                ) : (
+                  <XCircle size={15} />
+                )}
+                <div className="test-result-body">
+                  <div>
+                    <strong>{aiTestResult.ok ? "连通成功" : "连通失败"}</strong>
+                    {aiTestResult.latency_ms > 0 && (
+                      <span className="mono"> · {aiTestResult.latency_ms} ms</span>
+                    )}
+                    {aiTestResult.model && (
+                      <span className="mono"> · {aiTestResult.model}</span>
+                    )}
+                  </div>
+                  <div className="test-result-msg">{aiTestResult.message}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="admin-actions-row">
+              <button
+                type="button"
+                className="btn"
+                onClick={handleTestAi}
+                disabled={aiTesting || aiSaving}
+              >
+                <RefreshCw size={13} className={aiTesting ? "spin" : ""} />
+                {aiTesting ? "测试中..." : "测试连通性"}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={aiSaving || aiTesting}
+              >
+                <Save size={13} />
+                {aiSaving ? "保存中..." : "保存 AI 配置"}
+              </button>
+            </div>
+            {aiSettings?.updated_at && (
+              <div className="admin-meta-foot mono">
+                最近更新：{formatDateTime(aiSettings.updated_at)}
+              </div>
+            )}
+          </form>
+        </section>
+
+        {/* 分区 3：数据采集与维护操作 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Wrench size={16} color="var(--accent-emerald)" />
+              数据采集与维护操作
+            </div>
+            <span className="badge badge-neutral mono">
+              真实 {overview?.stats.real_posts ?? 0} 帖 · 演示{" "}
+              {overview?.stats.demo_posts ?? 0} 帖
+            </span>
+          </div>
+
+          <div className="admin-ops-list">
+            {/* RSS 立即同步 */}
+            <div className="admin-op-card">
+              <div className="admin-op-head">
+                <div>
+                  <div className="admin-op-title">手动触发 RSS 采集</div>
+                  <div className="admin-field-hint">
+                    立即拉取 NodeSeek 官方公开 RSS 并按当前最新词典与 AI 配置增量解析入库。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleSyncRss}
+                  disabled={syncBusy || syncPending}
+                >
+                  <RefreshCw size={13} className={syncBusy ? "spin" : ""} />
+                  {syncBusy ? "同步中..." : syncPending ? "同步待确认" : "立即同步 RSS"}
+                </button>
+              </div>
+              {overview?.sync_meta?.last_sync_at && (
+                <div className="admin-meta-foot mono">
+                  上次同步：{formatDateTime(overview.sync_meta.last_sync_at)} · 状态：
+                  {overview.sync_meta.status}
+                </div>
+              )}
+              {(syncPending || syncPendingNotice) && (
+                <div className="test-result-box warn">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div className="test-result-body">
+                    <div>
+                      <strong>后台仍在执行，结果待确认</strong>
+                    </div>
+                    <div className="test-result-msg">
+                      {syncPendingNotice || "RSS 同步任务状态待确认，请点击刷新状态核对服务端结果。"}
+                    </div>
+                    <div className="tag-row" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={syncChecking}
+                        onClick={handleCheckSyncStatus}
+                      >
+                        <RefreshCw size={12} className={syncChecking ? "spin" : ""} />
+                        {syncChecking ? "查询中..." : "刷新状态"}
+                      </button>
+                      {syncTrackUnmatched && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={onClearSyncPending}
+                        >
+                          清除待确认状态
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 历史帖子重解析 */}
+            <div className="admin-op-card">
+              <div className="admin-op-head">
+                <div>
+                  <div className="admin-op-title">重解析历史真实帖子</div>
+                  <div className="admin-field-hint">
+                    仅作用于真实交易帖子（不含演示数据）。新增或修改厂家/SKU 规则后，可立即回刷历史原帖并重算行情中位数、闭环配对与预警。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleReparse()}
+                  disabled={reparseBusy || reparsePending}
+                >
+                  <RotateCcw size={13} className={reparseBusy ? "spin" : ""} />
+                  {reparseBusy ? "重解析中..." : reparsePending ? "重解析待确认" : "执行重解析"}
+                </button>
+              </div>
+              <label className="admin-checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={reparseAllowLlm}
+                  onChange={(e) => setReparseAllowLlm(e.target.checked)}
+                />
+                <span>重解析时允许调用 AI 提纯（默认关闭，仅使用本地规则高速回刷）</span>
+              </label>
+              {(reparsePending || reparsePendingNotice) && (
+                <div className="test-result-box warn">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div className="test-result-body">
+                    <div>
+                      <strong>后台仍在执行，结果待确认</strong>
+                    </div>
+                    <div className="test-result-msg">
+                      {reparsePendingNotice || "历史重解析任务状态待确认，请点击刷新状态核对服务端结果。"}
+                    </div>
+                    <div className="tag-row" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={reparseChecking}
+                        onClick={() => void handleCheckReparseStatus()}
+                      >
+                        <RefreshCw size={12} className={reparseChecking ? "spin" : ""} />
+                        {reparseChecking ? "查询中..." : "刷新状态"}
+                      </button>
+                      {reparseTrackUnmatched && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={handleClearReparsePending}
+                        >
+                          清除待确认状态
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {lastReparse && (
+                <div className="test-result-box ok">
+                  <CheckCircle2 size={15} />
+                  <div className="test-result-body mono">
+                    扫描 {lastReparse.total} 帖 · 应用 {lastReparse.applied} 帖 · 交易{" "}
+                    {lastReparse.parsed_trades} 条 · 清理 {lastReparse.removed_trades} 条 · 闭环{" "}
+                    {lastReparse.flip_pairs} 组 · 预警 {lastReparse.alerts} 条
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 本地模式演示数据管理 */}
+            {!effectivePublic && (
+              <div className="admin-op-card">
+                <div className="admin-op-head">
+                  <div>
+                    <div className="admin-op-title">演示数据管理（本地模式）</div>
+                    <div className="admin-field-hint">
+                      演示数据与真实 RSS 数据完全隔离存储，可随时导入或一键清理。
+                    </div>
+                  </div>
+                  <div className="tag-row">
+                    {!hasDemo ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={handleLoadDemo}
+                        disabled={demoBusy}
+                      >
+                        <Database size={13} />
+                        导入演示数据
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={handleClearDemo}
+                        disabled={demoBusy}
+                      >
+                        <Trash2 size={13} />
+                        清空演示数据
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* 分区 2：监听的 VPS 厂家与机型词典 */}
+      <section className="panel">
+        <div className="panel-header">
+          <div className="panel-title">
+            <Server size={16} color="var(--accent-violet)" />
+            监听的 VPS 厂家与机型词典
+            <span className="badge badge-neutral mono">共 {vendors.length} 家</span>
+          </div>
+          <div className="filter-row">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={handleStartCreateVendor}
+            >
+              <Plus size={13} />
+              新增厂家
+            </button>
+            <div className="admin-reset-wrap">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setResetMenuOpen((o) => !o)}
+                disabled={resetBusy}
+              >
+                <RotateCcw size={13} />
+                恢复默认词典
+              </button>
+              {resetMenuOpen && (
+                <div className="admin-reset-popover">
+                  <div className="admin-reset-title">选择恢复模式</div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={resetBusy}
+                    onClick={() => void handleResetDefaults("merge")}
+                  >
+                    补充缺失默认厂家（保留自定义）
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    disabled={resetBusy}
+                    onClick={() => void handleResetDefaults("replace")}
+                  >
+                    全量重置为内置词典（覆盖全部）
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="admin-vendor-layout">
+          {/* 左侧厂家列表 */}
+          <div className="admin-vendor-sidebar">
+            <div className="admin-search-input-wrap">
+              <Search size={14} className="admin-search-icon" />
+              <input
+                type="text"
+                className="text-input admin-search-input"
+                placeholder="搜索厂家名、ID 或别名..."
+                value={vendorSearch}
+                onChange={(e) => setVendorSearch(e.target.value)}
+              />
+            </div>
+
+            <div className="admin-vendor-list">
+              {filteredVendors.length === 0 ? (
+                <div className="empty-state">无匹配厂家</div>
+              ) : (
+                filteredVendors.map((v) => {
+                  const active = !isCreatingVendor && selectedVendorId === v.vendor_id;
+                  return (
+                    <div
+                      key={v.vendor_id}
+                      className={`admin-vendor-item ${active ? "active" : ""} ${
+                        !v.enabled ? "disabled-item" : ""
+                      }`}
+                      onClick={() => handleSelectVendor(v.vendor_id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleSelectVendor(v.vendor_id);
+                        }
+                      }}
+                    >
+                      <div className="admin-vendor-item-top">
+                        <div className="admin-vendor-item-name">
+                          <span>{v.name}</span>
+                          <span className="admin-vendor-id mono">{v.vendor_id}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className={`badge ${v.enabled ? "badge-low" : "badge-neutral"}`}
+                          title="点击快速启用/停用该厂家"
+                          disabled={togglingVendorId === v.vendor_id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleQuickToggleVendor(v);
+                          }}
+                        >
+                          {v.enabled ? "启用" : "停用"}
+                        </button>
+                      </div>
+                      <div className="admin-vendor-item-meta">
+                        <span className={`badge ${v.priority === 1 ? "badge-info" : "badge-neutral"}`}>
+                          P{v.priority}
+                        </span>
+                        <span className="mono">{v.skus.length} 机型</span>
+                        <span className="mono">{v.aliases.length} 别名</span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* 右侧编辑区 */}
+          <div className="admin-vendor-editor">
+            {!isCreatingVendor && !selectedVendorId ? (
+              <div className="empty-state">
+                请从左侧选择一个厂家编辑，或点击右上角「新增厂家」。
+              </div>
+            ) : (
+              <form className="admin-form" onSubmit={handleSaveVendor}>
+                <div className="admin-editor-head">
+                  <div>
+                    <div className="admin-editor-title">
+                      {isCreatingVendor ? "新增 VPS 厂家" : `编辑厂家：${draft.name || draft.vendor_id}`}
+                    </div>
+                    <div className="admin-field-hint">
+                      停用厂家后将不再参与规则匹配、具体 SKU 白名单及前台行情筛选。
+                    </div>
+                  </div>
+                  <label className="toggle-switch" title="启用/停用此厂家">
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, enabled: e.target.checked }))
+                      }
+                    />
+                    <span className="toggle-slider" />
+                  </label>
+                </div>
+
+                <div className="admin-form-grid-3">
+                  <div className="admin-field">
+                    <label htmlFor="vendor-id-input">厂家 ID（唯一标识）</label>
+                    <input
+                      id="vendor-id-input"
+                      type="text"
+                      className="text-input mono"
+                      placeholder="例如：mycloud"
+                      value={draft.vendor_id}
+                      disabled={!isCreatingVendor}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, vendor_id: e.target.value.toLowerCase() }))
+                      }
+                    />
+                  </div>
+                  <div className="admin-field">
+                    <label htmlFor="vendor-name-input">厂家标准名</label>
+                    <input
+                      id="vendor-name-input"
+                      type="text"
+                      className="text-input"
+                      placeholder="例如：MyCloud"
+                      value={draft.name}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, name: e.target.value }))
+                      }
+                    />
+                  </div>
+                  <div className="admin-field">
+                    <label htmlFor="vendor-priority-select">优先级</label>
+                    <select
+                      id="vendor-priority-select"
+                      className="select-input"
+                      value={draft.priority}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, priority: Number(e.target.value) }))
+                      }
+                    >
+                      <option value={1}>P1 · 重点监控优先</option>
+                      <option value={2}>P2 · 常规监控</option>
+                      <option value={3}>P3 · 低优先级</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="admin-form-grid-2">
+                  <div className="admin-field">
+                    <label htmlFor="vendor-display-input">前台展示名称（可选）</label>
+                    <input
+                      id="vendor-display-input"
+                      type="text"
+                      className="text-input"
+                      placeholder="例如：DMIT（大妈）"
+                      value={draft.display_name}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, display_name: e.target.value }))
+                      }
+                    />
+                  </div>
+                  <div className="admin-field">
+                    <label htmlFor="vendor-aliases-input">匹配别名（逗号或换行分隔）</label>
+                    <input
+                      id="vendor-aliases-input"
+                      type="text"
+                      className="text-input"
+                      placeholder="例如：mycloud, 麦云, mc"
+                      value={draft.aliasesText}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, aliasesText: e.target.value }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                {parsedAliasesPreview.length > 0 && (
+                  <div className="tag-row">
+                    {parsedAliasesPreview.map((alias) => (
+                      <span key={alias} className="badge badge-neutral">
+                        {alias}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {/* SKU 列表编辑 */}
+                <div className="admin-sku-section">
+                  <div className="admin-sku-section-head">
+                    <div className="admin-op-title">
+                      机型 SKU 词典（{draft.skus.length} 项）
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleAddSkuRow}
+                    >
+                      <Plus size={13} />
+                      添加机型 SKU
+                    </button>
+                  </div>
+
+                  {draft.skus.length === 0 ? (
+                    <div className="admin-empty-mini">
+                      暂未配置具体 SKU，命中商家别名时将归类为「{draft.name || "该厂家"} 通用机型」。
+                    </div>
+                  ) : (
+                    <div className="admin-sku-list">
+                      {draft.skus.map((sku, idx) => (
+                        <div key={idx} className="admin-sku-card">
+                          <div className="admin-sku-card-head">
+                            <span className="badge badge-info mono">SKU #{idx + 1}</span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => handleRemoveSkuRow(idx)}
+                            >
+                              <Trash2 size={12} />
+                              移除
+                            </button>
+                          </div>
+
+                          <div className="admin-form-grid-3">
+                            <div className="admin-field">
+                              <label>SKU Key（格式：vendor_id:model）</label>
+                              <input
+                                type="text"
+                                className="text-input mono"
+                                placeholder={`${draft.vendor_id || "vendor"}:model-name`}
+                                value={sku.sku_key}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "sku_key", e.target.value)
+                                }
+                              />
+                            </div>
+                            <div className="admin-field">
+                              <label>显示名称</label>
+                              <input
+                                type="text"
+                                className="text-input"
+                                placeholder="例如：MyCloud LAX Pro"
+                                value={sku.label}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "label", e.target.value)
+                                }
+                              />
+                            </div>
+                            <div className="admin-field">
+                              <label>地区代码（可选）</label>
+                              <input
+                                type="text"
+                                className="text-input mono"
+                                placeholder="LAX / TYO / HKG / SIN"
+                                value={sku.region}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "region", e.target.value)
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="admin-form-grid-3">
+                            <div className="admin-field">
+                              <label>默认续费价（可选）</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                className="text-input mono"
+                                placeholder="如 39.9"
+                                value={sku.default_renew_price}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "default_renew_price", e.target.value)
+                                }
+                              />
+                            </div>
+                            <div className="admin-field">
+                              <label>默认币种</label>
+                              <select
+                                className="select-input"
+                                value={sku.default_renew_currency}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "default_renew_currency", e.target.value)
+                                }
+                              >
+                                <option value="">不指定</option>
+                                <option value="USD">USD</option>
+                                <option value="CNY">CNY</option>
+                                <option value="CAD">CAD</option>
+                                <option value="EUR">EUR</option>
+                                <option value="HKD">HKD</option>
+                                <option value="JPY">JPY</option>
+                              </select>
+                            </div>
+                            <div className="admin-field">
+                              <label>默认周期</label>
+                              <select
+                                className="select-input"
+                                value={sku.default_billing_cycle}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "default_billing_cycle", e.target.value)
+                                }
+                              >
+                                <option value="">不指定</option>
+                                <option value="monthly">月付 (monthly)</option>
+                                <option value="quarterly">季付 (quarterly)</option>
+                                <option value="semi_annual">半年付 (semi_annual)</option>
+                                <option value="yearly">年付 (yearly)</option>
+                                <option value="biennial">两年付 (biennial)</option>
+                                <option value="triennial">三年付 (triennial)</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="admin-form-grid-2">
+                            <div className="admin-field">
+                              <label>匹配正则（patterns，每行一条）</label>
+                              <textarea
+                                className="text-input admin-textarea mono"
+                                rows={3}
+                                placeholder="例如：lax[\s._-]*pro"
+                                value={sku.patternsText}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(idx, "patternsText", e.target.value)
+                                }
+                              />
+                            </div>
+                            <div className="admin-field">
+                              <label>独立匹配正则（standalone_patterns，无需商家名，每行一条）</label>
+                              <textarea
+                                className="text-input admin-textarea mono"
+                                rows={3}
+                                placeholder="仅填写高辨识度独占型号，避免误匹配"
+                                value={sku.standalonePatternsText}
+                                onChange={(e) =>
+                                  handleUpdateSkuField(
+                                    idx,
+                                    "standalonePatternsText",
+                                    e.target.value
+                                  )
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="admin-field">
+                            <label>排除正则（negative_patterns，可选，每行一条）</label>
+                            <textarea
+                              className="text-input admin-textarea mono"
+                              rows={2}
+                              placeholder="命中这些正则时跳过此 SKU"
+                              value={sku.negativePatternsText}
+                              onChange={(e) =>
+                                handleUpdateSkuField(idx, "negativePatternsText", e.target.value)
+                              }
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="admin-editor-footer">
+                  <div className="tag-row">
+                    {!isCreatingVendor && selectedVendorId && (
+                      confirmDeleteId === selectedVendorId ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={vendorSaving}
+                            onClick={() => void handleDeleteVendor(selectedVendorId)}
+                          >
+                            确认删除 {selectedVendorId}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={vendorSaving}
+                          onClick={() => setConfirmDeleteId(selectedVendorId)}
+                        >
+                          <Trash2 size={13} />
+                          删除厂家
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  <div className="tag-row">
+                    {isCreatingVendor && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setIsCreatingVendor(false);
+                          if (!selectedVendorId && vendors.length > 0) {
+                            setSelectedVendorId(vendors[0].vendor_id);
+                          }
+                        }}
+                      >
+                        取消新增
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={vendorSaving}
+                    >
+                      <Save size={13} />
+                      {vendorSaving
+                        ? "保存中..."
+                        : isCreatingVendor
+                          ? "创建厂家"
+                          : "保存厂家配置"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,501 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, ExternalLink, Repeat, Search, Star, User } from "lucide-react";
+import { api, formatCny, formatDateTime, formatShortDate, isAbortError, priceModeLabel } from "../api";
+import { getTraderTagBadgeClass, RISK_LABEL } from "../constants";
+import { localPrefs } from "../storage";
+import type { DataMode, UserProfileResponse, UserSearchItem } from "../types";
+import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
+import { EChartBox, type RadarChartOption } from "./EChartBox";
+
+interface UserTimelineTabProps {
+  mode: DataMode;
+  publicMode: boolean;
+  selectedUser: string;
+  refreshKey: number;
+  onSelectUser: (creator: string, historyMode?: "push" | "replace") => void;
+  onNavigateSku: (vendor: string, skuKey?: string) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+export function UserTimelineTab({
+  mode,
+  publicMode,
+  selectedUser,
+  refreshKey,
+  onSelectUser,
+  onNavigateSku,
+  onNotify,
+}: UserTimelineTabProps) {
+  const [inputVal, setInputVal] = useState(selectedUser);
+  const [suggestions, setSuggestions] = useState<UserSearchItem[]>([]);
+  const [watchedUsers, setWatchedUsers] = useState<Set<string>>(() => localPrefs.getWatchedUsers());
+  const [showDropdown, setShowDropdown] = useState(false);
+  const [data, setData] = useState<UserProfileResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [watchBusy, setWatchBusy] = useState(false);
+
+  const selectedUserRef = useRef(selectedUser);
+  selectedUserRef.current = selectedUser;
+
+  const onSelectUserRef = useRef(onSelectUser);
+  onSelectUserRef.current = onSelectUser;
+
+  useEffect(() => {
+    setInputVal(selectedUser);
+  }, [selectedUser]);
+
+  // 用户名联想搜索：250ms 防抖 + AbortController 取消前序请求
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      api
+        .searchUsers(mode, inputVal, controller.signal)
+        .then((res) => {
+          setSuggestions(res.items);
+          if (!selectedUserRef.current && res.items.length > 0) {
+            onSelectUserRef.current(res.items[0].creator, "replace");
+          }
+        })
+        .catch((err) => {
+          if (isAbortError(err)) return;
+          onNotify(err instanceof Error ? err.message : "搜索用户名失败", true);
+        });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [mode, inputVal, refreshKey, onNotify]);
+
+  // 用户画像与时间线加载：接入 AbortController
+  useEffect(() => {
+    if (!selectedUser) {
+      setData(null);
+      setProfileError(null);
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoading(true);
+    setProfileError(null);
+    api
+      .getUserProfile(selectedUser, mode, controller.signal)
+      .then((res) => {
+        setData(res);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : "加载用户档案失败";
+        setData(null);
+        setProfileError(msg);
+        onNotify(msg, true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [selectedUser, mode, refreshKey, onNotify]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = inputVal.trim();
+    if (cleaned) {
+      onSelectUser(cleaned, "push");
+      setShowDropdown(false);
+    }
+  };
+
+  const isProfileMatched = Boolean(
+    data && selectedUser && data.profile.creator === selectedUser
+  );
+  const activeData = isProfileMatched ? data : null;
+
+  const isWatched = activeData
+    ? publicMode
+      ? watchedUsers.has(activeData.profile.creator)
+      : Boolean(activeData.profile.is_watched)
+    : false;
+
+  const toggleWatch = async () => {
+    if (!activeData || watchBusy || loading) return;
+    const creator = activeData.profile.creator;
+
+    if (publicMode) {
+      const nextWatched = localPrefs.toggleWatchedUser(creator);
+      setWatchedUsers(localPrefs.getWatchedUsers());
+      onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
+      return;
+    }
+
+    const nextWatched = !isWatched;
+    setWatchBusy(true);
+    try {
+      if (nextWatched) {
+        await api.addWatch("user", creator, `特征分 ${activeData.profile.score}`);
+      } else {
+        await api.removeWatch("user", creator);
+      }
+      setData((prev) =>
+        prev && prev.profile.creator === creator
+          ? { ...prev, profile: { ...prev.profile, is_watched: nextWatched } }
+          : prev
+      );
+      onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "更新用户关注状态失败", true);
+    } finally {
+      setWatchBusy(false);
+    }
+  };
+
+  const donutOption: RadarChartOption = useMemo(() => {
+    const items = activeData?.category_breakdown ?? [];
+    return {
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "item",
+        backgroundColor: "#111824",
+        borderColor: "#2e435f",
+        textStyle: { color: "#e6eef8", fontSize: 12 },
+        formatter: (params: unknown) => {
+          const p = params as { name?: unknown; value?: unknown; percent?: unknown };
+          return `${escapeHtml(p.name)}: ${escapeHtml(p.value)} 帖 (${escapeHtml(p.percent)}%)`;
+        },
+      },
+      legend: {
+        bottom: 0,
+        textStyle: { color: "#93a6be", fontSize: 11 },
+      },
+      color: ["#ef4444", "#38bdf8", "#10b981", "#f59e0b", "#a78bfa", "#64748b"],
+      series: [
+        {
+          name: "板块成分",
+          type: "pie",
+          radius: ["48%", "74%"],
+          center: ["50%", "44%"],
+          itemStyle: { borderColor: "#111824", borderWidth: 2 },
+          label: { show: false },
+          data: items.map((c) => ({ name: c.label, value: c.count })),
+        },
+      ],
+    };
+  }, [activeData]);
+
+  const profile = activeData?.profile;
+
+  return (
+    <div>
+      {/* 搜索栏 */}
+      <div className="panel" style={{ marginBottom: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <form onSubmit={handleSubmit} className="search-box-wrap">
+            <div style={{ position: "relative", flex: 1 }}>
+              <Search
+                size={14}
+                style={{
+                  position: "absolute",
+                  left: 10,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  color: "var(--text-muted)",
+                }}
+              />
+              <input
+                className="text-input"
+                style={{ width: "100%", paddingLeft: 32 }}
+                placeholder="输入 NodeSeek 用户名查成分与交易时间线..."
+                value={inputVal}
+                onFocus={() => setShowDropdown(true)}
+                onBlur={() => window.setTimeout(() => setShowDropdown(false), 180)}
+                onChange={(e) => {
+                  setInputVal(e.target.value);
+                  setShowDropdown(true);
+                }}
+              />
+              {showDropdown && suggestions.length > 0 && (
+                <div className="search-dropdown">
+                  {suggestions.slice(0, 10).map((s) => (
+                    <button
+                      key={s.creator}
+                      type="button"
+                      onMouseDown={() => {
+                        setInputVal(s.creator);
+                        onSelectUser(s.creator, "push");
+                        setShowDropdown(false);
+                      }}
+                    >
+                      <span>{s.creator}</span>
+                      <span className="mono" style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                        {s.post_count} 帖
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button type="submit" className="btn btn-primary">
+              查询档案
+            </button>
+          </form>
+
+          {suggestions.length > 0 && (
+            <div className="tag-row">
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>快捷切换：</span>
+              {suggestions.slice(0, 5).map((s) => (
+                <button
+                  key={s.creator}
+                  className={`pill-btn ${selectedUser === s.creator ? "active" : ""}`}
+                  onClick={() => onSelectUser(s.creator, "push")}
+                >
+                  {s.creator}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="panel empty-state">正在加载用户画像与历史时间线...</div>
+      ) : profileError ? (
+        <div className="panel empty-state">加载用户档案失败：{profileError}</div>
+      ) : !activeData || !profile ? (
+        <div className="panel empty-state">请输入或选择一名用户查看详细档案。</div>
+      ) : (
+        <>
+          {/* 双栏用户画像 + 板块成分环形图 */}
+          <div className="profile-grid">
+            <div className="panel">
+              <div className="panel-header">
+                <div className="panel-title">
+                  <User size={16} color="#38bdf8" />
+                  {profile.creator}
+                  <span className={`badge badge-${profile.risk_level}`}>{RISK_LABEL[profile.risk_level]}</span>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => void toggleWatch()}
+                  disabled={watchBusy || loading || !isProfileMatched}
+                >
+                  <Star
+                    size={13}
+                    fill={isWatched ? "#f59e0b" : "none"}
+                    color={isWatched ? "#f59e0b" : "currentColor"}
+                  />
+                  {isWatched ? "已关注" : "关注用户"}
+                </button>
+              </div>
+
+              <div className="score-hero">
+                <div className={`score-circle ${profile.risk_level}`}>
+                  <div className="score-num mono">{profile.score}</div>
+                  <div style={{ fontSize: 10, opacity: 0.8 }}>特征分</div>
+                </div>
+                <div>
+                  <div className="tag-row" style={{ marginBottom: 8 }}>
+                    {profile.tags.map((tag) => (
+                      <span key={tag} className={`badge ${getTraderTagBadgeClass(tag)}`}>
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    全站发帖 {profile.total_posts} · VPS 交易 {profile.vps_trade_posts} ({Math.round(profile.trade_ratio * 100)}%) ·
+                    近 30 天收 {profile.recent_30d_buys} / 出 {profile.recent_30d_sells}
+                  </div>
+                </div>
+              </div>
+
+              {/* 四维可解释拆解条 */}
+              <div className="breakdown-list">
+                {[
+                  { label: "同机低收高出闭环分", val: profile.breakdown.flip_score, max: 40 },
+                  { label: "交易帖占全站发帖比", val: profile.breakdown.ratio_score, max: 20 },
+                  { label: "近 30 天出货频次", val: profile.breakdown.freq_score, max: 20 },
+                  { label: "相对同 SKU 溢价偏离度", val: profile.breakdown.premium_score, max: 20 },
+                ].map((dim) => (
+                  <div key={dim.label}>
+                    <div className="breakdown-item-head">
+                      <span>{dim.label}</span>
+                      <span className="mono">
+                        {dim.val} / {dim.max}
+                      </span>
+                    </div>
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${Math.min(100, (dim.val / dim.max) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="panel">
+              <div className="panel-title" style={{ marginBottom: 8 }}>
+                全站板块发帖成分
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 6 }}>
+                展示该账号在交易区与技术/测评/日常板块的活跃分布
+              </div>
+              {activeData.category_breakdown.length === 0 ? (
+                <div className="empty-state">暂无发帖成分数据</div>
+              ) : (
+                <EChartBox option={donutOption} height={240} />
+              )}
+            </div>
+          </div>
+
+          {/* 同机低收高出记录卡片 */}
+          <div className="panel" style={{ marginBottom: 16 }}>
+            <div className="panel-header">
+              <div className="panel-title">
+                <Repeat size={16} color="#ef4444" />
+                同机低收高出配对记录
+                <span className="badge badge-high mono">{activeData.flip_pairs.length} 组</span>
+              </div>
+              {profile.est_profit_cny > 0 && (
+                <span className="mono" style={{ fontSize: 13, color: "#fca5a5", fontWeight: 700 }}>
+                  累计估算净价差：+{formatCny(profile.est_profit_cny)}
+                </span>
+              )}
+            </div>
+
+            {activeData.flip_pairs.length === 0 ? (
+              <div className="empty-state">未检测到该用户在 30 天内的同 SKU 低收高出记录。</div>
+            ) : (
+              <div className="flip-grid">
+                {activeData.flip_pairs.map((fp) => {
+                  const safeBuyHref = safeHttpUrl(fp.buy_link);
+                  const safeSellHref = safeHttpUrl(fp.sell_link);
+                  return (
+                    <div key={fp.id} className="flip-card">
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <button
+                          className="link-btn"
+                          onClick={() => onNavigateSku("ALL", fp.sku_key)}
+                        >
+                          {fp.sku_label}
+                        </button>
+                        <span className="badge badge-high mono">
+                          间隔 {fp.hold_days} 天 · 差价 {formatCny(fp.profit_cny, true)}
+                        </span>
+                      </div>
+
+                      <div className="flip-legs">
+                        <div>
+                          <span className="badge badge-buy" style={{ marginRight: 6 }}>
+                            收 {formatCny(fp.buy_premium_cny ?? fp.buy_price_cny, fp.buy_premium_cny !== null)}
+                          </span>
+                          <span className="mono" style={{ color: "var(--text-muted)", marginRight: 6 }}>
+                            {formatShortDate(fp.buy_date)}
+                          </span>
+                          {safeBuyHref ? (
+                            <a href={safeBuyHref} target="_blank" rel="noreferrer noopener">
+                              {fp.buy_title} <ExternalLink size={11} />
+                            </a>
+                          ) : (
+                            <span>{fp.buy_title}</span>
+                          )}
+                        </div>
+                        <div style={{ color: "var(--text-muted)", paddingLeft: 10 }}>
+                          <ArrowRight size={12} style={{ verticalAlign: "middle" }} /> 加价挂出
+                        </div>
+                        <div>
+                          <span className="badge badge-sell" style={{ marginRight: 6 }}>
+                            出 {formatCny(fp.sell_premium_cny ?? fp.sell_price_cny, fp.sell_premium_cny !== null)}
+                          </span>
+                          <span className="mono" style={{ color: "var(--text-muted)", marginRight: 6 }}>
+                            {formatShortDate(fp.sell_date)}
+                          </span>
+                          {safeSellHref ? (
+                            <a href={safeSellHref} target="_blank" rel="noreferrer noopener">
+                              {fp.sell_title} <ExternalLink size={11} />
+                            </a>
+                          ) : (
+                            <span>{fp.sell_title}</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 完整发帖时间轴 */}
+          <div className="panel">
+            <div className="panel-header">
+              <div className="panel-title">
+                完整发帖时间轴
+                <span className="badge badge-neutral mono">{activeData.timeline.length} 帖</span>
+              </div>
+            </div>
+
+            {activeData.timeline.length === 0 ? (
+              <div className="empty-state">暂无该用户的帖子记录</div>
+            ) : (
+              <div className="timeline-list">
+                {activeData.timeline.map((item) => {
+                  const safeItemHref = safeHttpUrl(item.link);
+                  return (
+                    <div key={item.post_id} className="timeline-node">
+                      <div className="tag-row" style={{ marginBottom: 6 }}>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {formatDateTime(item.pub_date)}
+                        </span>
+                        <span className="badge badge-neutral">{item.category_label}</span>
+                        {item.asset_type === "vps" && item.direction && (
+                          <span className={`badge ${item.direction === "sell" ? "badge-sell" : "badge-buy"}`}>
+                            {item.direction === "sell" ? "出 Ask" : item.direction === "buy" ? "收 Bid" : "交易"}
+                          </span>
+                        )}
+                        {item.sku_label && item.sku_key && item.sku_key !== "unknown" && item.sku_key !== "non_vps" && (
+                          <button
+                            className="badge badge-info"
+                            style={{ cursor: "pointer" }}
+                            onClick={() => onNavigateSku(item.vendor || "ALL", item.sku_key || undefined)}
+                          >
+                            {item.sku_label}
+                          </button>
+                        )}
+                        {item.net_premium_cny !== null && (
+                          <span className="badge badge-neutral mono">
+                            {priceModeLabel(item.price_mode)} · 净溢价 {formatCny(item.net_premium_cny, true)}
+                          </span>
+                        )}
+                        {item.is_demo && <span className="badge badge-neutral">演示</span>}
+                      </div>
+                      <div>
+                        {safeItemHref ? (
+                          <a
+                            href={safeItemHref}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            style={{ color: "var(--text-primary)", fontWeight: 500 }}
+                          >
+                            {item.title} <ExternalLink size={12} style={{ verticalAlign: "middle", opacity: 0.7 }} />
+                          </a>
+                        ) : (
+                          <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>{item.title}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,24 @@
+[project]
+name = "vps-radar-backend"
+version = "0.2.0"
+description = "VPS Radar（VPS 行情雷达）后端服务"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "httpx[socks]>=0.28.0,<1.0.0",
+    "feedparser>=6.0.11,<7.0.0",
+    "python-dotenv>=1.0.1,<2.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "sqlalchemy>=2.0.36,<3.0.0",
+    "psycopg[binary]>=3.2.0,<4.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
