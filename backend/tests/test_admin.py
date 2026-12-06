@@ -3602,7 +3602,9 @@ def test_rss_sync_settings_api_auth_validation_overview_and_fallback(tmp_path, m
             st_bad, cfg_bad = admin_store.read_rss_sync_settings_state(db_path=db_path)
             assert st_bad == "error"
             assert cfg_bad is None
-            assert client.get("/api/admin/settings/rss-sync", headers=auth_headers).status_code == 503
+            r_bad_rss = client.get("/api/admin/settings/rss-sync", headers=auth_headers)
+            assert r_bad_rss.status_code == 503
+            assert r_bad_rss.json().get("error_code") == "config_corrupted"
             fallback = admin_store.get_rss_sync_settings(db_path=db_path)
             assert fallback["enabled"] is True
             assert fallback["interval_seconds"] == 180
@@ -3620,7 +3622,9 @@ def test_rss_sync_settings_api_auth_validation_overview_and_fallback(tmp_path, m
         st_err, cfg_err = admin_store.read_rss_sync_settings_state(db_path=db_path)
         assert st_err == "error"
         assert cfg_err is None
-        assert client.get("/api/admin/settings/rss-sync", headers=auth_headers).status_code == 503
+        r_down_rss = client.get("/api/admin/settings/rss-sync", headers=auth_headers)
+        assert r_down_rss.status_code == 503
+        assert r_down_rss.json().get("error_code") == "storage_unavailable"
         err_fallback = admin_store.get_rss_sync_settings(db_path=db_path)
         assert err_fallback["enabled"] is True
         assert err_fallback["interval_seconds"] == 180
@@ -3760,6 +3764,8 @@ def test_rss_sync_missing_table_and_missing_file_return_503_and_preserve_pause(t
 
             monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", web_read_state)
             monkeypatch.setattr(main_mod, "sync_rss_once", lambda: (web_sync_calls.append(1) or {"status": "ok"}))
+            monkeypatch.setattr(main_mod, "acquire_or_renew_web_scheduler_lease", lambda *_a, **_kw: True)
+            monkeypatch.setattr(main_mod, "release_web_scheduler_lease", lambda *_a, **_kw: None)
 
             async def _run_web():
                 stop_ev = asyncio.Event()
@@ -4002,14 +4008,16 @@ def test_admin_runtime_settings_api_validation_and_error_states(tmp_path, monkey
             conn.execute(stmt)
         r_bad_json = client.get("/api/admin/settings/runtime", headers=headers)
         assert r_bad_json.status_code == 503
+        assert r_bad_json.json().get("error_code") == "config_corrupted"
 
-        # 缺表 -> GET 严格返回 503
+        # 缺表 -> GET 严格返回 503 且 error_code="storage_unavailable"
         with engine.connect() as conn:
             conn.execute(text("ALTER TABLE app_settings RENAME TO app_settings_bak"))
             conn.commit()
         try:
             r_missing = client.get("/api/admin/settings/runtime", headers=headers)
             assert r_missing.status_code == 503
+            assert r_missing.json().get("error_code") == "storage_unavailable"
         finally:
             with engine.connect() as conn:
                 conn.execute(text("ALTER TABLE app_settings_bak RENAME TO app_settings"))
@@ -4473,6 +4481,271 @@ def test_patch_rss_sync_enabled_preserves_interval_csrf_and_rejects_corrupted_db
                 select(app_settings.c.value_json).where(app_settings.c.key == RSS_SYNC_SETTINGS_KEY)
             ).scalar_one()
             assert raw_val == "{broken-json"
+
+
+def test_env_fixed_private_rss_url_allows_runtime_save_and_blocks_other_private_metadata_and_notify(
+    tmp_path, monkeypatch
+):
+    """固定 NODESEEK_RSS_URL 内网反代精准放行：允许后台保留并修改其他参数，严禁其他私网、云元数据段与推送放行。"""
+    db_path = _setup_env(
+        tmp_path, monkeypatch, db_name="env_fixed_rss.db", public_mode="1", admin_token="fixed-rss-tok"
+    )
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.setenv("NODESEEK_RSS_URL", "http://10.0.0.5:8080/nodeseek")
+    headers = {"Authorization": "Bearer fixed-rss-tok"}
+
+    with TestClient(app) as client:
+        # 1. 未开 NOTIFY_ALLOW_PRIVATE_URLS，保留 env 固定内网反代地址并修改其他 3 项参数 -> 200 成功
+        r_ok = client.put(
+            "/api/admin/settings/runtime",
+            headers=headers,
+            json={
+                "median_window_days": 14,
+                "rss_url": "http://10.0.0.5:8080/nodeseek",
+                "display_timezone": "UTC",
+                "session_ttl_hours": 72,
+            },
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        d_ok = r_ok.json()
+        assert d_ok["median_window_days"] == 14
+        assert d_ok["rss_url"] == "http://10.0.0.5:8080/nodeseek"
+        assert d_ok["display_timezone"] == "UTC"
+        assert d_ok["session_ttl_hours"] == 72
+
+        # 2. 规范化等价（大小写 + 首尾空白）同样精确命中
+        assert admin_store.is_env_configured_rss_url("  HTTP://10.0.0.5:8080/nodeseek  ") is True
+        monkeypatch.setenv("NODESEEK_RSS_URL", "http://10.0.0.5:80")
+        assert admin_store.is_env_configured_rss_url("http://10.0.0.5/") is True
+        assert admin_store.is_env_configured_rss_url("http://10.0.0.5") is True
+        monkeypatch.setenv("NODESEEK_RSS_URL", "http://10.0.0.5:8080/nodeseek")
+
+        # 3. 后台改为其他任意私网/环回地址 -> 必须 422 拒绝，且文案绝不引导开 NOTIFY_ALLOW_PRIVATE_URLS
+        for other_private in (
+            "http://10.0.0.6:8080/rss",
+            "http://127.0.0.1:8000/rss",
+            "http://10.0.0.5:8080/other-path",
+            "http://10.0.0.5:8080/nodeseek?extra=1",
+        ):
+            r_bad = client.put(
+                "/api/admin/settings/runtime",
+                headers=headers,
+                json={
+                    "median_window_days": 14,
+                    "rss_url": other_private,
+                    "display_timezone": "Asia/Shanghai",
+                    "session_ttl_hours": 168,
+                },
+            )
+            assert r_bad.status_code == 422, f"expected 422 for {other_private}, got {r_bad.status_code}"
+            assert "NOTIFY_ALLOW_PRIVATE_URLS" not in r_bad.text
+            assert "NODESEEK_RSS_URL" in r_bad.text
+
+        # 4. 云元数据 / 链路本地 / 未指定段（含阿里云/AWS IPv6/Oracle/IPv4-mapped IPv6）即使写在 NODESEEK_RSS_URL
+        #    或开启 NOTIFY_ALLOW_PRIVATE_URLS=1 也一律先硬拒绝 -> 422
+        forbidden_metadata_urls = (
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest/meta-data",
+            "http://192.0.0.192/opc/v2/instance/",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[::ffff:100.100.100.200]/latest/meta-data",
+            "http://[::ffff:0.0.0.0]/rss",
+            "http://0.0.0.0:8080/rss",
+            "http://[fe80::1]/rss",
+            "http://[::]/rss",
+        )
+        for allow_priv_flag in ("0", "1"):
+            monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", allow_priv_flag)
+            for forbidden_env in forbidden_metadata_urls:
+                monkeypatch.setenv("NODESEEK_RSS_URL", forbidden_env)
+                r_meta = client.put(
+                    "/api/admin/settings/runtime",
+                    headers=headers,
+                    json={
+                        "median_window_days": 30,
+                        "rss_url": forbidden_env,
+                        "display_timezone": "Asia/Shanghai",
+                        "session_ttl_hours": 168,
+                    },
+                )
+                assert r_meta.status_code == 422, (
+                    f"expected 422 for forbidden env {forbidden_env} (allow_private={allow_priv_flag})"
+                )
+                assert "NOTIFY_ALLOW_PRIVATE_URLS" not in r_meta.text
+        monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+
+        # 5. 推送通知 SSRF 限制完全不受 NODESEEK_RSS_URL 影响（即便目标恰好等于 NODESEEK_RSS_URL 也拒绝）
+        monkeypatch.setenv("NODESEEK_RSS_URL", "http://10.0.0.5:8080/nodeseek")
+        with pytest.raises(admin_store.AdminValidationError):
+            admin_store.validate_notify_url(
+                "http://10.0.0.5:8080/nodeseek",
+                allow_private=False,
+                field_name="webhook.url",
+            )
+        r_notify = client.put(
+            "/api/admin/settings/notify",
+            headers=headers,
+            json={
+                "enabled": True,
+                "channels": {
+                    "webhook": {
+                        "enabled": True,
+                        "url": "http://10.0.0.5:8080/nodeseek",
+                    }
+                },
+                "rules": {
+                    "alert_types": ["bargain_drop"],
+                    "min_severity": "medium",
+                    "max_per_round": 5,
+                    "quiet_hours_enabled": False,
+                    "quiet_hours_start": "23:00",
+                    "quiet_hours_end": "08:00",
+                    "custom_subscriptions": [],
+                },
+            },
+        )
+        assert r_notify.status_code == 422
+
+
+def test_rss_sync_api_reports_effective_runner_worker_heartbeat_and_none_state(tmp_path, monkeypatch):
+    """验证 /api/admin/settings/rss-sync 准确返回 external_worker / web_scheduler / none 真实执行器状态。"""
+    db_path = _setup_env(
+        tmp_path, monkeypatch, db_name="runner_status.db", public_mode="0", admin_token=""
+    )
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+
+    with TestClient(app) as client:
+        # 1. ENABLE_SCHEDULER=0 且无活跃 worker、无 Web 租约 -> effective_runner="none"
+        r_none = client.get("/api/admin/settings/rss-sync")
+        assert r_none.status_code == 200
+        d_none = r_none.json()
+        assert d_none["scheduler_enabled"] is False
+        assert d_none["worker_alive"] is False
+        assert d_none["worker_last_heartbeat_at"] is None
+        assert d_none["effective_runner"] == "none"
+
+        # PUT / PATCH / DELETE 均包含一致的运行态字段
+        r_put = client.put("/api/admin/settings/rss-sync", json={"enabled": True, "interval_seconds": 60})
+        assert r_put.status_code == 200
+        assert r_put.json()["effective_runner"] == "none"
+        assert r_put.json()["worker_alive"] is False
+
+        r_patch = client.patch("/api/admin/settings/rss-sync/enabled", json={"enabled": False})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["effective_runner"] == "none"
+
+        # 2. 仅写入 Worker 心跳但尚未持有统一执行租约时，严格按执行租约判定 -> effective_runner="none"；
+        #    若此时 Web 仍持有执行租约 -> 即使 Worker 心跳在线仍如实报 "web_scheduler"；
+        #    待 Worker 接管统一执行租约后 -> effective_runner="external_worker"
+        assert admin_store.write_worker_heartbeat_db(instance_id="worker:12345", pid=12345, db_path=db_path) is True
+        r_hb_only = client.get("/api/admin/settings/rss-sync")
+        assert r_hb_only.status_code == 200
+        assert r_hb_only.json()["worker_alive"] is True
+        assert r_hb_only.json()["effective_runner"] == "none"
+
+        assert (
+            admin_store.acquire_or_renew_scheduler_lease(
+                "worker:12345", "external_worker", ttl_seconds=90, db_path=db_path
+            )
+            is True
+        )
+        r_worker = client.get("/api/admin/settings/rss-sync")
+        assert r_worker.status_code == 200
+        d_worker = r_worker.json()
+        assert d_worker["worker_alive"] is True
+        assert isinstance(d_worker["worker_last_heartbeat_at"], str) and d_worker["worker_last_heartbeat_at"]
+        assert d_worker["effective_runner"] == "external_worker"
+        assert d_worker["runtime_status_error"] is False
+
+        # DELETE 恢复默认也返回 external_worker
+        r_del = client.delete("/api/admin/settings/rss-sync")
+        assert r_del.status_code == 200
+        assert r_del.json()["effective_runner"] == "external_worker"
+        assert r_del.json()["worker_alive"] is True
+
+        # 3. 独立 Worker 退出清理租约与心跳后，若其他 Web Worker 持有活跃调度租约 -> effective_runner="web_scheduler"
+        admin_store.release_scheduler_lease("worker:12345", db_path=db_path)
+        admin_store.clear_worker_heartbeat_db(db_path=db_path)
+        assert admin_store.acquire_or_renew_web_scheduler_lease("web:peer:0001", ttl_seconds=90, db_path=db_path) is True
+        r_lease = client.get("/api/admin/settings/rss-sync")
+        assert r_lease.status_code == 200
+        d_lease = r_lease.json()
+        assert d_lease["worker_alive"] is False
+        assert d_lease["effective_runner"] == "web_scheduler"
+
+        # 3b. Web 持有租约期间 Worker 刚写心跳但尚未接管租约 -> 严格以有效租约 runner_type 报 "web_scheduler"
+        assert admin_store.write_worker_heartbeat_db(instance_id="worker:handover", pid=23456, db_path=db_path) is True
+        r_handover = client.get("/api/admin/settings/rss-sync")
+        assert r_handover.status_code == 200
+        assert r_handover.json()["worker_alive"] is True
+        assert r_handover.json()["effective_runner"] == "web_scheduler"
+        admin_store.clear_worker_heartbeat_db(db_path=db_path)
+
+        # 4. P1-6：释放租约后，即使仅改环境变量 ENABLE_SCHEDULER=1 但无实际持租约的 Web 调度器 -> 仍严格返回 "none"！
+        admin_store.release_web_scheduler_lease("web:peer:0001", db_path=db_path)
+        monkeypatch.setenv("ENABLE_SCHEDULER", "1")
+        r_no_lease = client.get("/api/admin/settings/rss-sync")
+        assert r_no_lease.status_code == 200
+        assert r_no_lease.json()["scheduler_enabled"] is True
+        assert r_no_lease.json()["effective_runner"] == "none"
+
+        # 5. P1-6 收尾：配置本身正常、仅运行态查询失败时，GET/PUT/PATCH/DELETE 均返回 200 + effective_runner="unknown" + runtime_status_error=True
+        #    绝不误报 503 让前端误判配置损坏
+        monkeypatch.setattr(
+            main_mod,
+            "get_scheduler_runtime_status",
+            lambda: {
+                "status_ok": False,
+                "scheduler_enabled": True,
+                "worker_alive": False,
+                "worker_last_heartbeat_at": None,
+                "web_scheduler_lease_alive": False,
+                "effective_runner": "unknown",
+            },
+        )
+        r_get_unk = client.get("/api/admin/settings/rss-sync")
+        assert r_get_unk.status_code == 200
+        assert r_get_unk.json()["effective_runner"] == "unknown"
+        assert r_get_unk.json()["runtime_status_error"] is True
+
+        r_put_unk = client.put("/api/admin/settings/rss-sync", json={"enabled": True, "interval_seconds": 90})
+        assert r_put_unk.status_code == 200
+        assert r_put_unk.json()["effective_runner"] == "unknown"
+        assert r_put_unk.json()["runtime_status_error"] is True
+        assert r_put_unk.json()["interval_seconds"] == 90
+
+        r_patch_unk = client.patch("/api/admin/settings/rss-sync/enabled", json={"enabled": False})
+        assert r_patch_unk.status_code == 200
+        assert r_patch_unk.json()["effective_runner"] == "unknown"
+        assert r_patch_unk.json()["runtime_status_error"] is True
+        assert r_patch_unk.json()["enabled"] is False
+
+        r_del_unk = client.delete("/api/admin/settings/rss-sync")
+        assert r_del_unk.status_code == 200
+        assert r_del_unk.json()["effective_runner"] == "unknown"
+        assert r_del_unk.json()["runtime_status_error"] is True
+        monkeypatch.setattr(main_mod, "get_scheduler_runtime_status", admin_store.get_scheduler_runtime_status)
+
+    # 6. 真实 lifespan 以 ENABLE_SCHEDULER=1 启动（先暂停采集避免触发真实抓取）-> 自动持租约并返回 "web_scheduler"
+    admin_store.save_rss_sync_settings({"enabled": False, "interval_seconds": 3600}, db_path=db_path)
+    monkeypatch.setenv("ENABLE_SCHEDULER", "1")
+    with TestClient(app) as client_live:
+        r_live = client_live.get("/api/admin/settings/rss-sync")
+        assert r_live.status_code == 200
+        assert r_live.json()["effective_runner"] == "web_scheduler"
+        assert r_live.json()["worker_alive"] is False
+
+    # 7. P1-5 & P1-6：缺表或未初始化数据库时，get_scheduler_runtime_status 返回 status_ok=False / unknown，
+    #    且 acquire_or_renew_web_scheduler_lease 严格返回 False 绝不误授租约
+    absent_db = tmp_path / "never_created.db"
+    st_absent = admin_store.get_scheduler_runtime_status(db_path=absent_db)
+    assert st_absent["status_ok"] is False
+    assert st_absent["effective_runner"] == "unknown"
+    assert admin_store.acquire_or_renew_web_scheduler_lease("web:absent", db_path=absent_db) is False
+    assert not absent_db.exists()
+
+
 
 
 

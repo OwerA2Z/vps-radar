@@ -33,7 +33,8 @@
 - **滑动窗口 + IQR 去极值基准**：统一按域内最新有效 UTC 日期锚点与滑动窗口（默认 30 天，自动降级 90 天 / 全历史）+ IQR 去极值计算基准中位数，全链路安全差值窗口比较（免疫极小/坏日期溢出）。
 
 ### 3. 安全基线与工程化保障
-- **出站 SSRF 防护与 TLS 池隔离**：AI 与推送出站共用 DNS 校验与 IP 绑定直连（保留原始 `Host` 与 TLS SNI，严格校验证书主机名、`follow_redirects=False`、`trust_env=False`、流式响应字节上限与 15 秒全链路总预算，覆盖 DNS、建连、响应头与读流，超预算准时返回超时并拦截晚到响应）；AI 连接池按目标隔离。
+- **出站 SSRF 防护与固定反代放行**：公网模式（`PUBLIC_MODE=1`）与默认 Docker Compose 始终强制执行严格 DNS 校验、云元数据硬拒绝与已验 IP 直连（`trust_env=False`，不走跳过 DNS 校验的系统代理，保留原始 `Host` 与 TLS SNI、严格校验证书主机名、流式响应字节上限与硬总截止超时）；本地模式（`PUBLIC_MODE=0`）主动开启系统代理时，普通首跳交由系统代理解析以兼容本地代理工具，而固定内网 RSS 反代与任何重定向跳仍强制走直连校验；RSS 仅在运维通过服务器环境变量 `NODESEEK_RSS_URL` 显式配置固定内网反代时对该单一精确目标首跳放行私网反代段（始终严禁云元数据/链路本地/未指定段与重定向跳转内网，且完全不影响推送通知 SSRF 限制）。
+- **调度器共享心跳与自动退让/接管**：独立 `worker` 进程每 30 秒同步写入共享数据库心跳，Web 内置调度器默认开启（`ENABLE_SCHEDULER=1`）并通过数据库单实例租约互斥防重——检测到活跃独立 `worker` 时自动退让不重复抓取；单容器仅启动 `web` 或 `worker` 离线时自动接管定时 RSS 采集与定时简报，后台 UI 实时显示真实执行器状态（独立 Worker / Web 内置调度器 / 未检测到调度器）。
 - **凭据静态加密（可选）**：配置 `APP_SECRET_KEY` 后自动采用 Fernet 加密数据库中保存的 AI API Key 与推送通道密钥，支持 `APP_SECRET_KEY_PREVIOUS` 平滑密钥轮换。
 - **限流与反代头安全**：内置服务端滑动窗口限流（保护登录校验与高频公开查询）；Uvicorn 显式 `--no-proxy-headers`，仅由应用层在校验 `TRUST_PROXY_HEADERS=1` 且直连源命中 `TRUSTED_PROXY_IPS` 白名单时单次解析代理头，杜绝伪造绕过。
 - **统一鉴权策略（单管理员账号密码 + HttpOnly Session Cookie + 可选 `ADMIN_TOKEN`）**：
@@ -106,6 +107,8 @@ cp .env.example .env
 
 ## 环境变量速查表（`.env.example`）
 
+`.env` 仅需关注运行时与基础设施配置；业务参数（RSS 源地址、采集启停与频次、AI API、行情中位数窗口、时区、登录有效期、自定义汇率、非 VPS 过滤词、行情简报与推送通道）均自带内置默认值（如官方 RSS `https://rss.nodeseek.com/`）并由管理后台数据库热管理（后端仍 100% 向后兼容既有环境变量作兜底）。
+
 | 分类 | 变量 | 默认值 | 说明 |
 |---|---|---|---|
 | 数据库 | `POSTGRES_HOST` | 本地留空（Docker 中为 `postgres`） | PostgreSQL 主机地址；与 `DATABASE_URL` 均留空时回退本地 SQLite |
@@ -114,21 +117,17 @@ cp .env.example .env
 | 数据库 | `DATABASE_URL` | 空（可选） | 显式数据库连接串，优先级高于 `POSTGRES_*` |
 | Web 服务 | `WEB_BIND_HOST` / `WEB_PORT` / `WEB_WORKERS` | `127.0.0.1` / `8000` / `2` | Docker Web 容器绑定地址、端口与 Uvicorn worker 数 |
 | 安全鉴权 | `PUBLIC_MODE` | Docker `1` / 本地 `0` | 公开模式开关（免登录开放查看，访客偏好存浏览器本地） |
-| 安全鉴权 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 空 | 可选首次启动单管理员引导账号密码（须同时配置，仅填一项会告警并跳过；仅库为空时创建且无需首次改密，绝不覆盖已有密码） |
-| 安全鉴权 | `ADMIN_AUTO_BOOTSTRAP` | `1` | 公开模式空库且无令牌/预设账号时是否自动生成 `admin` + 一次性随机初始密码（设为 `0` 仅禁用公网空库随机建号，不停用已建账号或 `ADMIN_TOKEN`） |
-| 安全鉴权 | `SESSION_TTL_HOURS` / `SESSION_COOKIE_SECURE` | `168` / `auto` | Session Cookie 有效期（1~2160 小时，支持后台「AI 与运行参数 → 系统运行参数」在线热调整，环境变量兜底）与 `Secure` 标志策略（`auto` / `true` / `false`） |
-| 安全鉴权 | `ADMIN_TOKEN` | 空 | 可选管理员 API/运维令牌；可与账号密码并存，用于脚本调用或后台重置密码 |
+| 安全鉴权 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 空 | 可选首次启动单管理员引导账号密码（须同时配置，绝不覆盖已有密码） |
+| 安全鉴权 | `ADMIN_AUTO_BOOTSTRAP` | `1` | 公开模式空库且无令牌/预设账号时是否自动生成 `admin` + 一次性随机初始密码 |
+| 安全鉴权 | `ADMIN_TOKEN` | 空 | 可选管理员 API/运维令牌；可与账号密码并存 |
+| 安全鉴权 | `SESSION_COOKIE_SECURE` | `auto` | Session Cookie `Secure` 标志策略（`auto` / `true` / `false`） |
 | 安全鉴权 | `APP_SECRET_KEY` / `APP_SECRET_KEY_PREVIOUS` | 空 | 可选 Fernet 静态加密主密钥与轮换期旧主密钥，用于加密库内 AI/推送凭据 |
-| 安全限流 | `CORS_ALLOW_ORIGINS` | `*` | 允许跨域来源白名单（逗号分隔） |
-| 安全限流 | `RATE_LIMIT_ENABLED` | `1` | 是否启用服务端滑动窗口限流 |
+| 安全限流 | `CORS_ALLOW_ORIGINS` / `RATE_LIMIT_ENABLED` | `*` / `1` | 跨域来源白名单与服务端滑动窗口限流开关 |
 | 安全限流 | `TRUST_PROXY_HEADERS` / `TRUSTED_PROXY_IPS` | `0` / `127.0.0.0/8,::1/128` | 是否由应用层信任反代 `X-Forwarded-For` / `X-Real-IP` 及可信反代 CIDR 白名单 |
-| 缓存与时区 | `API_CACHE_TTL_SECONDS` / `DISPLAY_TIMEZONE` | `30` / `Asia/Shanghai` | 只读接口有界 LRU+TTL 缓存秒数与展示/日聚合/简报期次时区（`DISPLAY_TIMEZONE` 支持后台「AI 与运行参数 → 系统运行参数」在线热调整，环境变量兜底） |
-| 采集调度 | `NODESEEK_RSS_URL` / `SYNC_INTERVAL_SECONDS` | `https://rss.nodeseek.com/` / `120` | 官方 RSS 地址（支持后台「AI 与运行参数 → 系统运行参数」在线热调整，防 SSRF）与默认采集间隔（30~86400 秒；支持后台顶部一键开关或「采集与运维」在线热调整） |
-| 采集调度 | `ENABLE_SCHEDULER` / `WORKER_HEARTBEAT_FILE` | `1`（Docker web `0`） / `/tmp/vps-radar-worker.heartbeat` | 是否在 Web 进程内启调度器、独立 Worker 心跳文件路径 |
 | 日志 | `LOG_LEVEL` | `INFO` | 服务端与 Worker 统一日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
-| 行情与推送 | `MEDIAN_WINDOW_DAYS` / `NOTIFY_ALLOW_PRIVATE_URLS` | `30` / `0` | 基准中位数滑动窗口天数（7~365，支持后台「AI 与运行参数 → 系统运行参数」在线热调整，环境变量兜底）；是否允许向内网/本机出站（推送与 RSS 防 SSRF 默认关） |
-| AI 提纯 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_TIMEOUT_SECONDS` | 空 / 空 / 空 / `15` | 可选环境变量级 OpenAI 兼容配置（后台数据库配置优先） |
-| 默认汇率 | `FX_USD_CNY` / `FX_CAD_CNY` / `FX_EUR_CNY` / `FX_HKD_CNY` / `FX_JPY_CNY` | `7.25` / `5.25` / `7.85` / `0.93` / `0.048` | 各币种对人民币默认汇率（管理后台可动态覆盖与重置） |
+| 特殊网络（按需） | `NODESEEK_RSS_URL` | 内置 `https://rss.nodeseek.com/` | 可选：显式配置固定内网 RSS 反代时自动仅对该单一精确 URL 首跳放行私网反代（仍严禁云元数据与私网重定向，无需开全局内网） |
+| 特殊网络（按需） | `RSS_USE_SYSTEM_PROXY` / `NOTIFY_ALLOW_PRIVATE_URLS` | `auto` / `0` | RSS 系统代理策略（仅在本地模式 `PUBLIC_MODE=0` 生效，公网模式始终严格直连）；仅需内网推送 Bark/Webhook 时才开启 `NOTIFY_ALLOW_PRIVATE_URLS=1` |
+| 调度器（按需） | `ENABLE_SCHEDULER` | `1` | Web 内置调度器开关（默认开启：检测到活跃独立 Worker 自动退让，单容器仅跑 web 自动接管） |
 
 ---
 

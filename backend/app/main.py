@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
 import secrets
 import threading
@@ -55,6 +56,8 @@ from app.admin_store import (
     RUNTIME_SESSION_TTL_MAX_HOURS,
     RUNTIME_SESSION_TTL_MIN_HOURS,
     RUNTIME_TIMEZONE_MAX_LEN,
+    acquire_or_renew_scheduler_lease_with_generation,
+    acquire_or_renew_web_scheduler_lease,
     bump_watchlist_revision_in_conn,
     create_admin_vendor,
     delete_admin_vendor,
@@ -73,9 +76,14 @@ from app.admin_store import (
     get_public_ai_settings,
     get_public_notify_settings,
     get_rss_sync_settings,
+    get_scheduler_runtime_status,
+    is_external_worker_alive,
     list_admin_vendors,
     read_rss_sync_settings_state,
+    read_rss_sync_settings_state_detail,
     read_runtime_settings_state,
+    read_runtime_settings_state_detail,
+    release_web_scheduler_lease,
     renew_op_heartbeat,
     reset_default_vendors,
     reset_fx_settings,
@@ -746,6 +754,9 @@ _SCHEDULER_SIGNAL_LOCK = threading.Lock()
 _scheduler_wakeup_event: asyncio.Event | None = None
 _scheduler_event_loop: asyncio.AbstractEventLoop | None = None
 _SCHEDULER_CONFIG_POLL_SECONDS = 5.0
+_SCHEDULER_STANDBY_POLL_SECONDS = 15.0
+_SCHEDULER_LEASE_TTL_SECONDS = 90.0
+_SCHEDULER_DIGEST_INTERVAL_SECONDS = 60.0
 
 
 def _notify_scheduler_config_changed() -> None:
@@ -830,118 +841,371 @@ async def _wait_stop_or_wakeup(
     return "timeout"
 
 
+_ORIG_ACQUIRE_WEB_LEASE = acquire_or_renew_web_scheduler_lease
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _supports_lease_check(fn: Any) -> bool:
+    return _supports_kwarg(fn, "lease_check")
+
+
+def _acquire_web_lease_with_gen(
+    owner_id: str,
+    ttl_seconds: float,
+    *,
+    for_active_run: bool = False,
+) -> tuple[bool, int | None]:
+    if acquire_or_renew_web_scheduler_lease is not _ORIG_ACQUIRE_WEB_LEASE:
+        ok = bool(acquire_or_renew_web_scheduler_lease(owner_id, ttl_seconds))
+        return ok, (1 if ok else None)
+    return acquire_or_renew_scheduler_lease_with_generation(
+        owner_id,
+        "web_scheduler",
+        ttl_seconds=ttl_seconds,
+        for_active_run=for_active_run,
+    )
+
+
+def _start_scheduler_lease_renewer(
+    owner_id: str,
+    *,
+    expected_generation: int | None = None,
+    ttl_seconds: float,
+    renew_interval_seconds: float,
+) -> tuple[threading.Event, threading.Event, threading.Thread]:
+    """
+    在 Web 内置调度器执行长耗时同步或简报期间，后台定期保活续约统一执行租约（for_active_run=True）：
+    - 在途任务期间即使独立 Worker 刚上线，仍保活至本轮结束，杜绝与 Worker 重叠；
+    - 仅当租约真正失权、过期或代次变更时才置位 lease_lost_event 并退出。
+    """
+    stop_event = threading.Event()
+    lease_lost_event = threading.Event()
+    wait_interval = max(0.02, float(renew_interval_seconds))
+
+    def _loop() -> None:
+        while not stop_event.wait(wait_interval):
+            try:
+                still_owner, renewed_gen = _acquire_web_lease_with_gen(
+                    owner_id,
+                    ttl_seconds,
+                    for_active_run=True,
+                )
+                if not still_owner or (
+                    expected_generation is not None and renewed_gen != expected_generation
+                ):
+                    lease_lost_event.set()
+                    logger.info(
+                        "Web 内置调度器任务执行期间租约已失权或代次变更，停止续约（%s）",
+                        owner_id,
+                    )
+                    break
+            except Exception:
+                lease_lost_event.set()
+                logger.warning("Web 内置调度器后台续约异常（%s）", owner_id, exc_info=True)
+                break
+
+    thread = threading.Thread(
+        target=_loop,
+        name=f"web-sched-lease-{owner_id[-8:]}",
+        daemon=True,
+    )
+    thread.start()
+    return stop_event, lease_lost_event, thread
+
+
 async def _rss_scheduler_loop(
     stop_event: asyncio.Event,
     wakeup_event: asyncio.Event | None = None,
     *,
     poll_interval: float = _SCHEDULER_CONFIG_POLL_SECONDS,
+    standby_interval: float = _SCHEDULER_STANDBY_POLL_SECONDS,
+    lease_ttl_seconds: float = _SCHEDULER_LEASE_TTL_SECONDS,
+    lease_renew_interval: float | None = None,
+    digest_interval: float = _SCHEDULER_DIGEST_INTERVAL_SECONDS,
+    owner_id: str | None = None,
     monotonic_fn: Any = time.monotonic,
 ) -> None:
     wake = wakeup_event if wakeup_event is not None else asyncio.Event()
+    effective_owner_id = owner_id or f"web:{os.getpid()}:{secrets.token_hex(4)}"
     effective_poll = max(0.01, float(poll_interval))
+    effective_standby = max(0.01, float(standby_interval))
+    effective_lease_ttl = max(0.2, float(lease_ttl_seconds))
+    effective_digest_interval = max(1.0, float(digest_interval))
+    effective_lease_renew = (
+        max(0.02, float(lease_renew_interval))
+        if lease_renew_interval is not None
+        else max(0.05, min(effective_lease_ttl / 3.0, 30.0))
+    )
+
     last_logged_state: tuple[bool, int] | str | None = None
     last_valid_cfg: tuple[bool, int] | None = None
     consecutive_failures = 0
+    holds_lease = False
+    lease_generation: int | None = None
+    last_lease_renew_at = -1e18
+    last_digest_check_at: float | None = None
 
-    while not stop_event.is_set():
-        wake.clear()
-        read_status, effective_cfg = await _read_scheduler_rss_config(last_valid_cfg)
-        if stop_event.is_set():
-            return
+    async def _check_leadership(
+        *, force_renew: bool = False
+    ) -> Literal["leader", "external_worker", "lease_standby"]:
+        nonlocal holds_lease, lease_generation, last_lease_renew_at
+        worker_alive, _ = await run_in_threadpool(is_external_worker_alive)
+        if worker_alive:
+            if holds_lease:
+                await run_in_threadpool(release_web_scheduler_lease, effective_owner_id)
+                holds_lease = False
+                lease_generation = None
+            return "external_worker"
 
-        if effective_cfg is None:
-            # 首次冷启动即遇配置读取异常：保守暂不启动自动采集，等待下次轮询或唤醒重试
-            consecutive_failures = 0
-            if last_logged_state != "cold_error":
-                logger.warning("RSS 后台定时同步首次读取配置失败，暂不启动自动采集，等待配置恢复")
-                last_logged_state = "cold_error"
-            await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
-            continue
+        now_real = time.monotonic()
+        if (
+            holds_lease
+            and lease_generation is not None
+            and not force_renew
+            and (now_real - last_lease_renew_at) < effective_lease_renew
+        ):
+            return "leader"
 
-        if read_status == "ok":
-            last_valid_cfg = effective_cfg
-        enabled, interval = effective_cfg
+        acquired, gen = await run_in_threadpool(
+            _acquire_web_lease_with_gen,
+            effective_owner_id,
+            effective_lease_ttl,
+            for_active_run=False,
+        )
+        holds_lease = bool(acquired and gen is not None)
+        lease_generation = gen if holds_lease else None
+        if holds_lease:
+            last_lease_renew_at = now_real
+            return "leader"
+        # 锁内原子判定可能因独立 Worker 刚上线而返回 False
+        worker_alive_after, _ = await run_in_threadpool(is_external_worker_alive)
+        return "external_worker" if worker_alive_after else "lease_standby"
 
-        if last_logged_state != (enabled, interval):
-            if enabled:
-                if last_logged_state is None or last_logged_state == "cold_error":
-                    logger.info("RSS 后台定时同步已启动，间隔 %s 秒", interval)
-                elif not last_logged_state[0]:
-                    logger.info("RSS 后台定时同步已恢复运行，当前间隔 %s 秒", interval)
-                else:
-                    logger.info(
-                        "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
-                        last_logged_state[1],
-                        interval,
-                    )
-            else:
-                logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
-            last_logged_state = (enabled, interval)
-
-        if not enabled:
-            consecutive_failures = 0
-            await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
-            continue
-
+    async def _maybe_run_scheduled_digests() -> bool:
+        nonlocal last_digest_check_at, holds_lease, lease_generation, last_lease_renew_at
+        if not holds_lease or lease_generation is None:
+            return False
+        now_real = time.monotonic()
+        if last_digest_check_at is not None and (now_real - last_digest_check_at) < effective_digest_interval:
+            return True
+        # 触发简报前复验统一执行租约，未持租约绝不执行
+        digest_role = await _check_leadership(force_renew=True)
+        if digest_role != "leader" or lease_generation is None:
+            return False
+        last_digest_check_at = now_real
+        renew_stop, lease_lost, renew_thread = _start_scheduler_lease_renewer(
+            effective_owner_id,
+            expected_generation=lease_generation,
+            ttl_seconds=effective_lease_ttl,
+            renew_interval_seconds=effective_lease_renew,
+        )
         try:
-            result = await run_in_threadpool(sync_rss_once)
-            if isinstance(result, dict) and result.get("status") == "ok":
-                consecutive_failures = 0
-            else:
-                consecutive_failures += 1
+            from app.digest import maybe_run_scheduled_digests
+
+            await run_in_threadpool(maybe_run_scheduled_digests)
         except asyncio.CancelledError:
             raise
         except Exception:
-            consecutive_failures += 1
-            logger.exception("RSS 后台定时同步发生未捕获异常，将退避后继续运行")
+            logger.warning("Web 内置调度器定时简报检查异常（已隔离）", exc_info=True)
+        finally:
+            renew_stop.set()
+            await run_in_threadpool(renew_thread.join, 1.0)
+        if lease_lost.is_set():
+            holds_lease = False
+            lease_generation = None
+            return False
+        last_lease_renew_at = time.monotonic()
+        return True
 
-        round_finished_at = float(monotonic_fn())
-        wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
-        if consecutive_failures > 0:
-            logger.warning(
-                "RSS 后台同步连续失败 %s 次，将在 %s 秒后重试",
-                consecutive_failures,
-                wait_seconds,
-            )
-
+    try:
         while not stop_event.is_set():
-            elapsed = float(monotonic_fn()) - round_finished_at
-            remaining = wait_seconds - elapsed
-            if remaining <= 0:
-                break
-
-            sleep_slice = min(effective_poll, remaining)
-            reason = await _wait_stop_or_wakeup(stop_event, wake, sleep_slice)
-            if reason == "stop":
-                return
-
             wake.clear()
-            poll_status, polled_cfg = await _read_scheduler_rss_config(last_valid_cfg)
+            role = await _check_leadership(force_renew=True)
             if stop_event.is_set():
                 return
-            if poll_status != "ok" or polled_cfg is None:
+
+            if role == "external_worker":
+                consecutive_failures = 0
+                if last_logged_state != "external_worker":
+                    logger.info("检测到活跃独立 Worker 进程，Web 内置调度器自动退让并待命")
+                    last_logged_state = "external_worker"
+                await _wait_stop_or_wakeup(stop_event, wake, effective_standby)
                 continue
 
-            last_valid_cfg = polled_cfg
-            new_enabled, new_interval = polled_cfg
-
-            if not new_enabled:
-                if last_logged_state != (new_enabled, new_interval):
-                    logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
-                    last_logged_state = (new_enabled, new_interval)
+            if role == "lease_standby":
                 consecutive_failures = 0
-                break
+                if last_logged_state != "lease_standby":
+                    logger.info("已有其他 Web 进程持有内置调度器租约，当前进程保持待命（%s）", effective_owner_id)
+                    last_logged_state = "lease_standby"
+                await _wait_stop_or_wakeup(stop_event, wake, effective_standby)
+                continue
 
-            if new_interval != interval:
-                if last_logged_state != (new_enabled, new_interval):
-                    logger.info(
-                        "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
-                        interval,
-                        new_interval,
-                    )
-                    last_logged_state = (new_enabled, new_interval)
-                interval = new_interval
-                wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
+            read_status, effective_cfg = await _read_scheduler_rss_config(last_valid_cfg)
+            if stop_event.is_set():
+                return
+
+            if effective_cfg is None:
+                # 首次冷启动即遇配置读取异常：保守暂不启动自动采集，等待下次轮询或唤醒重试
+                consecutive_failures = 0
+                if last_logged_state != "cold_error":
+                    logger.warning("RSS 后台定时同步首次读取配置失败，暂不启动自动采集，等待配置恢复")
+                    last_logged_state = "cold_error"
+                await _maybe_run_scheduled_digests()
+                await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
+                continue
+
+            if read_status == "ok":
+                last_valid_cfg = effective_cfg
+            enabled, interval = effective_cfg
+
+            if last_logged_state != (enabled, interval):
+                if enabled:
+                    if not isinstance(last_logged_state, tuple):
+                        logger.info("RSS 后台定时同步已启动，间隔 %s 秒", interval)
+                    elif not last_logged_state[0]:
+                        logger.info("RSS 后台定时同步已恢复运行，当前间隔 %s 秒", interval)
+                    else:
+                        logger.info(
+                            "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
+                            last_logged_state[1],
+                            interval,
+                        )
+                else:
+                    logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
+                last_logged_state = (enabled, interval)
+
+            if not enabled:
+                consecutive_failures = 0
+                await _maybe_run_scheduled_digests()
+                await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
+                continue
+
+            # 派发前复验：读取配置后、调用 sync_rss_once 前最后一刻再次确认仍持有有效执行租约
+            pre_dispatch_role = await _check_leadership(force_renew=True)
+            if stop_event.is_set():
+                return
+            if pre_dispatch_role != "leader" or lease_generation is None:
+                consecutive_failures = 0
+                continue
+
+            active_gen = lease_generation
+            renew_stop, lease_lost, renew_thread = _start_scheduler_lease_renewer(
+                effective_owner_id,
+                expected_generation=active_gen,
+                ttl_seconds=effective_lease_ttl,
+                renew_interval_seconds=effective_lease_renew,
+            )
+            try:
+                sync_kwargs: dict[str, Any] = {}
+                if _supports_kwarg(sync_rss_once, "lease_check"):
+                    sync_kwargs["lease_check"] = lambda: not lease_lost.is_set()
+                if _supports_kwarg(sync_rss_once, "scheduler_lease"):
+                    sync_kwargs["scheduler_lease"] = (effective_owner_id, active_gen)
+                result = await run_in_threadpool(sync_rss_once, **sync_kwargs)
+                if isinstance(result, dict) and result.get("lease_lost"):
+                    lease_lost.set()
+                elif isinstance(result, dict) and result.get("status") == "ok":
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                consecutive_failures += 1
+                logger.exception("RSS 后台定时同步发生未捕获异常，将退避后继续运行")
+            finally:
+                renew_stop.set()
+                await run_in_threadpool(renew_thread.join, 1.0)
+
+            if stop_event.is_set():
+                return
+            if lease_lost.is_set():
+                holds_lease = False
+                lease_generation = None
+                consecutive_failures = 0
+                continue
+
+            post_role = await _check_leadership(force_renew=True)
+            if post_role != "leader":
+                continue
+            still_leader = await _maybe_run_scheduled_digests()
+            if not still_leader:
+                continue
+
+            round_finished_at = float(monotonic_fn())
+            wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
+            if consecutive_failures > 0:
+                logger.warning(
+                    "RSS 后台同步连续失败 %s 次，将在 %s 秒后重试",
+                    consecutive_failures,
+                    wait_seconds,
+                )
+
+            while not stop_event.is_set():
+                elapsed = float(monotonic_fn()) - round_finished_at
+                remaining = wait_seconds - elapsed
+                if remaining <= 0:
+                    break
+
+                sleep_slice = min(effective_poll, remaining)
+                reason = await _wait_stop_or_wakeup(stop_event, wake, sleep_slice)
+                if reason == "stop":
+                    return
+
+                wake.clear()
+                role = await _check_leadership()
+                if stop_event.is_set():
+                    return
+                if role != "leader":
+                    break
+
+                still_leader = await _maybe_run_scheduled_digests()
+                if stop_event.is_set():
+                    return
+                if not still_leader:
+                    break
+
+                poll_status, polled_cfg = await _read_scheduler_rss_config(last_valid_cfg)
+                if stop_event.is_set():
+                    return
+                if poll_status != "ok" or polled_cfg is None:
+                    continue
+
+                last_valid_cfg = polled_cfg
+                new_enabled, new_interval = polled_cfg
+
+                if not new_enabled:
+                    if last_logged_state != (new_enabled, new_interval):
+                        logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
+                        last_logged_state = (new_enabled, new_interval)
+                    consecutive_failures = 0
+                    break
+
+                if new_interval != interval:
+                    if last_logged_state != (new_enabled, new_interval):
+                        logger.info(
+                            "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
+                            interval,
+                            new_interval,
+                        )
+                        last_logged_state = (new_enabled, new_interval)
+                    interval = new_interval
+                    wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
+    finally:
+        if holds_lease:
+            try:
+                release_web_scheduler_lease(effective_owner_id)
+            except Exception:
+                pass
 
 
 @asynccontextmanager
@@ -957,8 +1221,21 @@ async def lifespan(_app: FastAPI):
         _scheduler_wakeup_event = wakeup_event
         _scheduler_event_loop = running_loop
     scheduler_task: asyncio.Task[None] | None = None
+    scheduler_owner_id: str | None = None
     if is_scheduler_enabled():
-        scheduler_task = asyncio.create_task(_rss_scheduler_loop(stop_event, wakeup_event))
+        scheduler_owner_id = f"web:{os.getpid()}:{secrets.token_hex(4)}"
+        # 启动阶段同步预抢占一次租约，确保首个状态请求即可准确反映有效执行权（若有活跃 Worker 则自动退让）
+        try:
+            await run_in_threadpool(
+                acquire_or_renew_web_scheduler_lease,
+                scheduler_owner_id,
+                _SCHEDULER_LEASE_TTL_SECONDS,
+            )
+        except Exception:
+            pass
+        scheduler_task = asyncio.create_task(
+            _rss_scheduler_loop(stop_event, wakeup_event, owner_id=scheduler_owner_id)
+        )
     try:
         yield
     finally:
@@ -973,6 +1250,11 @@ async def lifespan(_app: FastAPI):
             try:
                 await scheduler_task
             except asyncio.CancelledError:
+                pass
+        if scheduler_owner_id is not None:
+            try:
+                await run_in_threadpool(release_web_scheduler_lease, scheduler_owner_id)
+            except Exception:
                 pass
         close_llm_client()
         dispose_all_engines()
@@ -1695,15 +1977,31 @@ def api_admin_update_digest_settings(body: DigestSettingsUpdateBody) -> dict[str
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+def _enrich_rss_sync_response(cfg: dict[str, Any]) -> dict[str, Any]:
+    runtime = get_scheduler_runtime_status()
+    status_ok = bool(runtime.get("status_ok", False))
+    return {
+        **cfg,
+        "scheduler_enabled": bool(runtime["scheduler_enabled"]),
+        "effective_runner": runtime["effective_runner"] if status_ok else "unknown",
+        "worker_alive": bool(runtime["worker_alive"]) if status_ok else False,
+        "worker_last_heartbeat_at": runtime["worker_last_heartbeat_at"] if status_ok else None,
+        "runtime_status_error": not status_ok,
+    }
+
+
 @app.get("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
-def api_admin_get_rss_sync_settings() -> dict[str, Any]:
-    state, cfg = read_rss_sync_settings_state()
+def api_admin_get_rss_sync_settings():
+    state, cfg, error_code = read_rss_sync_settings_state_detail()
     if state == "error" or cfg is None:
-        raise HTTPException(
-            status_code=503,
-            detail="读取 RSS 定时采集配置失败或配置内容损坏，请检查数据库后重试",
+        code = error_code or "storage_unavailable"
+        detail = (
+            "数据库中 RSS 定时采集配置内容已损坏，请排查或在确认后恢复默认配置"
+            if code == "config_corrupted"
+            else "读取 RSS 定时采集配置失败（数据库暂不可用），请稍后重试"
         )
-    return cfg
+        return JSONResponse(status_code=503, content={"detail": detail, "error_code": code})
+    return _enrich_rss_sync_response(cfg)
 
 
 @app.put("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
@@ -1716,7 +2014,7 @@ def api_admin_update_rss_sync_settings(body: RssSyncSettingsUpdateBody) -> dict[
         raise HTTPException(status_code=503, detail=str(exc)) from None
     api_cache.clear()
     _notify_scheduler_config_changed()
-    return saved
+    return _enrich_rss_sync_response(saved)
 
 
 @app.patch("/api/admin/settings/rss-sync/enabled", dependencies=[Depends(_require_admin)])
@@ -1729,7 +2027,7 @@ def api_admin_toggle_rss_sync_enabled(body: RssSyncToggleBody) -> dict[str, Any]
         raise HTTPException(status_code=503, detail=str(exc)) from None
     api_cache.clear()
     _notify_scheduler_config_changed()
-    return saved
+    return _enrich_rss_sync_response(saved)
 
 
 @app.delete("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
@@ -1740,17 +2038,20 @@ def api_admin_reset_rss_sync_settings() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     api_cache.clear()
     _notify_scheduler_config_changed()
-    return reset
+    return _enrich_rss_sync_response(reset)
 
 
 @app.get("/api/admin/settings/runtime", dependencies=[Depends(_require_admin)])
-def api_admin_get_runtime_settings() -> dict[str, Any]:
-    state, cfg = read_runtime_settings_state()
+def api_admin_get_runtime_settings():
+    state, cfg, error_code = read_runtime_settings_state_detail()
     if state == "error" or cfg is None:
-        raise HTTPException(
-            status_code=503,
-            detail="读取系统运行参数失败或配置内容损坏，请检查数据库后重试",
+        code = error_code or "storage_unavailable"
+        detail = (
+            "数据库中系统运行参数内容已损坏，请排查或在确认后恢复默认配置"
+            if code == "config_corrupted"
+            else "读取系统运行参数失败（数据库暂不可用），请稍后重试"
         )
+        return JSONResponse(status_code=503, content={"detail": detail, "error_code": code})
     return cfg
 
 

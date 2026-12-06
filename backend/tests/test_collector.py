@@ -1255,6 +1255,7 @@ def test_web_rss_scheduler_loop_hot_reload_pause_resume_and_shorten(monkeypatch)
     import asyncio
     from app import main as main_mod
 
+    init_db()
     state: dict[str, object] = {"status": "ok", "enabled": False, "interval_seconds": 3600}
     fake_clock = {"now": 1000.0}
     sync_calls: list[float] = []
@@ -1357,6 +1358,7 @@ def test_web_rss_scheduler_cold_start_error_short_to_long_and_backoff_controls(m
     import asyncio
     from app import main as main_mod
 
+    init_db()
     state: dict[str, object] = {"status": "error", "enabled": True, "interval_seconds": 31}
     fake_clock = {"now": 2000.0}
     sync_outcomes = [
@@ -1473,6 +1475,7 @@ def test_web_rss_scheduler_cold_start_error_short_to_long_and_backoff_controls(m
 def test_worker_loop_hot_reload_pause_resume_shorten_and_db_error(tmp_path, monkeypatch):
     from app import digest as digest_mod
 
+    init_db()
     hb_file = tmp_path / "worker_hot.heartbeat"
     monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
 
@@ -1571,6 +1574,7 @@ def test_worker_cold_start_error_sigterm_guards_short_to_long_and_backoff(tmp_pa
     """P1-1 & P1-5: Worker 冷启动读错保守暂停、SIGTERM 不启动新采集、短转长平滑推迟、退避期改频次/暂停。"""
     from app import digest as digest_mod
 
+    init_db()
     hb_file = tmp_path / "worker_p15.heartbeat"
     monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
 
@@ -1781,6 +1785,7 @@ def test_worker_both_config_and_digest_blocked_still_refreshes_heartbeat_and_exi
     import time as time_mod
     from app import digest as digest_mod
 
+    init_db()
     hb_file = tmp_path / "worker_dual_block.heartbeat"
     monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
 
@@ -1881,6 +1886,7 @@ def test_worker_deadline_slow_config_read_defers_sync_without_extra_round(
     import time as time_mod
     from app import digest as digest_mod
 
+    init_db()
     hb_file = tmp_path / f"worker_slow_deadline_{next_enabled}_{next_interval}.heartbeat"
     monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
 
@@ -2358,14 +2364,15 @@ def test_rss_system_proxy_mode_matrix_and_ssrf_guards(monkeypatch):
     assert get_rss_use_system_proxy() is False  # 公网模式 auto 默认严格关闭
 
     monkeypatch.setenv("RSS_USE_SYSTEM_PROXY", "1")
-    assert get_rss_use_system_proxy() is True  # 显式开启放行
+    assert get_rss_use_system_proxy() is False  # P1-1 收尾：公网模式即便设 RSS_USE_SYSTEM_PROXY=1 也始终禁用代理绕过
+
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    assert get_rss_use_system_proxy() is True  # 本地模式显式开启生效
 
     monkeypatch.setenv("RSS_USE_SYSTEM_PROXY", "0")
-    monkeypatch.setenv("PUBLIC_MODE", "0")
     assert get_rss_use_system_proxy() is False  # 显式关闭即使本地有代理也不走代理
 
     monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
-    monkeypatch.setenv("PUBLIC_MODE", "0")
     assert get_rss_use_system_proxy() is True  # 本地模式检测到 ALL_PROXY 自动开启
 
     # 2. PUBLIC_MODE=1 即使存在 ALL_PROXY，仍走 trust_env=False + 直连已验公网 IP
@@ -2450,6 +2457,1015 @@ def test_rss_system_proxy_mode_matrix_and_ssrf_guards(monkeypatch):
     with pytest.raises(AdminValidationError):
         collector._fetch_rss_response("https://rss.nodeseek.com/redir-private", {"User-Agent": "test"})
     assert proxy_visited == ["https://rss.nodeseek.com/redir-private"]
+
+
+def test_env_fixed_rss_url_fetch_ip_pinning_redirect_block_and_metadata_guard(tmp_path, monkeypatch):
+    """固定 NODESEEK_RSS_URL 单源内网反代抓取：允许精确首跳直连已验私网 IP，拦截重定向跳其他内网及云元数据段。"""
+    import socket as _socket
+    from app import admin_store as _admin_store
+    from app.admin_store import AdminValidationError
+
+    db_path = tmp_path / "env_fixed_rss_fetch.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("PUBLIC_MODE", "1")
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+    monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", ())
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. 字面内网 IP 精准匹配 NODESEEK_RSS_URL -> 允许 sync_rss_once 直连已验 IP + trust_env=False
+    monkeypatch.setenv("NODESEEK_RSS_URL", "http://10.0.0.5:8080/nodeseek")
+    observed: list[tuple[bool, str, str, str]] = []
+    orig_client = httpx.Client
+
+    def make_client(handler):
+        transport = httpx.MockTransport(handler)
+
+        def _factory(*args, **kwargs):
+            observed.append(
+                (bool(kwargs.get("trust_env")), "client", "", "")
+            )
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        return _factory
+
+    def ip_proxy_handler(request: httpx.Request) -> httpx.Response:
+        observed.append(
+            (False, str(request.url.host), request.headers.get("host", ""), str(request.url.path))
+        )
+        return httpx.Response(200, text=SAMPLE_RSS, request=request)
+
+    monkeypatch.setattr(collector.httpx, "Client", make_client(ip_proxy_handler))
+    res = collector.sync_rss_once(db_path=db_path)
+    assert res["status"] == "ok"
+    assert res["fetched"] >= 1
+    assert observed == [
+        (False, "client", "", ""),
+        (False, "10.0.0.5", "10.0.0.5:8080", "/nodeseek"),
+    ]
+
+    # 2. 解析到私网 IP 10.0.0.5 的内网域名精确匹配 NODESEEK_RSS_URL -> DNS 解析后直连 10.0.0.5 并保留 Host
+    monkeypatch.setenv("NODESEEK_RSS_URL", "http://rss-proxy.internal:8080/nodeseek")
+    monkeypatch.setattr(
+        _admin_store.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: (
+            [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port or 8080)))]
+            if host == "rss-proxy.internal"
+            else [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("169.254.169.254", int(port or 80)))]
+        ),
+    )
+    observed.clear()
+    res_domain = collector.sync_rss_once(db_path=db_path)
+    assert res_domain["status"] == "ok"
+    assert observed == [
+        (False, "client", "", ""),
+        (False, "10.0.0.5", "rss-proxy.internal:8080", "/nodeseek"),
+    ]
+
+    # 3. 固定内网反代返回 302 重定向到另一私网地址或重定向回自身固定私网 URL -> 均在 hop > 0 严格拦截拒绝
+    for redir_target in (
+        "http://10.0.0.99/secret",
+        "http://rss-proxy.internal:8080/nodeseek",
+        "http://10.0.0.5:8080/nodeseek",
+    ):
+        def _make_redir_handler(loc: str):
+            def _h(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(302, headers={"Location": loc}, request=request)
+            return _h
+
+        monkeypatch.setattr(collector.httpx, "Client", make_client(_make_redir_handler(redir_target)))
+        with pytest.raises(AdminValidationError) as exc_redir:
+            collector._fetch_rss_response("http://rss-proxy.internal:8080/nodeseek", {"User-Agent": "test"})
+        assert "NOTIFY_ALLOW_PRIVATE_URLS" not in str(exc_redir.value)
+
+    # 3b. 即便开启 NOTIFY_ALLOW_PRIVATE_URLS=1，重定向（hop > 0）跳转私网也必须严格拦截
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "1")
+    monkeypatch.setattr(
+        collector.httpx,
+        "Client",
+        make_client(lambda req: httpx.Response(302, headers={"Location": "http://10.0.0.99/secret"}, request=req)),
+    )
+    with pytest.raises(AdminValidationError):
+        collector._fetch_rss_response("http://rss-proxy.internal:8080/nodeseek", {"User-Agent": "test"})
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+
+    # 3c. P1-2：本地存在 ALL_PROXY（PUBLIC_MODE=0）时，固定私网 NODESEEK_RSS_URL 仍强制直连已验 IP（trust_env=False），绝不进代理绕过 DNS 校验
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+    monkeypatch.setenv("NODESEEK_RSS_URL", "http://rss-proxy.internal:8080/nodeseek")
+    observed.clear()
+    monkeypatch.setattr(collector.httpx, "Client", make_client(ip_proxy_handler))
+    res_proxy_bypass_guard = collector.sync_rss_once(db_path=db_path)
+    assert res_proxy_bypass_guard["status"] == "ok"
+    assert observed == [
+        (False, "client", "", ""),
+        (False, "10.0.0.5", "rss-proxy.internal:8080", "/nodeseek"),
+    ]
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.setenv("PUBLIC_MODE", "1")
+
+    # 4. P1-1：云元数据地址（含阿里云/AWS IPv6/Oracle/IPv4-mapped IPv6）无论写在 NODESEEK_RSS_URL
+    #    还是开启 NOTIFY_ALLOW_PRIVATE_URLS=1，字面 IP 与 DNS 解析一律硬拒绝
+    metadata_urls = (
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://[fd00:ec2::254]/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://[::ffff:100.100.100.200]/latest/meta-data",
+        "http://[::ffff:0.0.0.0]/rss",
+    )
+    for allow_priv in ("0", "1"):
+        monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", allow_priv)
+        for m_url in metadata_urls:
+            monkeypatch.setenv("NODESEEK_RSS_URL", m_url)
+            with pytest.raises(AdminValidationError):
+                collector._fetch_rss_response(m_url, {"User-Agent": "test"})
+
+        # DNS 解析到阿里云/AWS 元数据 IP 同样在任何开关下硬拒绝
+        monkeypatch.setenv("NODESEEK_RSS_URL", "http://meta-alias.internal/latest")
+        for resolved_meta_ip in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254", "::ffff:100.100.100.200"):
+            monkeypatch.setattr(
+                _admin_store.socket,
+                "getaddrinfo",
+                lambda host, port, *a, _ip=resolved_meta_ip, **kw: [
+                    (_socket.AF_INET6 if ":" in _ip else _socket.AF_INET, _socket.SOCK_STREAM, 6, "", (_ip, int(port or 80)))
+                ],
+            )
+            with pytest.raises(AdminValidationError):
+                collector._fetch_rss_response("http://meta-alias.internal/latest", {"User-Agent": "test"})
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+
+
+def test_worker_db_heartbeat_lifecycle_web_yield_and_multi_web_lease_failover(tmp_path, monkeypatch):
+    """验证独立 Worker 共享 DB 心跳写入/退出清理、Web 调度器自动退让与多 Web Worker 单实例租约竞争及接管。"""
+    import asyncio
+    from app import admin_store as _admin_store
+    from app import digest as digest_mod
+    from app import main as main_mod
+
+    db_path = tmp_path / "scheduler_coord.db"
+    hb_file = tmp_path / "worker_coord.heartbeat"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("ENABLE_SCHEDULER", "1")
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. worker.main() 启动写共享 DB 心跳，优雅退出 finally 时清理该键
+    seen_alive_during_worker = {"alive": False, "ts_iso": None}
+
+    def fake_worker_loop(path):
+        alive, ts_iso = _admin_store.is_external_worker_alive(db_path=db_path)
+        seen_alive_during_worker["alive"] = alive
+        seen_alive_during_worker["ts_iso"] = ts_iso
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "run_worker_loop", fake_worker_loop)
+    monkeypatch.setattr(worker, "dispose_all_engines", lambda: None)
+    rc = worker.main(["--heartbeat-file", str(hb_file)])
+    assert rc == 0
+    assert seen_alive_during_worker["alive"] is True
+    assert isinstance(seen_alive_during_worker["ts_iso"], str) and seen_alive_during_worker["ts_iso"]
+    alive_after_exit, _ = _admin_store.is_external_worker_alive(db_path=db_path)
+    assert alive_after_exit is False
+
+    # 2. worker_heartbeat 活跃时：Web _rss_scheduler_loop 自动退让不执行 sync_rss_once()
+    _admin_store.save_rss_sync_settings({"enabled": True, "interval_seconds": 30}, db_path=db_path)
+    assert _admin_store.write_worker_heartbeat_db(pid=22222, db_path=db_path) is True
+    web_sync_calls: list[str] = []
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+
+    async def _run_yield_check():
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        monkeypatch.setattr(
+            main_mod,
+            "sync_rss_once",
+            lambda: (web_sync_calls.append("ran") or {"status": "ok"}),
+        )
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_ev,
+                wake_ev,
+                poll_interval=0.03,
+                standby_interval=0.03,
+                owner_id="web:yield:1",
+            )
+        )
+        try:
+            await asyncio.sleep(0.12)
+        finally:
+            stop_ev.set()
+            wake_ev.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run_yield_check())
+    assert web_sync_calls == []
+
+    # 3. 无活跃 worker 时：两个 Web Worker 竞争租约仅 1 个执行，主释放后备用自动接管
+    _admin_store.clear_worker_heartbeat_db(db_path=db_path)
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:w1", ttl_seconds=90, db_path=db_path) is True
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:w2", ttl_seconds=90, db_path=db_path) is False
+    # 自己续约仍返回 True
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:w1", ttl_seconds=90, db_path=db_path) is True
+    # 非持有者释放不能删掉持有者的租约
+    _admin_store.release_web_scheduler_lease("web:w2", db_path=db_path)
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:w2", ttl_seconds=90, db_path=db_path) is False
+    # 持有者释放后，备用立即抢占接管
+    _admin_store.release_web_scheduler_lease("web:w1", db_path=db_path)
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:w2", ttl_seconds=90, db_path=db_path) is True
+    _admin_store.release_web_scheduler_lease("web:w2", db_path=db_path)
+
+    # 双并发 _rss_scheduler_loop 实测：仅 1 个拿到租约执行采集；主停止释放后备用自动接管执行
+    async def _run_dual_web_failover():
+        stop1, wake1 = asyncio.Event(), asyncio.Event()
+        stop2, wake2 = asyncio.Event(), asyncio.Event()
+        first_done = asyncio.Event()
+        second_done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        runs: list[int] = []
+
+        def tracked_sync():
+            runs.append(1)
+            if len(runs) == 1:
+                loop.call_soon_threadsafe(first_done.set)
+            elif len(runs) == 2:
+                loop.call_soon_threadsafe(second_done.set)
+            return {"status": "ok"}
+
+        monkeypatch.setattr(main_mod, "sync_rss_once", tracked_sync)
+        _admin_store.save_rss_sync_settings({"enabled": True, "interval_seconds": 3600}, db_path=db_path)
+
+        t1 = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop1,
+                wake1,
+                poll_interval=0.03,
+                standby_interval=0.03,
+                owner_id="web:proc1",
+            )
+        )
+        try:
+            await asyncio.wait_for(first_done.wait(), timeout=2.0)
+            # 启动第 2 个 Web 进程：应因租约被 proc1 持有而待命，绝不重复抓取
+            t2 = asyncio.create_task(
+                main_mod._rss_scheduler_loop(
+                    stop2,
+                    wake2,
+                    poll_interval=0.03,
+                    standby_interval=0.03,
+                    owner_id="web:proc2",
+                )
+            )
+            try:
+                await asyncio.sleep(0.12)
+                assert len(runs) == 1
+
+                # 停止主 Web 进程（释放租约）-> 备用 Web 进程自动接管并执行新一轮采集
+                stop1.set()
+                wake1.set()
+                await asyncio.wait_for(t1, timeout=2.0)
+                await asyncio.wait_for(second_done.wait(), timeout=2.0)
+                assert len(runs) == 2
+            finally:
+                stop2.set()
+                wake2.set()
+                await asyncio.wait_for(t2, timeout=2.0)
+        finally:
+            if not t1.done():
+                stop1.set()
+                wake1.set()
+                await asyncio.wait_for(t1, timeout=2.0)
+
+    asyncio.run(_run_dual_web_failover())
+
+
+def test_worker_async_db_heartbeat_nonblocking_multi_instance_and_web_lease_hardening(tmp_path, monkeypatch):
+    """
+    P1-4 & P1-5 回归：
+    1) DB 心跳写入与清理永久阻塞时，Worker 本地心跳文件持续推进且 _STOP=True 后 <=1.5s 退出；
+    2) 多 Worker 实例共享 DB 心跳互不误删；
+    3) 缺表/DB 异常时 acquire_or_renew_web_scheduler_lease 严格返回 False；
+    4) 独立 Worker 心跳出现时，Web 续约立即失权并删除自身旧租约；
+    5) 长耗时采集期间后台续约保活租约，另一 Web 无法误抢占。
+    """
+    import asyncio
+    import threading
+    import time as time_mod
+    from sqlalchemy import text
+    from app import admin_store as _admin_store
+    from app.db import app_settings
+    from app import digest as digest_mod
+    from app import main as main_mod
+
+    db_path = tmp_path / "p14_p15.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. 多 Worker 实例隔离：两个实例写入心跳，退出清理其一后另一个仍保持 worker_alive=True
+    assert _admin_store.write_worker_heartbeat_db(instance_id="worker:inst-a", pid=1001, db_path=db_path) is True
+    assert _admin_store.write_worker_heartbeat_db(instance_id="worker:inst-b", pid=1002, db_path=db_path) is True
+    _admin_store.clear_worker_heartbeat_db(instance_id="worker:inst-a", db_path=db_path)
+    alive_b, ts_b = _admin_store.is_external_worker_alive(db_path=db_path)
+    assert alive_b is True and ts_b is not None
+    _admin_store.clear_worker_heartbeat_db(instance_id="worker:inst-b", db_path=db_path)
+    alive_none, _ = _admin_store.is_external_worker_alive(db_path=db_path)
+    assert alive_none is False
+
+    # 2. P1-4：DB 心跳写/清永久阻塞时，本地心跳文件仍准时推进且 SIGTERM (_STOP=True) 在 <=1.5s 内退出
+    hb_file = tmp_path / "blocked_db_hb.heartbeat"
+    write_block = threading.Event()
+    clear_block = threading.Event()
+    write_entered = threading.Event()
+    clear_entered = threading.Event()
+    file_writes = {"count": 0}
+    enough_file_writes = threading.Event()
+
+    def blocking_write_db(**_kw):
+        write_entered.set()
+        write_block.wait(5.0)
+        return False
+
+    def blocking_clear_db(**_kw):
+        clear_entered.set()
+        clear_block.wait(5.0)
+
+    orig_write_file = worker.write_heartbeat
+
+    def tracked_write_file(path=None, **kw):
+        res = orig_write_file(path, **kw)
+        file_writes["count"] += 1
+        if file_writes["count"] >= 3:
+            enough_file_writes.set()
+        return res
+
+    real_sleep = time_mod.sleep
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "DB_HEARTBEAT_CLEAR_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(worker, "_DB_HEARTBEAT_WRITER", worker._AsyncWorkerDbHeartbeat(fast_wait_seconds=0.02))
+    monkeypatch.setattr(worker, "write_worker_heartbeat_db", blocking_write_db)
+    monkeypatch.setattr(worker, "clear_worker_heartbeat_db", blocking_clear_db)
+    monkeypatch.setattr(worker, "write_heartbeat", tracked_write_file)
+    monkeypatch.setattr(worker, "dispose_all_engines", lambda: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        worker,
+        "read_rss_sync_settings_state",
+        lambda: (
+            "ok",
+            {
+                "enabled": False,
+                "interval_seconds": 120,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        ),
+    )
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+    monkeypatch.setattr(worker.time, "sleep", lambda _s: real_sleep(0.003))
+
+    worker_thread = threading.Thread(
+        target=worker.main,
+        args=(["--heartbeat-file", str(hb_file)],),
+        daemon=True,
+    )
+    try:
+        worker_thread.start()
+        assert write_entered.wait(timeout=2.0) is True
+        assert enough_file_writes.wait(timeout=3.0) is True
+        assert hb_file.is_file()
+
+        t0 = time_mod.monotonic()
+        worker._STOP = True
+        worker_thread.join(timeout=1.5)
+        elapsed = time_mod.monotonic() - t0
+        assert not worker_thread.is_alive(), "Worker 应在 <=1.5s 内退出而不被 DB 清理阻塞"
+        assert elapsed <= 1.5
+        # 串行收尾：释放阻塞写入后，收尾线程紧接着执行清理
+        write_block.set()
+        assert clear_entered.wait(timeout=1.0) is True
+    finally:
+        worker._STOP = True
+        write_block.set()
+        clear_block.set()
+        worker_thread.join(timeout=2.0)
+        worker._STOP = False
+
+    # 3. P1-5：app_settings 缺表时 acquire_or_renew_web_scheduler_lease 严格返回 False
+    with get_conn(db_path) as conn:
+        conn.execute(text("ALTER TABLE app_settings RENAME TO app_settings_bak"))
+        conn.commit()
+    try:
+        assert _admin_store.acquire_or_renew_web_scheduler_lease("web:missing_tbl", db_path=db_path) is False
+    finally:
+        with get_conn(db_path) as conn:
+            conn.execute(text("ALTER TABLE app_settings_bak RENAME TO app_settings"))
+            conn.commit()
+
+    # 4. P1-5：原子 Worker 优先交接 —— Web 持有租约期间 Worker 上线，Web 续约立即返回 False 并删除自身旧租约
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:holder", ttl_seconds=90, db_path=db_path) is True
+    assert _admin_store.write_worker_heartbeat_db(instance_id="worker:takeover", pid=3333, db_path=db_path) is True
+    assert _admin_store.acquire_or_renew_web_scheduler_lease("web:holder", ttl_seconds=90, db_path=db_path) is False
+    with get_conn(db_path) as conn:
+        lease_row = conn.execute(
+            select(app_settings.c.value_json).where(app_settings.c.key == _admin_store.WEB_SCHEDULER_LEASE_KEY)
+        ).first()
+        assert lease_row is None
+    _admin_store.clear_worker_heartbeat_db(instance_id="worker:takeover", db_path=db_path)
+
+    # 5. P1-5：长耗时采集超过租约 TTL（0.25s）时，后台续约线程持续保活租约，另一 Web 进程无法抢占
+    _admin_store.save_rss_sync_settings({"enabled": True, "interval_seconds": 3600}, db_path=db_path)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+
+    async def _run_long_sync_lease_renewal():
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        sync_started = threading.Event()
+        sync_done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_sync():
+            sync_started.set()
+            # 超过 0.25s 的租约 TTL，依赖 0.05s 后台续约线程保活
+            real_sleep(0.42)
+            loop.call_soon_threadsafe(sync_done.set)
+            return {"status": "ok"}
+
+        monkeypatch.setattr(main_mod, "sync_rss_once", slow_sync)
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_ev,
+                wake_ev,
+                poll_interval=0.05,
+                standby_interval=0.05,
+                lease_ttl_seconds=0.25,
+                lease_renew_interval=0.05,
+                owner_id="web:long_sync_owner",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(sync_started.wait, 2.0) is True
+            # 等超过单次 TTL（0.32s > 0.25s），确认另一个 Web 进程仍抢不到租约（证明后台续约生效）
+            await asyncio.sleep(0.32)
+            assert (
+                _admin_store.acquire_or_renew_web_scheduler_lease(
+                    "web:challenger", ttl_seconds=0.25, db_path=db_path
+                )
+                is False
+            )
+            await asyncio.wait_for(sync_done.wait(), timeout=2.0)
+        finally:
+            stop_ev.set()
+            wake_ev.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run_long_sync_lease_renewal())
+
+
+def test_p14_p15_serial_heartbeat_cleanup_unified_lease_recheck_and_lease_lost_write_guard(
+    tmp_path, monkeypatch
+):
+    """
+    P1-4 & P1-5 收尾回归：
+    1) _AsyncWorkerDbHeartbeat 串行收尾：在途 DB 写入阻塞期间调 clear_bounded(timeout=0.05) 准时返回，
+       放行阻塞写入后收尾线程将其清理干净，绝不残留在库中；
+    2) 旧 Web 在读配置期间被另一 Web 接管租约 -> 恢复后因派发前复验失败绝不调用 sync_rss_once()；
+    3) 独立 Worker 在 Web 持有有效租约期间不抢占重叠，待 Web 释放后平滑接管执行；
+    4) sync_rss_once(..., lease_check=lambda: False) 跳过写库与通知投递并返回 lease_lost=True。
+    """
+    import asyncio
+    import threading
+    import time as time_mod
+    from app import admin_store as _admin_store
+    from app import digest as digest_mod
+    from app import main as main_mod
+    from app import notifier as notifier_mod
+
+    db_path = tmp_path / "p14_p15_final.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. P1-4 收尾：在途 DB 写入被阻塞 -> clear_bounded(timeout=0.05) 准时返回 -> 放行写入后仍被收尾清理干净
+    writer = worker._AsyncWorkerDbHeartbeat(fast_wait_seconds=0.01)
+    write_started = threading.Event()
+    release_write = threading.Event()
+    orig_write_db = _admin_store.write_worker_heartbeat_db
+
+    def delayed_real_write_db(*args, **kwargs):
+        write_started.set()
+        release_write.wait(5.0)
+        return orig_write_db(*args, db_path=db_path, **kwargs)
+
+    monkeypatch.setattr(worker, "write_worker_heartbeat_db", delayed_real_write_db)
+    monkeypatch.setattr(
+        worker,
+        "clear_worker_heartbeat_db",
+        lambda instance_id=None: _admin_store.clear_worker_heartbeat_db(
+            instance_id=instance_id, db_path=db_path
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "release_scheduler_lease",
+        lambda owner_id: _admin_store.release_scheduler_lease(owner_id, db_path=db_path),
+    )
+    monkeypatch.setattr(
+        worker,
+        "acquire_or_renew_scheduler_lease",
+        lambda owner_id, runner_type, ttl_seconds=90: _admin_store.acquire_or_renew_scheduler_lease(
+            owner_id, runner_type, ttl_seconds=ttl_seconds, db_path=db_path
+        ),
+    )
+
+    inst_id = "worker:race-test:01"
+    assert writer.trigger(inst_id, pid=4242, now_ts=time_mod.time(), wait_seconds=0.0) is True
+    assert write_started.wait(timeout=2.0) is True
+
+    t0 = time_mod.monotonic()
+    finished = writer.clear_bounded(inst_id, timeout=0.05)
+    assert finished is False
+    assert (time_mod.monotonic() - t0) < 0.5
+    # 关闭中不再接受新写入
+    assert writer.trigger(inst_id, pid=4242, now_ts=time_mod.time(), wait_seconds=0.0) is False
+
+    # 放行延迟的在途写入并等待串行收尾线程执行完毕 -> 最终库中既无心跳也无租约
+    release_write.set()
+    assert writer._cleanup_thread is not None
+    writer._cleanup_thread.join(timeout=2.0)
+    assert not writer._cleanup_thread.is_alive()
+    alive_after, _ = _admin_store.is_external_worker_alive(db_path=db_path)
+    assert alive_after is False
+    assert _admin_store.get_scheduler_runtime_status(db_path=db_path)["effective_runner"] == "none"
+
+    # 2. P1-5 收尾：旧 Web 在读配置期间被另一 Web 接管租约 -> 派发前复验失败绝不调用 sync_rss_once()
+    sync_calls_old_web: list[int] = []
+    config_read_once = {"done": False}
+
+    def hijack_lease_during_config_read():
+        if not config_read_once["done"]:
+            config_read_once["done"] = True
+            # 模拟旧 Web 释放/租约过期并被另一 Web 接管
+            _admin_store.release_scheduler_lease("web:old", db_path=db_path)
+            assert (
+                _admin_store.acquire_or_renew_scheduler_lease(
+                    "web:new", "web_scheduler", ttl_seconds=90, db_path=db_path
+                )
+                is True
+            )
+        return (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 30,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": True,
+                "updated_at": None,
+            },
+        )
+
+    monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", hijack_lease_during_config_read)
+    monkeypatch.setattr(
+        main_mod,
+        "sync_rss_once",
+        lambda **_kw: (sync_calls_old_web.append(1) or {"status": "ok"}),
+    )
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+
+    async def _run_pre_dispatch_recheck():
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_ev,
+                wake_ev,
+                poll_interval=0.03,
+                standby_interval=0.03,
+                owner_id="web:old",
+            )
+        )
+        try:
+            await asyncio.sleep(0.12)
+        finally:
+            stop_ev.set()
+            wake_ev.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run_pre_dispatch_recheck())
+    assert config_read_once["done"] is True
+    assert sync_calls_old_web == []
+    _admin_store.release_scheduler_lease("web:new", db_path=db_path)
+
+    # 3. P1-5 收尾：独立 Worker 在 Web 持有有效租约期间不抢占重叠，待 Web 释放后平滑接管执行
+    assert (
+        _admin_store.acquire_or_renew_scheduler_lease(
+            "web:inflight", "web_scheduler", ttl_seconds=90, db_path=db_path
+        )
+        is True
+    )
+    assert (
+        _admin_store.acquire_or_renew_scheduler_lease(
+            "worker:handover", "external_worker", ttl_seconds=90, db_path=db_path
+        )
+        is False
+    )
+    worker_runs: list[int] = []
+    worker_ticks = {"n": 0}
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(
+        worker,
+        "read_rss_sync_settings_state",
+        lambda: (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 3600,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        ),
+    )
+
+    def worker_sync_stub(*, lease_check=None):
+        worker_runs.append(1)
+        worker._STOP = True
+        return True, {"status": "ok"}
+
+    def worker_tick_sleep(_s):
+        worker_ticks["n"] += 1
+        # 前 3 个 tick Web 仍持有有效租约：Worker 必须 0 次采集
+        if worker_ticks["n"] == 3:
+            assert worker_runs == []
+            _admin_store.release_scheduler_lease("web:inflight", db_path=db_path)
+        if worker_ticks["n"] > 10:
+            worker._STOP = True
+
+    monkeypatch.setattr(worker, "run_sync_iteration", worker_sync_stub)
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", lambda _p: None)
+    monkeypatch.setattr(worker.time, "sleep", worker_tick_sleep)
+    try:
+        worker.run_worker_loop(tmp_path / "handover.heartbeat", instance_id="worker:handover")
+    finally:
+        worker._STOP = False
+    assert worker_runs == [1]
+    assert _admin_store.get_scheduler_runtime_status(db_path=db_path)["effective_runner"] == "external_worker"
+    _admin_store.release_scheduler_lease("worker:handover", db_path=db_path)
+
+    # 4. P1-5 收尾：sync_rss_once 收到 lease_check() == False 时跳过写库与通知投递并返回 lease_lost=True
+    notify_calls: list[int] = []
+    monkeypatch.setattr(
+        notifier_mod,
+        "dispatch_notifications",
+        lambda *a, **kw: (notify_calls.append(1) or {}),
+    )
+    monkeypatch.setattr(
+        notifier_mod,
+        "retry_due_notifications",
+        lambda *a, **kw: (notify_calls.append(1) or {}),
+    )
+    monkeypatch.setattr(
+        collector,
+        "_fetch_rss_response",
+        lambda url, _headers: httpx.Response(200, text=SAMPLE_RSS, request=httpx.Request("GET", url)),
+    )
+    res_lost = collector.sync_rss_once(
+        db_path=db_path,
+        rss_url="https://rss.example.com/",
+        lease_check=lambda: False,
+    )
+    assert res_lost["status"] == "ok"
+    assert res_lost["lease_lost"] is True
+    assert res_lost["added"] == 0
+    assert notify_calls == []
+    with get_conn(db_path) as conn:
+        assert len(conn.execute(select(raw_posts.c.post_id)).all()) == 0
+
+
+def test_round3_active_run_handoff_fencing_rollback_async_lease_block_and_digest_guard(
+    tmp_path, monkeypatch
+):
+    """
+    Round 3 四项精修回归：
+    1) Web 采集期间 Worker 上线 -> Web 后台续约 (for_active_run=True) 保活租约直至当前轮次完成，
+       期间 Worker 拿不到租约不重叠；Web 本轮完成后立即释放租约，Worker 平滑接管；
+    2) sync_rss_once 写事务提交前租约被他人接管（generation 递增）-> 主动回滚整笔事务、未触发推送且返回 lease_lost=True；
+    3) Worker 派发前租约操作永久阻塞 -> 不派发采集/简报、本地心跳文件持续刷新且 _STOP=True 后 <=1.5s 退出；
+    4) 未持有统一执行租约时，Worker（含暂停期）与 Web 均跳过 maybe_run_scheduled_digests()。
+    """
+    import asyncio
+    import threading
+    import time as time_mod
+    from app import admin_store as _admin_store
+    from app import digest as digest_mod
+    from app import main as main_mod
+    from app import notifier as notifier_mod
+
+    db_path = tmp_path / "round3_fencing.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. Web 在途采集期间 Worker 上线 -> for_active_run=True 保活不删租约，Worker 不重叠，Web 完成后平稳交接
+    _admin_store.save_rss_sync_settings({"enabled": True, "interval_seconds": 3600}, db_path=db_path)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+
+    async def _run_smooth_handoff():
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        in_sync = threading.Event()
+        finish_sync = threading.Event()
+        sync_done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def long_web_sync(**_kw):
+            in_sync.set()
+            finish_sync.wait(5.0)
+            loop.call_soon_threadsafe(sync_done.set)
+            return {"status": "ok"}
+
+        monkeypatch.setattr(main_mod, "sync_rss_once", long_web_sync)
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_ev,
+                wake_ev,
+                poll_interval=0.04,
+                standby_interval=0.04,
+                lease_ttl_seconds=0.25,
+                lease_renew_interval=0.05,
+                owner_id="web:active_handoff",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(in_sync.wait, 2.0) is True
+            # 采集进行中 Worker 上线写入心跳
+            assert _admin_store.write_worker_heartbeat_db(
+                instance_id="worker:waiter", pid=8888, db_path=db_path
+            ) is True
+            # 等超过单次 TTL（0.32s > 0.25s），Web 的 for_active_run=True 后台续约必须持续保活，Worker 拿不到租约！
+            await asyncio.sleep(0.32)
+            assert (
+                _admin_store.acquire_or_renew_scheduler_lease(
+                    "worker:waiter", "external_worker", ttl_seconds=90, db_path=db_path
+                )
+                is False
+            )
+            assert _admin_store.get_scheduler_runtime_status(db_path=db_path)["effective_runner"] == "web_scheduler"
+
+            # Web 本轮完成 -> 下一拍 post_role (for_active_run=False) 检测到 Worker 心跳并立即释放租约
+            finish_sync.set()
+            await asyncio.wait_for(sync_done.wait(), timeout=2.0)
+            await asyncio.sleep(0.12)
+            # Worker 立即平滑接管同一把执行租约，且 generation 严格递增！
+            ok_w, gen_w = _admin_store.acquire_or_renew_scheduler_lease_with_generation(
+                "worker:waiter", "external_worker", ttl_seconds=90, db_path=db_path
+            )
+            assert ok_w is True and gen_w is not None and gen_w >= 2
+        finally:
+            finish_sync.set()
+            stop_ev.set()
+            wake_ev.set()
+            await asyncio.wait_for(task, timeout=2.0)
+            _admin_store.release_scheduler_lease("worker:waiter", db_path=db_path)
+            _admin_store.clear_worker_heartbeat_db(instance_id="worker:waiter", db_path=db_path)
+
+    asyncio.run(_run_smooth_handoff())
+
+    # 2. Fencing 提交前回滚：sync_rss_once 写事务中途租约被他人接管（generation 递增）-> 回滚不入库、不推送、lease_lost=True
+    ok_a, gen_a = _admin_store.acquire_or_renew_scheduler_lease_with_generation(
+        "web:fenced_a", "web_scheduler", ttl_seconds=90, db_path=db_path
+    )
+    assert ok_a is True and gen_a is not None
+
+    notify_calls: list[int] = []
+    monkeypatch.setattr(
+        notifier_mod,
+        "dispatch_notifications",
+        lambda *a, **kw: (notify_calls.append(1) or {}),
+    )
+    monkeypatch.setattr(
+        notifier_mod,
+        "retry_due_notifications",
+        lambda *a, **kw: (notify_calls.append(1) or {}),
+    )
+    monkeypatch.setattr(
+        collector,
+        "_fetch_rss_response",
+        lambda url, _headers: httpx.Response(200, text=SAMPLE_RSS, request=httpx.Request("GET", url)),
+    )
+
+    orig_upsert = collector.upsert_posts_and_analyze
+    hijacked_mid_tx = {"done": False}
+
+    def hijack_lease_before_commit(conn, *args, **kwargs):
+        stats = orig_upsert(conn, *args, **kwargs)
+        # 在同一事务提交前篡改/接管 lease（模拟另一进程接管使 generation 递增）
+        hijacked_mid_tx["done"] = True
+        import json as _json
+        from app.db import app_settings as _app_settings, dialect_insert as _dialect_insert
+
+        new_payload = {
+            "owner": "worker:hijacker",
+            "runner_type": "external_worker",
+            "generation": gen_a + 1,
+            "ts": round(time_mod.time(), 3),
+            "expires_at": round(time_mod.time() + 90.0, 3),
+            "updated_at": _admin_store._now_iso(),
+        }
+        stmt = _dialect_insert(conn, _app_settings).values(
+            key=_admin_store.SCHEDULER_LEASE_KEY,
+            value_json=_json.dumps(new_payload),
+            updated_at=new_payload["updated_at"],
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["key"],
+            set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+        )
+        conn.execute(stmt)
+        return stats
+
+    with monkeypatch.context() as mp:
+        mp.setattr(collector, "upsert_posts_and_analyze", hijack_lease_before_commit)
+        res_fenced = collector.sync_rss_once(
+            db_path=db_path,
+            rss_url="https://rss.example.com/",
+            scheduler_lease=("web:fenced_a", gen_a),
+        )
+    assert hijacked_mid_tx["done"] is True
+    assert res_fenced["status"] == "ok"
+    assert res_fenced["lease_lost"] is True
+    assert res_fenced["added"] == 0
+    assert notify_calls == []
+    # 关键强断言：整笔写事务已回滚，raw_posts 仍为空！
+    with get_conn(db_path) as conn:
+        assert len(conn.execute(select(raw_posts.c.post_id)).all()) == 0
+    _admin_store.release_scheduler_lease("web:fenced_a", db_path=db_path)
+
+    # 3. P1-4 收尾：Worker 租约获取永久阻塞 -> 不派发采集/简报、本地心跳持续刷新且 _STOP=True 后 <=1.5s 退出
+    lease_block = threading.Event()
+    lease_entered = threading.Event()
+    hb_blocked_file = tmp_path / "worker_lease_blocked.heartbeat"
+    blocked_counts = {"syncs": 0, "digests": 0, "file_hbs": 0}
+    enough_hbs = threading.Event()
+    real_sleep = time_mod.sleep
+    orig_write_hb = worker.write_heartbeat
+
+    def blocking_lease(*_a, **_kw):
+        lease_entered.set()
+        lease_block.wait(5.0)
+        return False
+
+    def tracked_hb_file(path=None, **kw):
+        res = orig_write_hb(path, **kw)
+        blocked_counts["file_hbs"] += 1
+        if blocked_counts["file_hbs"] >= 3:
+            enough_hbs.set()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_STOP", False)
+        mp.setattr(worker, "CONFIG_POLL_FAST_WAIT_SECONDS", 0.02)
+        mp.setattr(worker, "acquire_or_renew_scheduler_lease", blocking_lease)
+        mp.setattr(worker, "write_heartbeat", tracked_hb_file)
+        mp.setattr(worker, "write_worker_heartbeat_db", lambda **_kw: True)
+        mp.setattr(
+            worker,
+            "read_rss_sync_settings_state",
+            lambda: (
+                "ok",
+                {
+                    "enabled": True,
+                    "interval_seconds": 60,
+                    "source": "db",
+                    "env_default_interval_seconds": 120,
+                    "scheduler_enabled": False,
+                    "updated_at": None,
+                },
+            ),
+        )
+        mp.setattr(
+            worker,
+            "run_sync_iteration",
+            lambda **_kw: (blocked_counts.__setitem__("syncs", blocked_counts["syncs"] + 1) or True, {"status": "ok"}),
+        )
+        mp.setattr(
+            digest_mod,
+            "maybe_run_scheduled_digests",
+            lambda: (blocked_counts.__setitem__("digests", blocked_counts["digests"] + 1) or {"skipped": True}),
+        )
+        mp.setattr(worker.time, "sleep", lambda _s: real_sleep(0.003))
+
+        th = threading.Thread(
+            target=worker.run_worker_loop,
+            args=(hb_blocked_file,),
+            kwargs={"instance_id": "worker:blocked_lease"},
+            daemon=True,
+        )
+        try:
+            th.start()
+            assert lease_entered.wait(timeout=2.0) is True
+            assert enough_hbs.wait(timeout=3.0) is True
+            assert blocked_counts["syncs"] == 0
+            assert blocked_counts["digests"] == 0
+
+            t0 = time_mod.monotonic()
+            worker._STOP = True
+            th.join(timeout=1.5)
+            assert not th.is_alive()
+            assert (time_mod.monotonic() - t0) <= 1.5
+        finally:
+            worker._STOP = True
+            lease_block.set()
+            th.join(timeout=2.0)
+            worker._STOP = False
+
+    # 4. P1-5 收尾 B：未持有统一执行租约时，Worker（含暂停期）与 Web 均跳过 maybe_run_scheduled_digests()
+    assert _admin_store.acquire_or_renew_scheduler_lease(
+        "web:other_holder", "web_scheduler", ttl_seconds=90, db_path=db_path
+    ) is True
+    digest_skipped_counts = {"worker": 0, "web": 0}
+
+    # 4a. Worker 处于暂停期且租约被他人持有 -> 绝不调用 maybe_run_scheduled_digests
+    w_ticks = {"n": 0}
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_STOP", False)
+        mp.setattr(
+            worker,
+            "read_rss_sync_settings_state",
+            lambda: (
+                "ok",
+                {
+                    "enabled": False,
+                    "interval_seconds": 120,
+                    "source": "db",
+                    "env_default_interval_seconds": 120,
+                    "scheduler_enabled": False,
+                    "updated_at": None,
+                },
+            ),
+        )
+        mp.setattr(worker, "_safe_write_heartbeat", lambda _p: None)
+        mp.setattr(
+            digest_mod,
+            "maybe_run_scheduled_digests",
+            lambda: (digest_skipped_counts.__setitem__("worker", digest_skipped_counts["worker"] + 1) or {"skipped": True}),
+        )
+
+        def _short_sleep(_s):
+            w_ticks["n"] += 1
+            if w_ticks["n"] >= 65:
+                worker._STOP = True
+
+        mp.setattr(worker.time, "sleep", _short_sleep)
+        try:
+            worker.run_worker_loop(tmp_path / "paused_no_lease.heartbeat", instance_id="worker:no_lease")
+        finally:
+            worker._STOP = False
+    assert digest_skipped_counts["worker"] == 0
+
+    # 4b. Web 处于备机态（租约被他人持有）-> 绝不调用 maybe_run_scheduled_digests
+    async def _run_web_no_lease_digest_guard():
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_ev,
+                wake_ev,
+                poll_interval=0.03,
+                standby_interval=0.03,
+                digest_interval=1.0,
+                owner_id="web:standby_no_digest",
+            )
+        )
+        try:
+            await asyncio.sleep(0.12)
+        finally:
+            stop_ev.set()
+            wake_ev.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            digest_mod,
+            "maybe_run_scheduled_digests",
+            lambda: (digest_skipped_counts.__setitem__("web", digest_skipped_counts["web"] + 1) or {"skipped": True}),
+        )
+        asyncio.run(_run_web_no_lease_digest_guard())
+    assert digest_skipped_counts["web"] == 0
+    _admin_store.release_scheduler_lease("web:other_holder", db_path=db_path)
+
+
+
+
 
 
 

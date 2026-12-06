@@ -968,12 +968,18 @@ export interface DigestPushResponse {
   results: { channel: string; ok: boolean; latency_ms: number; message: string }[];
 }
 
+export type SchedulerEffectiveRunner = "external_worker" | "web_scheduler" | "none" | "unknown";
+
 export interface RssSyncSettingsResponse {
   enabled: boolean;
   interval_seconds: number;
   source: "db" | "env" | "default";
   env_default_interval_seconds: number;
   scheduler_enabled: boolean;
+  effective_runner: SchedulerEffectiveRunner;
+  worker_alive: boolean;
+  worker_last_heartbeat_at: string | null;
+  runtime_status_error?: boolean;
   updated_at: string | null;
 }
 

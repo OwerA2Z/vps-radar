@@ -70,6 +70,12 @@ NON_VPS_KEYWORDS_KEY = "non_vps_keywords"
 DIGEST_SETTINGS_KEY = "digest_settings"
 DIGEST_REVISION_KEY = "digest_revision"
 RSS_SYNC_SETTINGS_KEY = "rss_sync_settings"
+WORKER_HEARTBEAT_KEY = "worker_heartbeat"
+WEB_SCHEDULER_LEASE_KEY = "web_scheduler_lease"
+SCHEDULER_LEASE_KEY = WEB_SCHEDULER_LEASE_KEY
+SCHEDULER_LEASE_GEN_KEY = "scheduler_lease_generation"
+DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS = 90
+DEFAULT_WEB_SCHEDULER_LEASE_TTL_SECONDS = 90
 RSS_SYNC_MIN_INTERVAL_SECONDS = 30
 RSS_SYNC_MAX_INTERVAL_SECONDS = 86400
 RUNTIME_SETTINGS_KEY = "runtime_settings"
@@ -154,6 +160,33 @@ RESERVED_VENDOR_IDS: dict[str, str] = {
 VALID_RENEW_CURRENCIES = {"CNY", "USD", "CAD", "EUR", "HKD", "JPY"}
 VALID_BILLING_CYCLES = {"monthly", "quarterly", "semi_annual", "yearly", "biennial", "triennial"}
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_FORBIDDEN_LINK_LOCAL_OR_UNSPECIFIED_V4 = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("100.100.100.200/32"),  # 阿里云 ECS 元数据
+    ipaddress.ip_network("192.0.0.192/32"),      # Oracle Cloud 元数据
+)
+_FORBIDDEN_LINK_LOCAL_OR_UNSPECIFIED_V6 = (
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fd00:ec2::254/128"),   # AWS EC2 IPv6 元数据
+)
+_ALLOWED_ENV_RSS_PRIVATE_V4 = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+_ALLOWED_ENV_RSS_PRIVATE_V6 = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_RSS_PRIVATE_BLOCKED_MSG = (
+    "目标地址属于受限私网或本机地址，已拒绝出站"
+    "（仅默认允许公网地址或运维环境变量 NODESEEK_RSS_URL 指定的固定地址）"
+)
+_RSS_METADATA_BLOCKED_MSG = "目标地址属于受限云元数据或链路本地地址，已拒绝出站"
 
 
 class AdminValidationError(ValueError):
@@ -3074,6 +3107,247 @@ def validate_notify_url(
     return f"{scheme}://{parsed.netloc}{clean_path}{query_part}"
 
 
+def normalize_rss_url_for_match(raw: str | None) -> tuple[str, str, int, str, str] | None:
+    """
+    规范化 RSS URL 用于与环境变量 NODESEEK_RSS_URL 执行精确等值比对：
+    - 去除首尾空白；
+    - 拒绝包含控制字符、内部空白、凭据（user:pass@）、片段（#）或非 http/https 协议的地址；
+    - scheme 与 host 统一小写（IP 字面量规范化、去尾点），默认端口 :80/:443 归一；
+    - 路径空等价 '/'，精确保留非根路径与 query。
+    """
+    if not isinstance(raw, str):
+        return None
+    if _contains_illegal_text_chars(raw, forbid_control=True):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned) or "#" in cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.fragment:
+        return None
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return None
+    try:
+        hostname = str(ipaddress.ip_address(hostname))
+    except ValueError:
+        pass
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    path = parsed.path if parsed.path else "/"
+    query = parsed.query or ""
+    return (scheme, hostname, effective_port, path, query)
+
+
+def is_env_configured_rss_url(url: str) -> bool:
+    """
+    仅当环境变量 NODESEEK_RSS_URL 显式设置且非空，且经规范化后与目标 url 精确相等时返回 True。
+    用于对运维固定内网 RSS 反代做精准单源放行，不影响任何其他私网地址或推送出站规则。
+    """
+    env_raw = os.getenv("NODESEEK_RSS_URL", "").strip()
+    if not env_raw:
+        return False
+    env_norm = normalize_rss_url_for_match(env_raw)
+    target_norm = normalize_rss_url_for_match(url)
+    if env_norm is None or target_norm is None:
+        return False
+    return env_norm == target_norm
+
+
+def _parse_unwrapped_ip(
+    host_or_ip: str | ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if isinstance(host_or_ip, ipaddress.IPv4Address):
+        return host_or_ip
+    if isinstance(host_or_ip, ipaddress.IPv6Address):
+        return host_or_ip.ipv4_mapped or host_or_ip
+    cleaned = host_or_ip.strip().rstrip(".")
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return None
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def is_forbidden_metadata_or_link_local_ip(
+    host_or_ip: str | ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """
+    判断是否为云元数据 / 链路本地 / 未指定地址（先解包 IPv4-mapped IPv6）：
+    - 169.254.0.0/16、fe80::/10、0.0.0.0/8、::/128；
+    - 100.100.100.200/32（阿里云 ECS 元数据）、fd00:ec2::254/128（AWS EC2 IPv6 元数据）、192.0.0.192/32（Oracle 元数据）。
+    """
+    ip = _parse_unwrapped_ip(host_or_ip)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _FORBIDDEN_LINK_LOCAL_OR_UNSPECIFIED_V4)
+    return any(ip in net for net in _FORBIDDEN_LINK_LOCAL_OR_UNSPECIFIED_V6)
+
+
+def is_allowed_env_rss_ip(host_or_ip: str) -> bool:
+    """
+    校验固定环境变量 NODESEEK_RSS_URL 目标 IP 是否安全允许：
+    - 严禁云元数据、链路本地与未指定地址（含 169.254/16、100.100.100.200/32、192.0.0.192/32、fd00:ec2::254/128、fe80::/10、0/8、::/128）；
+    - 允许合法公网 IP 及内网/环回/CGNAT 反代段（10/8、172.16/12、192.168/16、127/8、100.64/10、::1/128、fc00::/7）；
+    - 拒绝组播与其他保留段。
+    """
+    ip = _parse_unwrapped_ip(host_or_ip)
+    if ip is None:
+        return False
+    if is_forbidden_metadata_or_link_local_ip(ip):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        if any(ip in net for net in _ALLOWED_ENV_RSS_PRIVATE_V4):
+            return True
+    else:
+        if any(ip in net for net in _ALLOWED_ENV_RSS_PRIVATE_V6):
+            return True
+    return not _is_private_or_local_host(str(ip))
+
+
+def resolve_and_verify_rss_host(
+    hostname: str,
+    port: int,
+    *,
+    allow_private: bool = False,
+    allow_env_fixed_private: bool = False,
+) -> list[str]:
+    """
+    RSS 抓取前解析目标主机并返回经 SSRF 校验的可连接 IP 列表（消除 DNS 重绑定 TOCTOU）：
+    - 无论是否命中固定 NODESEEK_RSS_URL、无论是否开启 NOTIFY_ALLOW_PRIVATE_URLS，
+      一律优先硬拒绝云元数据、链路本地与未指定地址（含 IPv4-mapped IPv6）；
+    - 默认仅允许公网 IP；
+    - 当 allow_env_fixed_private=True（首跳精确命中环境变量 NODESEEK_RSS_URL）时，
+      仅额外放行私网/内网/环回/CGNAT 反代段。
+    """
+    host = hostname.strip().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        raise AdminValidationError("rss_url 缺少有效主机名")
+
+    ip_obj = _parse_unwrapped_ip(host)
+    if ip_obj is not None:
+        if is_forbidden_metadata_or_link_local_ip(ip_obj):
+            raise AdminValidationError(_RSS_METADATA_BLOCKED_MSG)
+        ip_literal = str(ip_obj)
+        if not allow_private:
+            if allow_env_fixed_private:
+                if not is_allowed_env_rss_ip(ip_literal):
+                    raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+            elif _is_private_or_local_host(ip_literal):
+                raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+        return [str(ipaddress.ip_address(host))]
+
+    if not allow_private and not allow_env_fixed_private and _is_private_or_local_host(host):
+        raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise NotifyOutboundError("dns_failed", "目标域名解析失败") from exc
+
+    resolved_ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and len(sockaddr) >= 1 and isinstance(sockaddr[0], str):
+            ip_str = sockaddr[0].strip()
+            if ip_str and ip_str not in seen:
+                seen.add(ip_str)
+                resolved_ips.append(ip_str)
+
+    if not resolved_ips:
+        raise NotifyOutboundError("dns_failed", "目标域名解析失败")
+
+    # 第一优先级：任何放行分支之前，对每个解析 IP 硬拒绝云元数据 / 链路本地 / 未指定段
+    for ip_str in resolved_ips:
+        if is_forbidden_metadata_or_link_local_ip(ip_str):
+            raise AdminValidationError(_RSS_METADATA_BLOCKED_MSG)
+
+    if not allow_private:
+        for ip_str in resolved_ips:
+            if allow_env_fixed_private:
+                if not is_allowed_env_rss_ip(ip_str):
+                    raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+            elif _is_private_or_local_host(ip_str):
+                raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+
+    return resolved_ips
+
+
+def validate_rss_url(
+    raw: Any,
+    *,
+    allow_private: bool | None = None,
+    allow_env_fixed_private: bool = True,
+    field_name: str = "rss_url",
+    max_len: int = RUNTIME_RSS_URL_MAX_LEN,
+) -> str:
+    """
+    RSS 采集目标 URL 统一安全校验（供管理后台保存与抓取器首跳/重定向共用）：
+    - 仅允许 http:// 或 https://，拒绝凭据（user:pass@）、片段（#）、空白与控制字符；
+    - 无论是否命中固定 NODESEEK_RSS_URL、无论 NOTIFY_ALLOW_PRIVATE_URLS 是否开启，
+      一律先硬拒绝云元数据、链路本地与未指定地址（含 IPv4-mapped IPv6）；
+    - 默认仅允许公网地址；若 allow_env_fixed_private=True 且精确命中环境变量 NODESEEK_RSS_URL，
+      仅放行私网/内网/环回/CGNAT 反代段。
+    """
+    cleaned = _validate_text(raw if raw is not None else "", field_name, required=True, max_len=max_len)
+    if any(ch.isspace() for ch in cleaned):
+        raise AdminValidationError(f"{field_name} 不能包含空白字符")
+    if "#" in cleaned:
+        raise AdminValidationError(f"{field_name} 不能包含片段（#）")
+
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError as exc:
+        raise AdminValidationError(f"{field_name} 格式无效") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise AdminValidationError(f"{field_name} 仅支持 http:// 或 https:// 协议")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise AdminValidationError(f"{field_name} 不允许包含用户信息或凭据（@）")
+    if parsed.fragment:
+        raise AdminValidationError(f"{field_name} 不能包含片段（#）")
+    if not parsed.netloc or not parsed.hostname:
+        raise AdminValidationError(f"{field_name} 缺少有效主机名")
+
+    host = parsed.hostname.strip()
+    # 第一优先级：任何放行分支之前，先对字面 IP 执行云元数据 / 链路本地 / 未指定段硬拒绝
+    if is_forbidden_metadata_or_link_local_ip(host):
+        raise AdminValidationError(_RSS_METADATA_BLOCKED_MSG)
+
+    eff_allow_private = get_notify_allow_private_urls() if allow_private is None else bool(allow_private)
+    env_fixed_matched = bool(allow_env_fixed_private) and is_env_configured_rss_url(cleaned)
+
+    if not eff_allow_private:
+        if env_fixed_matched:
+            if _parse_unwrapped_ip(host) is not None and not is_allowed_env_rss_ip(host):
+                raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+        elif _is_private_or_local_host(host):
+            raise AdminValidationError(_RSS_PRIVATE_BLOCKED_MSG)
+
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{parsed.netloc}{parsed.path}{query_part}"
+
+
 def _mask_webhook_url(raw: str | None) -> str:
     """对可能包含路径 Token 或查询参数凭据的目标 URL 仅回显协议+主机+掩码摘要，绝不透出路径令牌与任何 query 参数。"""
     cleaned = (raw or "").strip()
@@ -4513,9 +4787,14 @@ def _parse_rss_sync_settings_json(raw_json: str | None) -> tuple[str, dict[str, 
     return "ok", {"enabled": enabled, "interval_seconds": interval_seconds}
 
 
-def _read_db_rss_sync_setting(
+def _read_db_rss_sync_setting_with_reason(
     db_path: Path | None = None,
-) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+) -> tuple[
+    Literal["ok", "not_found", "error"],
+    dict[str, Any] | None,
+    str | None,
+    Literal["config_corrupted", "storage_unavailable"] | None,
+]:
     resolved = resolve_db_path(db_path)
     try:
         _, missing = _db_target_key_and_missing(resolved)
@@ -4524,7 +4803,7 @@ def _read_db_rss_sync_setting(
                 "读取 app_settings[%s] 目标 SQLite 文件不可达，返回 error 状态以保护已生效配置",
                 RSS_SYNC_SETTINGS_KEY,
             )
-            return "error", None, None
+            return "error", None, None, "storage_unavailable"
         engine = get_engine(db_path=resolved)
         with engine.connect() as conn:
             row = conn.execute(
@@ -4533,26 +4812,33 @@ def _read_db_rss_sync_setting(
                 )
             ).mappings().first()
         if not row:
-            return "not_found", None, None
+            return "not_found", None, None, None
         status, parsed = _parse_rss_sync_settings_json(row["value_json"])
         if status != "ok" or parsed is None:
-            return "error", None, None
+            return "error", None, None, "config_corrupted"
         updated_at = str(row["updated_at"]) if row["updated_at"] is not None else None
-        return "ok", parsed, updated_at
+        return "ok", parsed, updated_at, None
     except SQLAlchemyError as exc:
         logger.warning(
             "读取 app_settings[%s] 发生数据库异常（含缺表/连接失败）: %s",
             RSS_SYNC_SETTINGS_KEY,
             type(exc).__name__,
         )
-        return "error", None, None
+        return "error", None, None, "storage_unavailable"
     except Exception as exc:
         logger.warning(
             "读取 app_settings[%s] 发生未知异常: %s",
             RSS_SYNC_SETTINGS_KEY,
             type(exc).__name__,
         )
-        return "error", None, None
+        return "error", None, None, "storage_unavailable"
+
+
+def _read_db_rss_sync_setting(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+    status, parsed, updated_at, _reason = _read_db_rss_sync_setting_with_reason(db_path=db_path)
+    return status, parsed, updated_at
 
 
 def validate_rss_sync_settings_payload(payload: Any) -> dict[str, Any]:
@@ -4592,18 +4878,23 @@ def _build_default_rss_sync_settings() -> dict[str, Any]:
     }
 
 
-def read_rss_sync_settings_state(
+def read_rss_sync_settings_state_detail(
     db_path: Path | None = None,
-) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+) -> tuple[
+    Literal["ok", "not_found", "error"],
+    dict[str, Any] | None,
+    Literal["config_corrupted", "storage_unavailable"] | None,
+]:
     """
-    三态读取 RSS 定时采集配置：
-    - ('ok', cfg): DB 中存在合法配置（source='db'）；
-    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
-    - ('error', None): DB 读取失败、连接目标异常或 JSON/字段损坏（调用方不得覆盖已生效的暂停态）。
+    三态读取 RSS 定时采集配置并附带精准错误原因：
+    - ('ok', cfg, None): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg, None): DB 中无覆盖记录，返回环境变量/默认兜底配置；
+    - ('error', None, 'config_corrupted'): DB 查到记录但 JSON/字段损坏；
+    - ('error', None, 'storage_unavailable'): DB 连接不可达/缺表/SQL 异常。
     """
-    status, db_cfg, updated_at = _read_db_rss_sync_setting(db_path=db_path)
+    status, db_cfg, updated_at, reason = _read_db_rss_sync_setting_with_reason(db_path=db_path)
     if status == "error":
-        return "error", None
+        return "error", None, reason or "storage_unavailable"
     if status == "ok" and db_cfg is not None:
         return (
             "ok",
@@ -4615,8 +4906,22 @@ def read_rss_sync_settings_state(
                 "scheduler_enabled": is_scheduler_enabled(),
                 "updated_at": updated_at,
             },
+            None,
         )
-    return "not_found", _build_default_rss_sync_settings()
+    return "not_found", _build_default_rss_sync_settings(), None
+
+
+def read_rss_sync_settings_state(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+    """
+    三态读取 RSS 定时采集配置：
+    - ('ok', cfg): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
+    - ('error', None): DB 读取失败、连接目标异常或 JSON/字段损坏（调用方不得覆盖已生效的暂停态）。
+    """
+    status, cfg, _reason = read_rss_sync_settings_state_detail(db_path=db_path)
+    return status, cfg
 
 
 def get_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
@@ -4756,6 +5061,613 @@ def reset_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
     return _build_default_rss_sync_settings()
 
 
+# ==================== 独立 Worker 共享 DB 心跳 & Web 单实例调度租约 ====================
+
+
+def _parse_epoch_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _extract_worker_heartbeat_instances(value_json: str | None) -> dict[str, dict[str, Any]]:
+    """解析 app_settings['worker_heartbeat'] 中的多实例心跳映射（兼容旧单实例平铺结构）。"""
+    if not value_json:
+        return {}
+    try:
+        data = json.loads(str(value_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw_instances = data.get("instances")
+    if isinstance(raw_instances, dict):
+        parsed: dict[str, dict[str, Any]] = {}
+        for inst_id, entry in raw_instances.items():
+            if not isinstance(inst_id, str) or not inst_id.strip() or not isinstance(entry, dict):
+                continue
+            ts = _parse_epoch_float(entry.get("ts"))
+            if ts is None:
+                continue
+            item: dict[str, Any] = {"ts": ts}
+            pid_val = entry.get("pid")
+            if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+                item["pid"] = pid_val
+            upd = entry.get("updated_at")
+            if isinstance(upd, str) and upd.strip():
+                item["updated_at"] = upd.strip()
+            parsed[inst_id.strip()] = item
+        return parsed
+    # 兼容旧单实例平铺格式 {"ts": ..., "pid": ..., "updated_at": ...}
+    ts = _parse_epoch_float(data.get("ts"))
+    if ts is not None:
+        item = {"ts": ts}
+        pid_val = data.get("pid")
+        if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+            item["pid"] = pid_val
+        upd = data.get("updated_at")
+        if isinstance(upd, str) and upd.strip():
+            item["updated_at"] = upd.strip()
+        return {"legacy": item}
+    return {}
+
+
+def write_worker_heartbeat_db(
+    *,
+    instance_id: str | None = None,
+    pid: int | None = None,
+    now: float | None = None,
+    max_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    db_path: Path | None = None,
+) -> bool:
+    """
+    独立 Worker 按唯一实例 ID 合并写入共享 app_settings['worker_heartbeat']：
+    - 在 ADVISORY_LOCK_ADMIN 写锁内取当前时间、合并自身实例心跳并剔除过期陈旧实例；
+    - 异常吞掉绝不拖垮 Worker。
+    """
+    resolved = resolve_db_path(db_path)
+    proc_pid = os.getpid() if pid is None else int(pid)
+    clean_inst = (instance_id or "").strip() or f"worker:{proc_pid}"
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return False
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            current = time.time() if now is None else float(now)
+            now_iso = datetime.fromtimestamp(current, tz=timezone.utc).isoformat()
+            row = conn.execute(
+                select(app_settings.c.value_json).where(app_settings.c.key == WORKER_HEARTBEAT_KEY)
+            ).mappings().first()
+            existing = _extract_worker_heartbeat_instances(row["value_json"] if row else None)
+            fresh_instances = {
+                k: v
+                for k, v in existing.items()
+                if k != clean_inst and (current - float(v["ts"])) <= float(max_age_seconds)
+            }
+            fresh_instances[clean_inst] = {
+                "ts": round(current, 3),
+                "pid": proc_pid,
+                "updated_at": now_iso,
+            }
+            stmt = dialect_insert(conn, app_settings).values(
+                key=WORKER_HEARTBEAT_KEY,
+                value_json=json.dumps({"instances": fresh_instances}, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+        return True
+    except Exception as exc:
+        logger.warning("写入独立 Worker 数据库心跳失败（已忽略）: %s", type(exc).__name__)
+        return False
+
+
+def clear_worker_heartbeat_db(
+    instance_id: str | None = None,
+    db_path: Path | None = None,
+) -> None:
+    """
+    独立 Worker 正常退出时清理共享 app_settings['worker_heartbeat']：
+    - 指定 instance_id 时仅删除归属自己的实例条目，绝不影响其他存活 Worker 实例；
+    - 未指定 instance_id 时清空整条记录（供运维或单测清理使用）。
+    """
+    resolved = resolve_db_path(db_path)
+    clean_inst = (instance_id or "").strip() if instance_id is not None else ""
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            if not clean_inst:
+                conn.execute(delete(app_settings).where(app_settings.c.key == WORKER_HEARTBEAT_KEY))
+                return
+            row = conn.execute(
+                select(app_settings.c.value_json).where(app_settings.c.key == WORKER_HEARTBEAT_KEY)
+            ).mappings().first()
+            if row is None:
+                return
+            existing = _extract_worker_heartbeat_instances(row["value_json"])
+            if clean_inst not in existing:
+                return
+            existing.pop(clean_inst, None)
+            if not existing:
+                conn.execute(delete(app_settings).where(app_settings.c.key == WORKER_HEARTBEAT_KEY))
+                return
+            now_iso = _now_iso()
+            stmt = dialect_insert(conn, app_settings).values(
+                key=WORKER_HEARTBEAT_KEY,
+                value_json=json.dumps({"instances": existing}, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except Exception as exc:
+        logger.warning("清理独立 Worker 数据库心跳失败（已忽略）: %s", type(exc).__name__)
+
+
+def _parse_worker_heartbeat_row(
+    value_json: str | None,
+    row_updated_at: str | None,
+    *,
+    now: float,
+    max_age_seconds: float,
+) -> tuple[bool, str | None]:
+    instances = _extract_worker_heartbeat_instances(value_json)
+    if not instances:
+        return False, None
+    best_alive_ts: float | None = None
+    best_alive_iso: str | None = None
+    best_any_ts: float | None = None
+    best_any_iso: str | None = None
+    for entry in instances.values():
+        ts = float(entry["ts"])
+        iso = entry.get("updated_at") or (str(row_updated_at).strip() if row_updated_at else None)
+        if best_any_ts is None or ts > best_any_ts:
+            best_any_ts = ts
+            best_any_iso = iso
+        if (now - ts) <= float(max_age_seconds):
+            if best_alive_ts is None or ts > best_alive_ts:
+                best_alive_ts = ts
+                best_alive_iso = iso
+    if best_alive_ts is not None:
+        return True, best_alive_iso
+    return False, best_any_iso
+
+
+def _parse_scheduler_lease_row(
+    value_json: str | None,
+    *,
+    now: float,
+) -> tuple[bool, str | None, Literal["external_worker", "web_scheduler"] | None, int]:
+    if not value_json:
+        return False, None, None, 0
+    try:
+        data = json.loads(str(value_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False, None, None, 0
+    if not isinstance(data, dict):
+        return False, None, None, 0
+    owner = data.get("owner")
+    expires_at = _parse_epoch_float(data.get("expires_at"))
+    if not isinstance(owner, str) or not owner.strip() or expires_at is None:
+        return False, None, None, 0
+    clean_owner = owner.strip()
+    raw_runner = str(data.get("runner_type") or "").strip()
+    if raw_runner in {"external_worker", "web_scheduler"}:
+        runner_type: Literal["external_worker", "web_scheduler"] = raw_runner  # type: ignore[assignment]
+    elif clean_owner.startswith("worker:"):
+        runner_type = "external_worker"
+    else:
+        runner_type = "web_scheduler"
+    raw_gen = data.get("generation")
+    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 1:
+        generation = raw_gen
+    else:
+        generation = 1
+    return expires_at > now, clean_owner, runner_type, generation
+
+
+def _parse_lease_gen_counter(value_json: str | None) -> int:
+    if not value_json:
+        return 0
+    try:
+        data = json.loads(str(value_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return 0
+    if isinstance(data, int) and not isinstance(data, bool) and data >= 0:
+        return data
+    if isinstance(data, dict):
+        g = data.get("generation")
+        if isinstance(g, int) and not isinstance(g, bool) and g >= 0:
+            return g
+    return 0
+
+
+def _parse_web_scheduler_lease_row(value_json: str | None, *, now: float) -> tuple[bool, str | None]:
+    alive, owner, _runner_type, _gen = _parse_scheduler_lease_row(value_json, now=now)
+    return alive, owner
+
+
+def is_external_worker_alive(
+    db_path: Path | None = None,
+    max_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str | None]:
+    """查询共享数据库中的独立 Worker 心跳是否仍活跃（任一实例未过期即活跃），返回 (alive, last_heartbeat_iso)。"""
+    resolved = resolve_db_path(db_path)
+    current = time.time() if now is None else float(now)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return False, None
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == WORKER_HEARTBEAT_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return False, None
+        return _parse_worker_heartbeat_row(
+            row["value_json"],
+            row["updated_at"],
+            now=current,
+            max_age_seconds=max_age_seconds,
+        )
+    except Exception:
+        return False, None
+
+
+def is_scheduler_lease_held_on_conn(
+    conn: Connection,
+    owner_id: str,
+    expected_generation: int,
+    *,
+    now: float | None = None,
+) -> bool:
+    """
+    在已有数据库连接/写事务内直查统一执行租约并执行代次（fencing）复核：
+    - 仅当租约未过期且 owner == owner_id 且 generation == expected_generation 时返回 True；
+    - 零额外连接、与写事务提交原子化；异常时 fail-closed 返回 False。
+    """
+    clean_owner = (owner_id or "").strip()
+    if not clean_owner or isinstance(expected_generation, bool) or int(expected_generation) < 1:
+        return False
+    current = time.time() if now is None else float(now)
+    try:
+        row = conn.execute(
+            select(app_settings.c.value_json).where(app_settings.c.key == SCHEDULER_LEASE_KEY)
+        ).mappings().first()
+        if not row:
+            return False
+        alive, owner, _runner_type, gen = _parse_scheduler_lease_row(row["value_json"], now=current)
+        return bool(alive and owner == clean_owner and gen == int(expected_generation))
+    except Exception:
+        return False
+
+
+def is_scheduler_lease_held(
+    owner_id: str,
+    expected_generation: int,
+    *,
+    db_path: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """短只读查询校验当前是否仍持有指定 (owner_id, generation) 的有效执行租约。"""
+    resolved = resolve_db_path(db_path)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return False
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            return is_scheduler_lease_held_on_conn(conn, owner_id, expected_generation, now=now)
+    except Exception:
+        return False
+
+
+def acquire_or_renew_scheduler_lease_with_generation(
+    owner_id: str,
+    runner_type: Literal["external_worker", "web_scheduler"],
+    ttl_seconds: float = DEFAULT_WEB_SCHEDULER_LEASE_TTL_SECONDS,
+    db_path: Path | None = None,
+    *,
+    for_active_run: bool = False,
+    max_worker_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> tuple[bool, int | None]:
+    """
+    Web 与独立 Worker 共用的统一单实例执行租约（含单调递增 generation 代次 fencing）：
+    - 在 ADVISORY_LOCK_ADMIN 写锁事务内取实时当前时间；遇缺库/缺表/存储异常严格返回 (False, None)；
+    - 同 owner 续约保持 generation 不变；新 owner 抢占或释放/过期后重新获取则单调递增 generation；
+    - 平稳交接语义：
+      - for_active_run=True（在途采集/简报后台续约）：仅当当前仍由自己持有有效租约时继续保活续约
+        （即使此时独立 Worker 刚上线，也绝不中途删除自身租约让 Worker 重叠进来，待本轮结束后由外层平滑释放）；
+      - for_active_run=False & runner_type=='web_scheduler'：检测到活跃独立 Worker 心跳立即删除自身租约并退让；
+      - runner_type=='external_worker'：绝不强抢仍在运行中的其他有效租约，待对方释放或过期后平滑接管。
+    """
+    clean_owner = (owner_id or "").strip()
+    if not clean_owner or runner_type not in {"external_worker", "web_scheduler"}:
+        return False, None
+    resolved = resolve_db_path(db_path)
+    ttl = max(0.2, float(ttl_seconds))
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            logger.warning("抢占/续约调度执行租约失败：目标数据库尚未初始化")
+            return False, None
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            current = time.time() if now is None else float(now)
+            now_iso = datetime.fromtimestamp(current, tz=timezone.utc).isoformat()
+            rows = conn.execute(
+                select(
+                    app_settings.c.key,
+                    app_settings.c.value_json,
+                    app_settings.c.updated_at,
+                ).where(
+                    app_settings.c.key.in_(
+                        [WORKER_HEARTBEAT_KEY, SCHEDULER_LEASE_KEY, SCHEDULER_LEASE_GEN_KEY]
+                    )
+                )
+            ).mappings().all()
+            row_map = {str(r["key"]): r for r in rows}
+
+            lease_row = row_map.get(SCHEDULER_LEASE_KEY)
+            existing_alive = False
+            existing_owner: str | None = None
+            existing_gen = 0
+            if lease_row is not None:
+                existing_alive, existing_owner, _existing_runner, existing_gen = _parse_scheduler_lease_row(
+                    lease_row["value_json"], now=current
+                )
+            gen_row = row_map.get(SCHEDULER_LEASE_GEN_KEY)
+            persisted_gen = _parse_lease_gen_counter(gen_row["value_json"] if gen_row else None)
+
+            same_owner_active = bool(existing_alive and existing_owner == clean_owner)
+
+            if for_active_run:
+                # 在途任务的后台续约：仅当当前有效租约仍归属自己时续约保活，失权或过期绝不重新抢占
+                if not same_owner_active:
+                    return False, None
+                next_gen = existing_gen
+            else:
+                if runner_type == "web_scheduler":
+                    worker_row = row_map.get(WORKER_HEARTBEAT_KEY)
+                    if worker_row is not None:
+                        worker_alive, _ = _parse_worker_heartbeat_row(
+                            worker_row["value_json"],
+                            worker_row["updated_at"],
+                            now=current,
+                            max_age_seconds=max_worker_age_seconds,
+                        )
+                        if worker_alive:
+                            if existing_owner == clean_owner:
+                                conn.execute(
+                                    delete(app_settings).where(app_settings.c.key == SCHEDULER_LEASE_KEY)
+                                )
+                            return False, None
+
+                if existing_alive and existing_owner and existing_owner != clean_owner:
+                    return False, None
+
+                if same_owner_active:
+                    next_gen = existing_gen
+                else:
+                    next_gen = max(persisted_gen, existing_gen) + 1
+                    gen_stmt = dialect_insert(conn, app_settings).values(
+                        key=SCHEDULER_LEASE_GEN_KEY,
+                        value_json=json.dumps({"generation": next_gen}, ensure_ascii=False),
+                        updated_at=now_iso,
+                    )
+                    gen_stmt = gen_stmt.on_conflict_do_update(
+                        index_elements=["key"],
+                        set_={
+                            "value_json": gen_stmt.excluded.value_json,
+                            "updated_at": gen_stmt.excluded.updated_at,
+                        },
+                    )
+                    conn.execute(gen_stmt)
+
+            lease_payload = {
+                "owner": clean_owner,
+                "runner_type": runner_type,
+                "generation": next_gen,
+                "ts": round(current, 3),
+                "expires_at": round(current + ttl, 3),
+                "updated_at": now_iso,
+            }
+            stmt = dialect_insert(conn, app_settings).values(
+                key=SCHEDULER_LEASE_KEY,
+                value_json=json.dumps(lease_payload, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+        return True, next_gen
+    except SQLAlchemyError as exc:
+        logger.warning("抢占/续约调度执行租约失败: %s", type(exc).__name__)
+        return False, None
+    except Exception as exc:
+        logger.warning("抢占/续约调度执行租约异常: %s", type(exc).__name__)
+        return False, None
+
+
+def acquire_or_renew_scheduler_lease(
+    owner_id: str,
+    runner_type: Literal["external_worker", "web_scheduler"],
+    ttl_seconds: float = DEFAULT_WEB_SCHEDULER_LEASE_TTL_SECONDS,
+    db_path: Path | None = None,
+    *,
+    for_active_run: bool = False,
+    max_worker_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """兼容 bool 返回封装：抢占或续约 Web/Worker 统一调度执行租约。"""
+    acquired, _gen = acquire_or_renew_scheduler_lease_with_generation(
+        owner_id,
+        runner_type,
+        ttl_seconds=ttl_seconds,
+        db_path=db_path,
+        for_active_run=for_active_run,
+        max_worker_age_seconds=max_worker_age_seconds,
+        now=now,
+    )
+    return acquired
+
+
+def release_scheduler_lease(owner_id: str, db_path: Path | None = None) -> None:
+    """优雅退出或退让时，仅删除归属自己的统一调度执行租约。"""
+    clean_owner = (owner_id or "").strip()
+    if not clean_owner:
+        return
+    resolved = resolve_db_path(db_path)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json).where(app_settings.c.key == SCHEDULER_LEASE_KEY)
+            ).mappings().first()
+            if row is None:
+                return
+            try:
+                data = json.loads(str(row["value_json"] or ""))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return
+            if isinstance(data, dict) and str(data.get("owner") or "").strip() == clean_owner:
+                conn.execute(delete(app_settings).where(app_settings.c.key == SCHEDULER_LEASE_KEY))
+    except Exception as exc:
+        logger.warning("释放调度执行租约失败（已忽略）: %s", type(exc).__name__)
+
+
+def acquire_or_renew_web_scheduler_lease(
+    owner_id: str,
+    ttl_seconds: float = DEFAULT_WEB_SCHEDULER_LEASE_TTL_SECONDS,
+    db_path: Path | None = None,
+    *,
+    max_worker_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """兼容封装：Web 内置调度器抢占/续约统一调度执行租约。"""
+    return acquire_or_renew_scheduler_lease(
+        owner_id,
+        "web_scheduler",
+        ttl_seconds=ttl_seconds,
+        db_path=db_path,
+        max_worker_age_seconds=max_worker_age_seconds,
+        now=now,
+    )
+
+
+def release_web_scheduler_lease(owner_id: str, db_path: Path | None = None) -> None:
+    """兼容封装：Web 内置调度器释放统一调度执行租约。"""
+    release_scheduler_lease(owner_id, db_path=db_path)
+
+
+def get_scheduler_runtime_status(
+    db_path: Path | None = None,
+    *,
+    max_age_seconds: float = DEFAULT_WORKER_HEARTBEAT_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """
+    一次性汇总当前生效的定时调度器真实运行状态（严格以当前未过期的统一执行租约 runner_type 判定）：
+    - status_ok: 数据库运行态查询是否成功；异常时返回 status_ok=False 与 effective_runner='unknown'；
+    - scheduler_enabled: 当前 Web 进程是否开启内置调度配置；
+    - worker_alive / worker_last_heartbeat_at: 独立 Worker 共享 DB 心跳是否活跃；
+    - web_scheduler_lease_alive: 当前有效执行租约是否由 Web 内置调度器持有；
+    - effective_runner: 'external_worker' | 'web_scheduler' | 'none' | 'unknown'。
+    """
+    scheduler_enabled = is_scheduler_enabled()
+    worker_alive = False
+    worker_last_heartbeat_at: str | None = None
+    lease_alive = False
+    lease_runner_type: Literal["external_worker", "web_scheduler"] | None = None
+
+    resolved = resolve_db_path(db_path)
+    current = time.time() if now is None else float(now)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            return {
+                "status_ok": False,
+                "scheduler_enabled": scheduler_enabled,
+                "worker_alive": False,
+                "worker_last_heartbeat_at": None,
+                "web_scheduler_lease_alive": False,
+                "effective_runner": "unknown",
+            }
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    app_settings.c.key,
+                    app_settings.c.value_json,
+                    app_settings.c.updated_at,
+                ).where(app_settings.c.key.in_([WORKER_HEARTBEAT_KEY, SCHEDULER_LEASE_KEY]))
+            ).mappings().all()
+        for r in rows:
+            k = str(r["key"])
+            if k == WORKER_HEARTBEAT_KEY:
+                worker_alive, worker_last_heartbeat_at = _parse_worker_heartbeat_row(
+                    r["value_json"],
+                    r["updated_at"],
+                    now=current,
+                    max_age_seconds=max_age_seconds,
+                )
+            elif k == SCHEDULER_LEASE_KEY:
+                lease_alive, _lease_owner, lease_runner_type, _lease_gen = _parse_scheduler_lease_row(
+                    r["value_json"],
+                    now=current,
+                )
+    except Exception as exc:
+        logger.warning("读取调度器运行态失败: %s", type(exc).__name__)
+        return {
+            "status_ok": False,
+            "scheduler_enabled": scheduler_enabled,
+            "worker_alive": False,
+            "worker_last_heartbeat_at": None,
+            "web_scheduler_lease_alive": False,
+            "effective_runner": "unknown",
+        }
+
+    if lease_alive and lease_runner_type in {"external_worker", "web_scheduler"}:
+        effective_runner: Literal["external_worker", "web_scheduler", "none", "unknown"] = lease_runner_type
+    else:
+        effective_runner = "none"
+
+    return {
+        "status_ok": True,
+        "scheduler_enabled": scheduler_enabled,
+        "worker_alive": worker_alive,
+        "worker_last_heartbeat_at": worker_last_heartbeat_at,
+        "web_scheduler_lease_alive": bool(lease_alive and lease_runner_type == "web_scheduler"),
+        "effective_runner": effective_runner,
+    }
+
+
 # ==================== 系统运行参数热配置 ====================
 
 
@@ -4789,19 +5701,13 @@ def _build_default_runtime_settings() -> dict[str, Any]:
 
 
 def _validate_runtime_rss_url(raw: Any) -> str:
-    cleaned = _validate_text(raw, "rss_url", required=True, max_len=RUNTIME_RSS_URL_MAX_LEN)
-    validate_notify_url(
-        cleaned,
+    return validate_rss_url(
+        raw,
         allow_private=get_notify_allow_private_urls(),
-        allow_query=True,
-        verify_dns=False,
+        allow_env_fixed_private=True,
         field_name="rss_url",
         max_len=RUNTIME_RSS_URL_MAX_LEN,
     )
-    parsed = urlsplit(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    query_part = f"?{parsed.query}" if parsed.query else ""
-    return f"{scheme}://{parsed.netloc}{parsed.path}{query_part}"
 
 
 def _validate_runtime_timezone(raw: Any) -> str:
@@ -4883,9 +5789,14 @@ def _parse_runtime_settings_json(raw_json: str | None) -> tuple[str, dict[str, A
     return "ok", validated
 
 
-def _read_db_runtime_setting(
+def _read_db_runtime_setting_with_reason(
     db_path: Path | None = None,
-) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+) -> tuple[
+    Literal["ok", "not_found", "error"],
+    dict[str, Any] | None,
+    str | None,
+    Literal["config_corrupted", "storage_unavailable"] | None,
+]:
     resolved = resolve_db_path(db_path)
     try:
         _, missing = _db_target_key_and_missing(resolved)
@@ -4894,7 +5805,7 @@ def _read_db_runtime_setting(
                 "读取 app_settings[%s] 目标 SQLite 文件不可达，返回 error 状态",
                 RUNTIME_SETTINGS_KEY,
             )
-            return "error", None, None
+            return "error", None, None, "storage_unavailable"
         engine = get_engine(db_path=resolved)
         with engine.connect() as conn:
             row = conn.execute(
@@ -4903,40 +5814,52 @@ def _read_db_runtime_setting(
                 )
             ).mappings().first()
         if not row:
-            return "not_found", None, None
+            return "not_found", None, None, None
         status, parsed = _parse_runtime_settings_json(row["value_json"])
         if status != "ok" or parsed is None:
-            return "error", None, None
+            return "error", None, None, "config_corrupted"
         updated_at = str(row["updated_at"]) if row["updated_at"] is not None else None
-        return "ok", parsed, updated_at
+        return "ok", parsed, updated_at, None
     except SQLAlchemyError as exc:
         logger.warning(
             "读取 app_settings[%s] 发生数据库异常（含缺表/连接失败）: %s",
             RUNTIME_SETTINGS_KEY,
             type(exc).__name__,
         )
-        return "error", None, None
+        return "error", None, None, "storage_unavailable"
     except Exception as exc:
         logger.warning(
             "读取 app_settings[%s] 发生未知异常: %s",
             RUNTIME_SETTINGS_KEY,
             type(exc).__name__,
         )
-        return "error", None, None
+        return "error", None, None, "storage_unavailable"
 
 
-def read_runtime_settings_state(
+def _read_db_runtime_setting(
     db_path: Path | None = None,
-) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+    status, parsed, updated_at, _reason = _read_db_runtime_setting_with_reason(db_path=db_path)
+    return status, parsed, updated_at
+
+
+def read_runtime_settings_state_detail(
+    db_path: Path | None = None,
+) -> tuple[
+    Literal["ok", "not_found", "error"],
+    dict[str, Any] | None,
+    Literal["config_corrupted", "storage_unavailable"] | None,
+]:
     """
-    三态读取系统运行参数：
-    - ('ok', cfg): DB 中存在合法配置（source='db'）；
-    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
-    - ('error', None): DB 不可达、缺表、连接异常或 JSON/字段损坏。
+    三态读取系统运行参数并附带精准错误原因：
+    - ('ok', cfg, None): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg, None): DB 中无覆盖记录，返回环境变量/默认兜底配置；
+    - ('error', None, 'config_corrupted'): DB 查到记录但 JSON/字段损坏；
+    - ('error', None, 'storage_unavailable'): DB 不可达、缺表或连接异常。
     """
-    status, db_cfg, updated_at = _read_db_runtime_setting(db_path=db_path)
+    status, db_cfg, updated_at, reason = _read_db_runtime_setting_with_reason(db_path=db_path)
     if status == "error":
-        return "error", None
+        return "error", None, reason or "storage_unavailable"
     if status == "ok" and db_cfg is not None:
         return (
             "ok",
@@ -4949,8 +5872,22 @@ def read_runtime_settings_state(
                 "env_defaults": _get_env_runtime_defaults(),
                 "updated_at": updated_at,
             },
+            None,
         )
-    return "not_found", _build_default_runtime_settings()
+    return "not_found", _build_default_runtime_settings(), None
+
+
+def read_runtime_settings_state(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+    """
+    三态读取系统运行参数：
+    - ('ok', cfg): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
+    - ('error', None): DB 不可达、缺表、连接异常或 JSON/字段损坏。
+    """
+    status, cfg, _reason = read_runtime_settings_state_detail(db_path=db_path)
+    return status, cfg
 
 
 def save_runtime_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:

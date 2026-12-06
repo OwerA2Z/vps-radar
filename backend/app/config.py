@@ -188,7 +188,7 @@ def get_database_display_target(db_path: Path | None = None) -> str:
 
 
 def get_rss_url() -> str:
-    return os.getenv("NODESEEK_RSS_URL", "https://rss.nodeseek.com/").strip()
+    return os.getenv("NODESEEK_RSS_URL", "").strip() or "https://rss.nodeseek.com/"
 
 
 RSS_SYNC_DEFAULT_INTERVAL_SECONDS = 120
@@ -383,18 +383,18 @@ _SYSTEM_PROXY_ENV_KEYS = (
 def get_rss_use_system_proxy() -> bool:
     """
     判定 RSS 抓取是否允许使用系统代理环境变量（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY）：
-    - 显式设为 1/true/yes/on -> True；
-    - 显式设为 0/false/no/off -> False；
-    - 默认 auto（未设置或空）：
-      - PUBLIC_MODE=1（公网模式）默认 False，保持严格的 trust_env=False + 直连已验公网 IP 防 SSRF；
-      - PUBLIC_MODE=0（本地模式）仅当系统环境中存在非空代理变量时返回 True，否则 False。
+    - PUBLIC_MODE=1（公网模式）：始终返回 False，强制走严格 DNS 校验 + 云元数据硬拒绝 + 直连已验 IP；
+    - PUBLIC_MODE=0（本地模式）：
+      - 显式设为 1/true/yes/on -> True；
+      - 显式设为 0/false/no/off -> False；
+      - 默认 auto（未设置或空）仅当系统环境中存在非空代理变量时返回 True，否则 False。
     """
+    if is_public_mode():
+        return False
     raw = os.getenv("RSS_USE_SYSTEM_PROXY", "auto").strip().lower()
     if raw in {"1", "true", "yes", "on"}:
         return True
     if raw in {"0", "false", "no", "off"}:
-        return False
-    if is_public_mode():
         return False
     return any(bool(os.getenv(k, "").strip()) for k in _SYSTEM_PROXY_ENV_KEYS)
 

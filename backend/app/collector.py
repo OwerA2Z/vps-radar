@@ -21,16 +21,21 @@ from sqlalchemy.engine import Connection
 
 from app.admin_store import (
     AdminValidationError,
+    DEFAULT_RSS_URL,
     RUNTIME_RSS_URL_MAX_LEN,
     active_db_path,
     get_effective_ai_config,
     get_effective_rss_url,
     get_vendor_catalog_revision_from_conn,
+    is_env_configured_rss_url,
     is_op_owner,
+    is_scheduler_lease_held,
+    is_scheduler_lease_held_on_conn,
+    normalize_rss_url_for_match,
     pinned_vendor_catalog,
     read_vendor_catalog_with_revision_from_conn,
-    resolve_and_verify_notify_host,
-    validate_notify_url,
+    resolve_and_verify_rss_host,
+    validate_rss_url,
 )
 from app.analyzer import _is_within_window, classify_trade_sku, recompute_analytics
 from app.cache import api_cache
@@ -468,28 +473,31 @@ def _validate_and_verify_rss_target(
     *,
     deadline: float | None = None,
     resolve_dns: bool = True,
+    allow_env_fixed_private: bool = True,
+    allow_private: bool | None = None,
 ) -> tuple[str, str, str, int | None, str, str, list[str]]:
     """
     对 RSS 出站目标执行 SSRF 校验与可选 DNS 解析复验，返回：
     (normalized_url, scheme, hostname, explicit_port, path_part, query_part, verified_ips)
-    - 始终执行 validate_notify_url（拦截非法 scheme、嵌入凭据与字面私网/环回/保留/链路本地 IP）；
+    - 始终执行 validate_rss_url（先硬拒绝云元数据/链路本地/未指定段，再拦截非法 scheme、嵌入凭据与受限私网）；
+    - 当 allow_env_fixed_private=True 且精确命中环境变量 NODESEEK_RSS_URL（仅首跳 hop==0）时，
+      仅对该固定地址放行私网反代段；
     - 当 resolve_dns=True（严格直连模式）时，执行受硬总截止约束的 DNS 解析校验并返回 verified_ips；
-    - 当 resolve_dns=False（本地系统代理转发模式）时，跳过本地 DNS 校验（兼容 Clash/Surge TUN Fake-IP），
-      交由系统代理完成域名解析与转发。
+    - 当 resolve_dns=False（仅非固定私网首跳的本地系统代理转发模式）时，跳过本地 DNS 校验。
     """
     cleaned = (raw_url or "").strip()
     if not cleaned:
         raise AdminValidationError("rss_url 不能为空")
-    allow_private = get_notify_allow_private_urls()
-    validate_notify_url(
+    eff_allow_private = get_notify_allow_private_urls() if allow_private is None else bool(allow_private)
+    env_fixed_matched = bool(allow_env_fixed_private) and is_env_configured_rss_url(cleaned)
+    normalized_url = validate_rss_url(
         cleaned,
-        allow_private=allow_private,
-        allow_query=True,
-        verify_dns=False,
+        allow_private=eff_allow_private,
+        allow_env_fixed_private=env_fixed_matched,
         field_name="rss_url",
         max_len=RUNTIME_RSS_URL_MAX_LEN,
     )
-    parsed = urlsplit(cleaned)
+    parsed = urlsplit(normalized_url)
     scheme = (parsed.scheme or "").lower()
     hostname = (parsed.hostname or "").strip()
     explicit_port = parsed.port
@@ -498,23 +506,24 @@ def _validate_and_verify_rss_target(
         verified_ips: list[str] = []
     elif deadline is not None:
         verified_ips = _run_rss_with_deadline(
-            lambda _aborted: resolve_and_verify_notify_host(
+            lambda _aborted: resolve_and_verify_rss_host(
                 hostname,
                 effective_port,
-                allow_private=allow_private,
+                allow_private=eff_allow_private,
+                allow_env_fixed_private=env_fixed_matched,
             ),
             deadline=deadline,
             timeout_message="RSS DNS 解析超过总耗时上限",
         )
     else:
-        verified_ips = resolve_and_verify_notify_host(
+        verified_ips = resolve_and_verify_rss_host(
             hostname,
             effective_port,
-            allow_private=allow_private,
+            allow_private=eff_allow_private,
+            allow_env_fixed_private=env_fixed_matched,
         )
     path_part = parsed.path or "/"
     query_part = f"?{parsed.query}" if parsed.query else ""
-    normalized_url = f"{scheme}://{parsed.netloc}{parsed.path}{query_part}"
     return (
         normalized_url,
         scheme,
@@ -658,6 +667,7 @@ def _fetch_rss_response(
     max_attempts = 1 + len(_RSS_RETRY_DELAYS)
     deadline = time.monotonic() + float(RSS_FETCH_TOTAL_TIMEOUT_SECONDS)
     use_system_proxy = get_rss_use_system_proxy()
+    default_rss_norm = normalize_rss_url_for_match(DEFAULT_RSS_URL)
 
     for attempt in range(max_attempts):
         if time.monotonic() > deadline:
@@ -676,6 +686,18 @@ def _fetch_rss_response(
                 if time.monotonic() > deadline:
                     raise httpx.ReadTimeout("RSS 请求超过总耗时上限")
 
+                is_initial_hop = hop == 0
+                # 严格限定仅首跳（hop == 0）命中运维自定义固定 NODESEEK_RSS_URL 时允许单源私网例外；
+                # 任何重定向跳（hop > 0）一律禁用固定私网例外与 NOTIFY_ALLOW_PRIVATE_URLS，强制走严格公网校验。
+                hop_allow_env_fixed_private = (
+                    is_initial_hop
+                    and is_env_configured_rss_url(current_url)
+                    and normalize_rss_url_for_match(current_url) != default_rss_norm
+                )
+                hop_allow_private = get_notify_allow_private_urls() if is_initial_hop else False
+                # 首跳命中固定内网反代例外或处于重定向跳（hop > 0）时，强制禁用系统代理，走直连已验 IP + trust_env=False
+                hop_use_proxy = bool(use_system_proxy and is_initial_hop and not hop_allow_env_fixed_private)
+
                 (
                     normalized_url,
                     scheme,
@@ -687,11 +709,13 @@ def _fetch_rss_response(
                 ) = _validate_and_verify_rss_target(
                     current_url,
                     deadline=deadline,
-                    resolve_dns=not use_system_proxy,
+                    resolve_dns=not hop_use_proxy,
+                    allow_env_fixed_private=hop_allow_env_fixed_private,
+                    allow_private=hop_allow_private,
                 )
                 current_url = normalized_url
 
-                if use_system_proxy:
+                if hop_use_proxy:
                     proxy_headers = {k: v for k, v in current_headers.items() if k.lower() != "host"}
                     dial_targets: list[tuple[str, dict[str, str], dict[str, Any]]] = [
                         (current_url, proxy_headers, {})
@@ -1460,18 +1484,25 @@ def reparse_existing_posts(
     }
 
 
+class _LeaseLostRollback(Exception):
+    """写事务提交前复核执行租约/代次失权时抛出，触发数据库事务自动回滚。"""
+
+
 def sync_rss_once(
     db_path: Path | None = None,
     rss_url: str | None = None,
     force_recompute: bool = False,
     op_guard: tuple[str, str] | None = None,
+    lease_check: Callable[[], bool] | None = None,
+    scheduler_lease: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """
     通过 NodeSeek 官方公开 RSS 抓取全站最新帖子并幂等入库：
     - 携带 ETag / If-Modified-Since 条件请求头，304 跳过解析（若 force_recompute=True 仍执行重算）；
     - 先只读查询已存在帖子完整字段，完全在 DB 写事务外执行增量解析（含 LLM HTTP 请求）；
     - 写库使用带写域锁的事务上下文（SQLite RLock+BEGIN IMMEDIATE 持锁至 commit 后 / PG advisory lock）；
-    - 支持可选 op_guard=(op_name, op_id)，在写事务提交前校验租约归属，失联被接管后直接放弃写回；
+    - 支持可选 op_guard=(op_name, op_id)、lease_check 与 scheduler_lease=(owner_id, generation)，
+      在写库提交前最后一步与触发告警推送前执行数据库级代次（fencing）核验，失权则主动回滚事务并跳过投递；
     - 通过 http_fetch_state.updated_at 维持单调成功水位线，晚到的旧抓取绝不覆写数据/ETag 或倒退 sync_meta；
     - 仅在写事务提交完成后清理 api_cache；
     - 异常分支写 sync_meta 时独立兜底且遵循水位保护，绝不二次抛异常杀死调度器。
@@ -1483,8 +1514,27 @@ def sync_rss_once(
         "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
     }
 
+    def _is_lease_alive(conn: Connection | None = None) -> bool:
+        if op_guard is not None and conn is not None and not is_op_owner(conn, op_guard[0], op_guard[1]):
+            return False
+        if lease_check is not None:
+            try:
+                if not bool(lease_check()):
+                    return False
+            except Exception:
+                return False
+        if scheduler_lease is not None:
+            owner_id, expected_gen = scheduler_lease
+            if conn is not None:
+                if not is_scheduler_lease_held_on_conn(conn, owner_id, expected_gen):
+                    return False
+            else:
+                if not is_scheduler_lease_held(owner_id, expected_gen, db_path=db_path):
+                    return False
+        return True
+
     def _open_sync_write_conn():
-        if op_guard is not None:
+        if op_guard is not None or scheduler_lease is not None:
             return get_write_conn(
                 db_path=db_path,
                 lock_id=ADVISORY_LOCK_ADMIN,
@@ -1518,22 +1568,13 @@ def sync_rss_once(
             lm_304 = resp.headers.get("Last-Modified") or prev_last_modified
             stale_skipped = False
             lease_lost = False
-            with _open_sync_write_conn() as conn:
-                if op_guard is not None and not is_op_owner(conn, op_guard[0], op_guard[1]):
-                    lease_lost = True
-                    stale_skipped = True
-                    flip_cnt = int(
-                        conn.execute(
-                            select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
-                        ).scalar_one()
-                    )
-                    alert_cnt = int(
-                        conn.execute(
-                            select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
-                        ).scalar_one()
-                    )
-                    recomputed = 0
-                else:
+            flip_cnt = 0
+            alert_cnt = 0
+            recomputed = 0
+            try:
+                with _open_sync_write_conn() as conn:
+                    if not _is_lease_alive(conn):
+                        raise _LeaseLostRollback()
                     current_baseline = _get_fetch_state_tuple(conn, target_url)
                     if (
                         current_baseline != prev_baseline
@@ -1582,17 +1623,38 @@ def sync_rss_once(
                                 "error_message": "",
                             },
                         )
+                    # 提交前最后一步 fencing 复核：失权则主动回滚整笔事务
+                    if not _is_lease_alive(conn):
+                        raise _LeaseLostRollback()
+            except _LeaseLostRollback:
+                lease_lost = True
+                stale_skipped = True
+                recomputed = 0
+                with engine.connect() as rconn:
+                    flip_cnt = int(
+                        rconn.execute(
+                            select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
+                        ).scalar_one()
+                    )
+                    alert_cnt = int(
+                        rconn.execute(
+                            select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
+                        ).scalar_one()
+                    )
 
             if recomputed and not lease_lost:
                 api_cache.clear()
 
             if not stale_skipped and not lease_lost and not force_recompute:
-                try:
-                    from app.notifier import retry_due_notifications
+                if not _is_lease_alive():
+                    lease_lost = True
+                else:
+                    try:
+                        from app.notifier import retry_due_notifications
 
-                    retry_due_notifications(db_path=db_path)
-                except Exception:
-                    logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
+                        retry_due_notifications(db_path=db_path)
+                    except Exception:
+                        logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
 
             return {
                 "status": "ok",
@@ -1663,96 +1725,105 @@ def sync_rss_once(
         cold_start = False
         new_alerts_collected: list[dict[str, Any]] = []
         new_trades_collected: list[dict[str, Any]] = []
-        with _open_sync_write_conn() as conn:
-            if op_guard is not None and not is_op_owner(conn, op_guard[0], op_guard[1]):
-                lease_lost = True
-                stale_skipped = True
-                flip_cnt = int(
-                    conn.execute(
-                        select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
-                    ).scalar_one()
-                )
-                alert_cnt = int(
-                    conn.execute(
-                        select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
-                    ).scalar_one()
-                )
-                stats = {
-                    "fetched": len(posts),
-                    "added": 0,
-                    "updated": 0,
-                    "metadata_updated": 0,
-                    "skipped_unchanged": len(posts),
-                    "parsed_trades": 0,
-                    "flip_pairs": flip_cnt,
-                    "alerts": alert_cnt,
-                    "recomputed": 0,
-                }
-            elif _is_stale_against_watermarks(conn, target_url, fetch_started_at, include_sync_meta=False):
-                stale_skipped = True
-                flip_cnt = int(
-                    conn.execute(
-                        select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
-                    ).scalar_one()
-                )
-                alert_cnt = int(
-                    conn.execute(
-                        select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
-                    ).scalar_one()
-                )
-                stats = {
-                    "fetched": len(posts),
-                    "added": 0,
-                    "updated": 0,
-                    "metadata_updated": 0,
-                    "skipped_unchanged": len(posts),
-                    "parsed_trades": 0,
-                    "flip_pairs": flip_cnt,
-                    "alerts": alert_cnt,
-                    "recomputed": 0,
-                }
-            else:
-                meta_last_at = _get_sync_meta_last_at(conn)
-                existing_real_cnt = int(
-                    conn.execute(
-                        select(func.count()).select_from(raw_posts).where(raw_posts.c.is_demo == 0)
-                    ).scalar_one()
-                )
-                cold_start = (meta_last_at is None) or (existing_real_cnt == 0)
+        try:
+            with _open_sync_write_conn() as conn:
+                if not _is_lease_alive(conn):
+                    raise _LeaseLostRollback()
+                if _is_stale_against_watermarks(conn, target_url, fetch_started_at, include_sync_meta=False):
+                    stale_skipped = True
+                    flip_cnt = int(
+                        conn.execute(
+                            select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
+                        ).scalar_one()
+                    )
+                    alert_cnt = int(
+                        conn.execute(
+                            select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
+                        ).scalar_one()
+                    )
+                    stats = {
+                        "fetched": len(posts),
+                        "added": 0,
+                        "updated": 0,
+                        "metadata_updated": 0,
+                        "skipped_unchanged": len(posts),
+                        "parsed_trades": 0,
+                        "flip_pairs": flip_cnt,
+                        "alerts": alert_cnt,
+                        "recomputed": 0,
+                    }
+                else:
+                    meta_last_at = _get_sync_meta_last_at(conn)
+                    existing_real_cnt = int(
+                        conn.execute(
+                            select(func.count()).select_from(raw_posts).where(raw_posts.c.is_demo == 0)
+                        ).scalar_one()
+                    )
+                    cold_start = (meta_last_at is None) or (existing_real_cnt == 0)
 
-                stats = upsert_posts_and_analyze(
-                    conn,
-                    posts,
-                    is_demo=0,
-                    allow_llm=True,
-                    force_recompute=force_recompute,
-                    preparsed_records=preparsed_records,
-                    existing_rows=None,
-                    allow_in_tx_llm=False,
-                    clear_cache=False,
-                    fetch_started_at=fetch_started_at,
-                    collect_new_alerts=new_alerts_collected,
-                    collect_new_trades=new_trades_collected,
+                    stats = upsert_posts_and_analyze(
+                        conn,
+                        posts,
+                        is_demo=0,
+                        allow_llm=True,
+                        force_recompute=force_recompute,
+                        preparsed_records=preparsed_records,
+                        existing_rows=None,
+                        allow_in_tx_llm=False,
+                        clear_cache=False,
+                        fetch_started_at=fetch_started_at,
+                        collect_new_alerts=new_alerts_collected,
+                        collect_new_trades=new_trades_collected,
+                    )
+                    _update_http_fetch_state(
+                        conn,
+                        target_url,
+                        etag_200,
+                        lm_200,
+                        fetch_started_at,
+                    )
+                    _update_sync_meta_if_newer(
+                        conn,
+                        target_url,
+                        fetch_started_at,
+                        {
+                            "last_sync_at": fetch_started_at,
+                            "status": "ok",
+                            "last_added": stats["added"],
+                            "last_total": stats["fetched"],
+                            "error_message": "",
+                        },
+                    )
+                # 提交前最后一步 fencing 复核：若写事务期间租约失权或代次变化，立即抛异常回滚整笔事务
+                if not _is_lease_alive(conn):
+                    raise _LeaseLostRollback()
+        except _LeaseLostRollback:
+            lease_lost = True
+            stale_skipped = True
+            new_alerts_collected.clear()
+            new_trades_collected.clear()
+            with engine.connect() as rconn:
+                flip_cnt = int(
+                    rconn.execute(
+                        select(func.count()).select_from(flip_pairs).where(flip_pairs.c.is_demo == 0)
+                    ).scalar_one()
                 )
-                _update_http_fetch_state(
-                    conn,
-                    target_url,
-                    etag_200,
-                    lm_200,
-                    fetch_started_at,
+                alert_cnt = int(
+                    rconn.execute(
+                        select(func.count()).select_from(alerts).where(alerts.c.is_demo == 0)
+                    ).scalar_one()
                 )
-                _update_sync_meta_if_newer(
-                    conn,
-                    target_url,
-                    fetch_started_at,
-                    {
-                        "last_sync_at": fetch_started_at,
-                        "status": "ok",
-                        "last_added": stats["added"],
-                        "last_total": stats["fetched"],
-                        "error_message": "",
-                    },
-                )
+            stats = {
+                "fetched": len(posts),
+                "added": 0,
+                "updated": 0,
+                "metadata_updated": 0,
+                "skipped_unchanged": len(posts),
+                "parsed_trades": 0,
+                "flip_pairs": flip_cnt,
+                "alerts": alert_cnt,
+                "recomputed": 0,
+            }
 
         # 在写事务提交完成后清理缓存，防止并发读写入旧快照
         if stats.get("recomputed") and not lease_lost:
@@ -1760,42 +1831,45 @@ def sync_rss_once(
 
         # 严格在写事务提交后、非冷启动且非重算模式下执行实时推送与到期/过期重试（共享每通道单轮限流预算）
         if not cold_start and not force_recompute and not stale_skipped and not lease_lost:
-            remaining_budget: dict[str, int] | None = None
-            skip_retry_unknown_budget = False
-            if (stats.get("added", 0) > 0 or stats.get("updated", 0) > 0) and (
-                new_alerts_collected or new_trades_collected
-            ):
-                try:
-                    from app.notifier import dispatch_notifications
+            if not _is_lease_alive():
+                lease_lost = True
+            else:
+                remaining_budget: dict[str, int] | None = None
+                skip_retry_unknown_budget = False
+                if (stats.get("added", 0) > 0 or stats.get("updated", 0) > 0) and (
+                    new_alerts_collected or new_trades_collected
+                ):
+                    try:
+                        from app.notifier import dispatch_notifications
 
-                    dispatch_res = dispatch_notifications(
-                        new_alerts_collected,
-                        new_trades_collected,
-                        is_demo=False,
-                        db_path=db_path,
-                    )
-                    if isinstance(dispatch_res, dict) and isinstance(
-                        dispatch_res.get("remaining_budget_by_channel"), dict
-                    ):
-                        remaining_budget = dispatch_res["remaining_budget_by_channel"]
-                    elif isinstance(dispatch_res, dict) and dispatch_res.get("error"):
-                        skip_retry_unknown_budget = True
-                except Exception:
-                    skip_retry_unknown_budget = True
-                    logger.warning("实时通知分发异常（已忽略，不影响采集结果）", exc_info=True)
-            if not skip_retry_unknown_budget:
-                try:
-                    from app.notifier import retry_due_notifications
-
-                    if remaining_budget is not None:
-                        retry_due_notifications(
+                        dispatch_res = dispatch_notifications(
+                            new_alerts_collected,
+                            new_trades_collected,
+                            is_demo=False,
                             db_path=db_path,
-                            remaining_budget_by_channel=remaining_budget,
                         )
-                    else:
-                        retry_due_notifications(db_path=db_path)
-                except Exception:
-                    logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
+                        if isinstance(dispatch_res, dict) and isinstance(
+                            dispatch_res.get("remaining_budget_by_channel"), dict
+                        ):
+                            remaining_budget = dispatch_res["remaining_budget_by_channel"]
+                        elif isinstance(dispatch_res, dict) and dispatch_res.get("error"):
+                            skip_retry_unknown_budget = True
+                    except Exception:
+                        skip_retry_unknown_budget = True
+                        logger.warning("实时通知分发异常（已忽略，不影响采集结果）", exc_info=True)
+                if not skip_retry_unknown_budget and _is_lease_alive():
+                    try:
+                        from app.notifier import retry_due_notifications
+
+                        if remaining_budget is not None:
+                            retry_due_notifications(
+                                db_path=db_path,
+                                remaining_budget_by_channel=remaining_budget,
+                            )
+                        else:
+                            retry_due_notifications(db_path=db_path)
+                    except Exception:
+                        logger.warning("到期失败推送重试异常（已忽略，不影响采集结果）", exc_info=True)
 
         return {
             "status": "ok",
@@ -1809,7 +1883,7 @@ def sync_rss_once(
         logger.warning("RSS 同步失败: %s", exc)
         try:
             with _open_sync_write_conn() as conn:
-                if op_guard is None or is_op_owner(conn, op_guard[0], op_guard[1]):
+                if _is_lease_alive(conn):
                     _update_sync_meta_if_newer(
                         conn,
                         target_url,

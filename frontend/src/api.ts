@@ -74,12 +74,14 @@ function enqueueAuthCookieRequest<T>(task: () => Promise<T>): Promise<T> {
 export class ApiError extends Error {
   status: number;
   isTimeout: boolean;
+  errorCode?: string;
 
-  constructor(message: string, status: number, isTimeout = false) {
+  constructor(message: string, status: number, isTimeout = false, errorCode?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.isTimeout = isTimeout;
+    this.errorCode = errorCode;
   }
 }
 
@@ -195,6 +197,21 @@ function extractErrorDetail(rawText: string, status: number): string {
   return trimmed.slice(0, 240);
 }
 
+function extractErrorCode(rawText: string): string | undefined {
+  const trimmed = rawText.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { error_code?: unknown };
+    if (parsed && typeof parsed === "object" && typeof parsed.error_code === "string") {
+      const code = parsed.error_code.trim();
+      if (code) return code;
+    }
+  } catch {
+    // 非 JSON 错误响应
+  }
+  return undefined;
+}
+
 interface RequestOptions extends RequestInit {
   timeoutMs?: number;
 }
@@ -265,7 +282,12 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
         }
         text = "";
       }
-      throw new ApiError(extractErrorDetail(text, resp.status), resp.status);
+      throw new ApiError(
+        extractErrorDetail(text, resp.status),
+        resp.status,
+        false,
+        extractErrorCode(text)
+      );
     }
     return (await resp.json()) as T;
   } catch (err) {

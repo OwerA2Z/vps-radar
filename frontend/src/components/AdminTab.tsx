@@ -60,6 +60,7 @@ import type {
   ParserIssueScope,
   ReparseResponse,
   RssSyncSettingsResponse,
+  SchedulerEffectiveRunner,
 } from "../types";
 import {
   type AdminSettingsOpState,
@@ -379,8 +380,11 @@ export function AdminTab({
   const [rssSyncSettings, setRssSyncSettings] = useState<RssSyncSettingsResponse | null>(null);
   const [rssSyncLoaded, setRssSyncLoaded] = useState(false);
   const [rssSyncLoadError, setRssSyncLoadError] = useState<string | null>(null);
+  const [rssSyncLoadErrorCode, setRssSyncLoadErrorCode] = useState<string | null>(null);
   const [rssSyncEnabled, setRssSyncEnabled] = useState(true);
   const [rssSyncInterval, setRssSyncInterval] = useState("120");
+  const [rssRunnerRefreshing, setRssRunnerRefreshing] = useState(false);
+  const rssRunnerRefreshSeqRef = useRef(0);
   const [rssSyncOp, setRssSyncOp] = useState<RssSyncOpState>(() => createIdleRssSyncOpState());
   const rssSyncOpRef = useRef<RssSyncOpState>(createIdleRssSyncOpState());
   const rssSyncReqSeqRef = useRef(0);
@@ -393,6 +397,7 @@ export function AdminTab({
   const [runtimeSettings, setRuntimeSettings] = useState<AdminRuntimeSettingsResponse | null>(null);
   const [runtimeLoaded, setRuntimeLoaded] = useState(false);
   const [runtimeLoadError, setRuntimeLoadError] = useState<string | null>(null);
+  const [runtimeLoadErrorCode, setRuntimeLoadErrorCode] = useState<string | null>(null);
   const [runtimeMedianWindow, setRuntimeMedianWindow] = useState("30");
   const [runtimeRssUrl, setRuntimeRssUrl] = useState("https://rss.nodeseek.com/");
   const [runtimeTimezone, setRuntimeTimezone] = useState("Asia/Shanghai");
@@ -616,6 +621,7 @@ export function AdminTab({
       const reqSeq = ++rssSyncReqSeqRef.current;
       updateRssSyncOp(beginRssSyncOp("loading", reqSeq, reqEpoch));
       setRssSyncLoadError(null);
+      setRssSyncLoadErrorCode(null);
       try {
         const cfg = await api.getAdminRssSyncSettings(signal);
         if (signal?.aborted || !isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
@@ -624,14 +630,19 @@ export function AdminTab({
         applyRssSyncSettings(cfg);
         setRssSyncLoaded(true);
         setRssSyncLoadError(null);
+        setRssSyncLoadErrorCode(null);
       } catch (err) {
         if (isAbortError(err) || signal?.aborted || !isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
           return;
         }
         const msg = err instanceof Error ? err.message : "加载定时采集设置失败";
+        const errCode = err instanceof ApiError ? (err.errorCode ?? null) : null;
         setRssSyncLoaded(false);
+        setRssSyncLoadErrorCode(errCode);
         setRssSyncLoadError(
-          `加载定时采集设置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
+          errCode === "config_corrupted"
+            ? `加载定时采集设置失败：${msg}。数据库中的配置记录已损坏，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
+            : `加载定时采集设置失败：${msg}。服务端或数据库暂时不可用，已锁定修改以保护现有配置，请稍后点击「重试加载」。`
         );
         handleBackgroundAuthError(err, "加载定时采集设置失败", reqEpoch);
       } finally {
@@ -666,6 +677,7 @@ export function AdminTab({
       const reqSeq = ++runtimeReqSeqRef.current;
       updateRuntimeOp(beginAdminSettingsOp("loading", reqSeq, reqEpoch));
       setRuntimeLoadError(null);
+      setRuntimeLoadErrorCode(null);
       try {
         const cfg = await api.getAdminRuntimeSettings(signal);
         if (signal?.aborted || !isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
@@ -674,14 +686,19 @@ export function AdminTab({
         applyRuntimeSettings(cfg);
         setRuntimeLoaded(true);
         setRuntimeLoadError(null);
+        setRuntimeLoadErrorCode(null);
       } catch (err) {
         if (isAbortError(err) || signal?.aborted || !isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
           return;
         }
         const msg = err instanceof Error ? err.message : "加载系统运行参数失败";
+        const errCode = err instanceof ApiError ? (err.errorCode ?? null) : null;
         setRuntimeLoaded(false);
+        setRuntimeLoadErrorCode(errCode);
         setRuntimeLoadError(
-          `加载系统运行参数失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
+          errCode === "config_corrupted"
+            ? `加载系统运行参数失败：${msg}。数据库中的配置记录已损坏，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
+            : `加载系统运行参数失败：${msg}。服务端或数据库暂时不可用，已锁定修改以保护现有配置，请稍后点击「重试加载」。`
         );
         handleBackgroundAuthError(err, "加载系统运行参数失败", reqEpoch);
       } finally {
@@ -1578,10 +1595,17 @@ export function AdminTab({
       setRssSyncLoaded(true);
       setRssSyncLoadError(null);
       onDataChanged();
-      if (saved.enabled) {
-        onNotify(`已保存：每 ${saved.interval_seconds} 秒自动采集，调度器将热生效`);
-      } else {
+      if (!saved.enabled) {
         onNotify("已暂停定时自动采集");
+      } else {
+        const runner = saved.effective_runner ?? "unknown";
+        if (runner === "none") {
+          onNotify("配置已保存，但当前未检测到运行中的调度器，暂不会自动执行", true);
+        } else if (runner === "unknown") {
+          onNotify("配置已保存（运行状态暂未确认）");
+        } else {
+          onNotify(`已保存：每 ${saved.interval_seconds} 秒自动采集，调度器将热生效`);
+        }
       }
     } catch (err) {
       if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
@@ -1597,7 +1621,9 @@ export function AdminTab({
 
   const handleResetRssSyncSettings = async (opts?: { forceFromError?: boolean }) => {
     const reqEpoch = authCoordRef.current!.authEpoch;
-    const allowFromError = Boolean(opts?.forceFromError && rssSyncLoadError);
+    const allowFromError = Boolean(
+      opts?.forceFromError && rssSyncLoadError && rssSyncLoadErrorCode === "config_corrupted"
+    );
     if (
       (!rssSyncLoaded && !allowFromError) ||
       rssSyncLoading ||
@@ -1623,8 +1649,16 @@ export function AdminTab({
       applyRssSyncSettings(reset);
       setRssSyncLoaded(true);
       setRssSyncLoadError(null);
+      setRssSyncLoadErrorCode(null);
       onDataChanged();
-      onNotify(`已恢复默认：每 ${reset.interval_seconds} 秒自动采集，调度器将热生效`);
+      const resetRunner = reset.effective_runner ?? "unknown";
+      if (resetRunner === "none") {
+        onNotify("已恢复默认配置，但当前未检测到运行中的调度器，暂不会自动执行", true);
+      } else if (resetRunner === "unknown") {
+        onNotify("已恢复默认配置（运行状态暂未确认）");
+      } else {
+        onNotify(`已恢复默认：每 ${reset.interval_seconds} 秒自动采集，调度器将热生效`);
+      }
     } catch (err) {
       if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
         return;
@@ -1666,10 +1700,17 @@ export function AdminTab({
       setRssSyncLoaded(true);
       setRssSyncLoadError(null);
       onDataChanged();
-      if (saved.enabled) {
-        onNotify(`已开启定时自动采集（每 ${saved.interval_seconds} 秒），调度器将热生效`);
-      } else {
+      if (!saved.enabled) {
         onNotify("已暂停定时自动采集");
+      } else {
+        const runner = saved.effective_runner ?? "unknown";
+        if (runner === "none") {
+          onNotify("配置已保存，但当前未检测到运行中的调度器，暂不会自动执行", true);
+        } else if (runner === "unknown") {
+          onNotify("配置已保存（运行状态暂未确认）");
+        } else {
+          onNotify(`已开启定时自动采集（每 ${saved.interval_seconds} 秒），调度器将热生效`);
+        }
       }
     } catch (err) {
       if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
@@ -1679,6 +1720,61 @@ export function AdminTab({
     } finally {
       if (authCoordRef.current!.mounted) {
         updateRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+      }
+    }
+  };
+
+  const handleRefreshRssRunnerStatus = async () => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    if (rssRunnerRefreshing || !rssSyncLoaded) {
+      return;
+    }
+    const seq = ++rssRunnerRefreshSeqRef.current;
+    setRssRunnerRefreshing(true);
+    try {
+      const latest = await api.getAdminRssSyncSettings();
+      if (
+        !authCoordRef.current!.mounted ||
+        authCoordRef.current!.authEpoch !== reqEpoch ||
+        rssRunnerRefreshSeqRef.current !== seq
+      ) {
+        return;
+      }
+      // 仅刷新调度器运行态元数据，绝不覆盖用户正在编辑的采集开关或间隔草稿
+      setRssSyncSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              scheduler_enabled: latest.scheduler_enabled,
+              effective_runner: latest.effective_runner,
+              worker_alive: latest.worker_alive,
+              worker_last_heartbeat_at: latest.worker_last_heartbeat_at,
+              runtime_status_error: latest.runtime_status_error,
+            }
+          : latest
+      );
+    } catch (err) {
+      if (
+        !authCoordRef.current!.mounted ||
+        authCoordRef.current!.authEpoch !== reqEpoch ||
+        rssRunnerRefreshSeqRef.current !== seq
+      ) {
+        return;
+      }
+      // 刷新运行态失败时将执行器置为 unknown，绝不保留过时的绿标，也不覆盖用户草稿
+      setRssSyncSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              effective_runner: "unknown",
+              runtime_status_error: true,
+            }
+          : prev
+      );
+      handleBackgroundAuthError(err, "刷新调度器运行状态失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted && rssRunnerRefreshSeqRef.current === seq) {
+        setRssRunnerRefreshing(false);
       }
     }
   };
@@ -1753,7 +1849,9 @@ export function AdminTab({
 
   const handleResetRuntimeSettings = async (opts?: { forceFromError?: boolean }) => {
     const reqEpoch = authCoordRef.current!.authEpoch;
-    const allowFromError = Boolean(opts?.forceFromError && runtimeLoadError);
+    const allowFromError = Boolean(
+      opts?.forceFromError && runtimeLoadError && runtimeLoadErrorCode === "config_corrupted"
+    );
     if (
       (!runtimeLoaded && !allowFromError) ||
       runtimeLoading ||
@@ -2337,6 +2435,29 @@ export function AdminTab({
         ? "管理员令牌"
         : "本地免登录";
 
+  const rssEffectiveRunner: SchedulerEffectiveRunner =
+    rssSyncSettings?.runtime_status_error
+      ? "unknown"
+      : (rssSyncSettings?.effective_runner ?? "unknown");
+  const rssRunnerMissing =
+    rssSyncLoaded && Boolean(rssSyncSettings) && rssEffectiveRunner === "none";
+  const rssRunnerUnknown =
+    rssSyncLoaded &&
+    Boolean(rssSyncSettings) &&
+    (rssEffectiveRunner === "unknown" || Boolean(rssSyncSettings?.runtime_status_error));
+  const rssEnabledWithoutRunner = rssRunnerMissing && Boolean(rssSyncSettings?.enabled);
+  const rssEnabledUnknownRunner = rssRunnerUnknown && Boolean(rssSyncSettings?.enabled);
+  const rssFormEnabledWithoutRunner =
+    rssRunnerMissing && (rssSyncEnabled || Boolean(rssSyncSettings?.enabled));
+  const rssRunnerStatusText =
+    rssEffectiveRunner === "external_worker"
+      ? "独立 Worker 运行中（约 5 秒内热生效）"
+      : rssEffectiveRunner === "web_scheduler"
+        ? "Web 内置调度器运行中（实时热生效）"
+        : rssEffectiveRunner === "none"
+          ? "未检测到运行中的调度器"
+          : "运行状态未知";
+
   return (
     <div className="admin-page">
       {/* 顶部模式状态栏 */}
@@ -2411,9 +2532,15 @@ export function AdminTab({
                 <span className="status-text-danger">读取异常</span>
               ) : rssSyncLoaded && rssSyncSettings ? (
                 rssSyncSettings.enabled ? (
-                  <span className="status-text-ok">
-                    定时运行中 · 每 {rssSyncSettings.interval_seconds} 秒
-                  </span>
+                  rssEnabledWithoutRunner ? (
+                    <span className="status-text-danger">已开启 · 未检测到调度器</span>
+                  ) : rssEnabledUnknownRunner ? (
+                    <span className="status-text-warn">已开启 · 运行状态未知</span>
+                  ) : (
+                    <span className="status-text-ok">
+                      定时运行中 · 每 {rssSyncSettings.interval_seconds} 秒
+                    </span>
+                  )
                 ) : (
                   <span className="status-text-warn">定时已暂停</span>
                 )
@@ -2428,10 +2555,8 @@ export function AdminTab({
                   ? formatDateTime(overview.sync_meta.last_sync_at)
                   : "暂无"}
               </span>
-              <span>
-                {rssSyncSettings?.scheduler_enabled === false
-                  ? "当前为独立 Worker 调度模式（约 5 秒内热生效）"
-                  : "内置调度器实时生效"}
+              <span className={rssEnabledWithoutRunner ? "status-text-danger" : undefined}>
+                {rssRunnerStatusText}
               </span>
             </div>
           </button>
@@ -2644,16 +2769,36 @@ export function AdminTab({
                 <>
                   <span
                     className={`badge ${
-                      rssSyncSettings.enabled ? "badge-low" : "badge-medium"
+                      rssEnabledWithoutRunner
+                        ? "badge-high"
+                        : rssEnabledUnknownRunner
+                          ? "badge-neutral"
+                          : rssSyncSettings.enabled
+                            ? "badge-low"
+                            : "badge-medium"
                     } mono`}
                   >
-                    {rssSyncSettings.enabled
-                      ? `定时运行中 · 每 ${rssSyncSettings.interval_seconds} 秒`
-                      : "定时已暂停"}
+                    {rssEnabledWithoutRunner
+                      ? "已开启 · 未检测到调度器"
+                      : rssEnabledUnknownRunner
+                        ? "已开启 · 运行状态未知"
+                        : rssSyncSettings.enabled
+                          ? `定时运行中 · 每 ${rssSyncSettings.interval_seconds} 秒`
+                          : "定时已暂停"}
                   </span>
                   <span className="badge badge-info">
                     {rssSyncSettings.source === "db" ? "数据库热配置" : "环境变量默认"}
                   </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => void handleRefreshRssRunnerStatus()}
+                    disabled={rssRunnerRefreshing || rssSyncLoading}
+                    title="仅刷新调度器运行状态，不覆盖正在编辑的草稿"
+                  >
+                    <RefreshCw size={12} className={rssRunnerRefreshing ? "spin" : ""} />
+                    {rssRunnerRefreshing ? "刷新中..." : "刷新状态"}
+                  </button>
                 </>
               ) : (
                 <span className="badge badge-neutral">待加载</span>
@@ -2676,15 +2821,17 @@ export function AdminTab({
                     <RefreshCw size={12} className={rssSyncLoading ? "spin" : ""} />
                     {rssSyncLoading ? "加载中..." : "重试加载"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void handleResetRssSyncSettings({ forceFromError: true })}
-                    disabled={rssSyncLoading || rssSyncSaving || rssSyncResetting}
-                  >
-                    <RotateCcw size={12} className={rssSyncResetting ? "spin" : ""} />
-                    {rssSyncResetting ? "恢复中..." : "恢复默认配置"}
-                  </button>
+                  {rssSyncLoadErrorCode === "config_corrupted" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleResetRssSyncSettings({ forceFromError: true })}
+                      disabled={rssSyncLoading || rssSyncSaving || rssSyncResetting}
+                    >
+                      <RotateCcw size={12} className={rssSyncResetting ? "spin" : ""} />
+                      {rssSyncResetting ? "恢复中..." : "恢复默认配置"}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -2695,10 +2842,7 @@ export function AdminTab({
               <div>
                 <div className="admin-toggle-label">启用定时自动采集</div>
                 <div className="admin-field-hint">
-                  在线控制后台 RSS 自动拉取启停与频次；保存后无需重启{" "}
-                  {rssSyncSettings?.scheduler_enabled === false
-                    ? "独立 Worker（约 5 秒内热生效）"
-                    : "Web 内置调度器与独立 Worker（立即热生效）"}
+                  在线控制后台 RSS 自动拉取启停与频次；当前状态：{rssRunnerStatusText}
                   ，也可直接在顶部总览卡一键切换开关。
                 </div>
               </div>
@@ -2712,6 +2856,28 @@ export function AdminTab({
                 <span className="toggle-slider" />
               </label>
             </div>
+
+            {rssFormEnabledWithoutRunner && (
+              <div className="test-result-box error">
+                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div className="test-result-body">
+                  <div className="test-result-msg">
+                    当前未检测到持有调度租约的 Web 调度器或活跃的独立 Worker 进程，定时采集暂不会自动执行（请确认 worker 容器在线或 Web 进程已启用调度）。
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {rssRunnerUnknown && !rssSyncLoadError && (
+              <div className="test-result-box warn">
+                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div className="test-result-body">
+                  <div className="test-result-msg">
+                    调度器运行状态暂不可读，当前定时采集配置未受影响，请稍后点击右上角「刷新状态」重试。
+                  </div>
+                </div>
+              </div>
+            )}
 
             {rssSyncLoaded && !rssSyncEnabled && (
               <div className="test-result-box warn">
@@ -2792,10 +2958,15 @@ export function AdminTab({
             </div>
           </form>
 
-          {rssSyncLoaded && rssSyncSettings?.updated_at && (
+          {rssSyncLoaded && rssSyncSettings && (
             <div className="admin-meta-foot mono" style={{ marginTop: 10 }}>
-              最近配置更新：{formatDateTime(rssSyncSettings.updated_at)} · 运行模式：
-              {rssSyncSettings.scheduler_enabled ? "内置调度器" : "独立 Worker"}
+              {rssSyncSettings.updated_at
+                ? `最近配置更新：${formatDateTime(rssSyncSettings.updated_at)} · `
+                : ""}
+              调度执行器：{rssRunnerStatusText}
+              {rssSyncSettings.worker_alive && rssSyncSettings.worker_last_heartbeat_at
+                ? ` · Worker 心跳：${formatDateTime(rssSyncSettings.worker_last_heartbeat_at)}`
+                : ""}
             </div>
           )}
         </section>
@@ -3088,15 +3259,17 @@ export function AdminTab({
                     <RefreshCw size={12} className={runtimeLoading ? "spin" : ""} />
                     {runtimeLoading ? "加载中..." : "重试加载"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void handleResetRuntimeSettings({ forceFromError: true })}
-                    disabled={runtimeLoading || runtimeSaving || runtimeResetting}
-                  >
-                    <RotateCcw size={12} className={runtimeResetting ? "spin" : ""} />
-                    {runtimeResetting ? "恢复中..." : "恢复默认配置"}
-                  </button>
+                  {runtimeLoadErrorCode === "config_corrupted" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void handleResetRuntimeSettings({ forceFromError: true })}
+                      disabled={runtimeLoading || runtimeSaving || runtimeResetting}
+                    >
+                      <RotateCcw size={12} className={runtimeResetting ? "spin" : ""} />
+                      {runtimeResetting ? "恢复中..." : "恢复默认配置"}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -3154,7 +3327,7 @@ export function AdminTab({
                 disabled={runtimeControlsDisabled}
               />
               <div className="admin-field-hint">
-                须为 <code>http://</code> / <code>https://</code> 公开地址（最长 2048 字符），默认禁止私网/本机及重定向至内网以防 SSRF。
+                须为 <code>http://</code> / <code>https://</code> 公开地址（最长 2048 字符），默认禁止私网/本机及重定向至内网以防 SSRF；若需使用固定内网 RSS 反代，请在服务器 <code>.env</code> 中通过 <code>NODESEEK_RSS_URL</code> 显式指定。
               </div>
             </div>
 

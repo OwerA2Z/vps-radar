@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, clearAdminToken, getAdminToken, setAdminToken } from "./api";
+import { ApiError, api, clearAdminToken, getAdminToken, setAdminToken } from "./api";
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>();
@@ -287,5 +287,61 @@ describe("api auth requests, credentials and CSRF headers", () => {
     expect(delInit.credentials).toBe("same-origin");
     expect((delInit.headers as Headers).get("Authorization")).toBe("Bearer runtime-ops-token");
     expect((delInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+  });
+
+  it("parses structured error_code on ApiError to distinguish config_corrupted from storage_unavailable", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () =>
+        JSON.stringify({
+          detail: "数据库中 RSS 定时采集配置内容已损坏",
+          error_code: "config_corrupted",
+        }),
+    });
+    try {
+      await api.getAdminRssSyncSettings();
+      expect.unreachable("should have thrown ApiError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(503);
+      expect(apiErr.errorCode).toBe("config_corrupted");
+      expect(apiErr.message).toContain("已损坏");
+    }
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () =>
+        JSON.stringify({
+          detail: "数据库暂不可用",
+          error_code: "storage_unavailable",
+        }),
+    });
+    try {
+      await api.getAdminRuntimeSettings();
+      expect.unreachable("should have thrown ApiError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(503);
+      expect(apiErr.errorCode).toBe("storage_unavailable");
+    }
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () => "<html>Bad Gateway</html>",
+    });
+    try {
+      await api.getAdminRssSyncSettings();
+      expect.unreachable("should have thrown ApiError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(503);
+      expect(apiErr.errorCode).toBeUndefined();
+    }
   });
 });
