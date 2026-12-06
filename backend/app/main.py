@@ -10,14 +10,36 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, desc, func, select, text
 
+from app.admin_auth import (
+    ADMIN_SESSION_COOKIE_NAME,
+    AdminAuthConflictError,
+    AdminAuthInvalidCredentialsError,
+    AdminAuthNotFoundError,
+    AdminAuthSessionRevokedError,
+    AdminAuthValidationError,
+    authenticate_and_create_admin_session,
+    bootstrap_admin_from_env,
+    change_admin_password,
+    create_initial_admin_with_session,
+    get_admin_account,
+    get_admin_session,
+    release_admin_auth_attempt,
+    reserve_admin_auth_attempt,
+    reset_admin_password,
+    revoke_admin_session,
+    should_set_secure_cookie,
+)
 from app.admin_store import (
     AdminConflictError,
     AdminNotFoundError,
@@ -78,6 +100,9 @@ from app.digest import (
 )
 from app.rate_limit import (
     check_admin_auth_rate_limit,
+    extract_client_ip,
+    get_effective_request_scheme,
+    is_trusted_proxy_request,
     rate_limit_dep,
     record_admin_auth_failure,
 )
@@ -89,6 +114,7 @@ from app.config import (
     get_database_url,
     get_display_timezone,
     get_display_timezone_name,
+    get_session_ttl_hours,
     get_sync_interval_seconds,
     is_public_mode,
     is_scheduler_enabled,
@@ -317,6 +343,194 @@ class DigestSettingsUpdateBody(BaseModel):
     auto_push: bool = False
 
 
+class AdminLoginBody(BaseModel):
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class AdminSetupBody(BaseModel):
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class AdminChangePasswordBody(BaseModel):
+    current_password: str | None = Field(default=None, max_length=256)
+    new_password: str = Field(..., min_length=1, max_length=256)
+    new_username: str | None = Field(default=None, max_length=128)
+
+
+_CSRF_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_LOCAL_SETUP_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_MUST_CHANGE_PASSWORD_ALLOWED_PATHS = {
+    "/api/admin/auth/change-password",
+    "/api/admin/auth/logout",
+}
+
+
+def _normalize_origin(raw: str | None) -> tuple[str, str, int] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, hostname, port)
+
+
+def _get_request_effective_origin(request: Request) -> tuple[str, str, int] | None:
+    scheme = get_effective_request_scheme(request)
+    host_header = ""
+    if is_trusted_proxy_request(request):
+        xfh = request.headers.get("x-forwarded-host", "")
+        if xfh:
+            host_header = xfh.split(",", 1)[0].strip()
+    if not host_header:
+        host_header = (request.headers.get("host") or request.url.netloc or "").strip()
+    if not host_header:
+        return None
+    return _normalize_origin(f"{scheme}://{host_header}")
+
+
+def _verify_request_origin(request: Request, *, allow_cors_whitelist: bool = True) -> None:
+    """
+    校验浏览器请求来源（Origin 优先，回退 Referer）：
+    - 无 Origin 且无 Referer（非浏览器/纯客户端调用）放行；
+    - 存在 Origin/Referer 时：格式非法（如 Origin: null）直接 403；
+    - 合法来源须命中当前请求有效同源，或在 allow_cors_whitelist=True 时命中显式非 '*' 的 CORS 白名单。
+    """
+    origin_hdr = request.headers.get("origin")
+    referer_hdr = request.headers.get("referer")
+    candidate: tuple[str, str, int] | None = None
+
+    if origin_hdr is not None and origin_hdr.strip() != "":
+        candidate = _normalize_origin(origin_hdr)
+        if candidate is None:
+            raise HTTPException(status_code=403, detail="非法请求来源（CSRF 校验失败）")
+    elif referer_hdr is not None and referer_hdr.strip() != "":
+        candidate = _normalize_origin(referer_hdr)
+        if candidate is None:
+            raise HTTPException(status_code=403, detail="非法 Referer 来源（CSRF 校验失败）")
+
+    if candidate is not None:
+        allowed_origins: set[tuple[str, str, int]] = set()
+        req_origin = _get_request_effective_origin(request)
+        if req_origin is not None:
+            allowed_origins.add(req_origin)
+        if allow_cors_whitelist:
+            for origin_item in get_cors_origins():
+                if origin_item == "*":
+                    continue
+                norm = _normalize_origin(origin_item)
+                if norm is not None:
+                    allowed_origins.add(norm)
+        if candidate not in allowed_origins:
+            raise HTTPException(status_code=403, detail="跨源请求被拒绝（CSRF 校验失败）")
+
+
+def _verify_cookie_csrf(request: Request, *, allow_cors_whitelist: bool = True) -> None:
+    """
+    对基于 Session Cookie 或本地免登初始化的非安全写请求执行 CSRF 校验：
+    1. 强制要求自定义请求头 X-Requested-With: XMLHttpRequest；
+    2. 若存在 Origin（或回退检查 Referer），执行同源（或可选显式白名单）校验。
+    """
+    x_req_with = (request.headers.get("x-requested-with") or "").strip().lower()
+    if x_req_with != "xmlhttprequest":
+        raise HTTPException(
+            status_code=403,
+            detail="缺少必要的 CSRF 防护请求头（X-Requested-With）",
+        )
+    _verify_request_origin(request, allow_cors_whitelist=allow_cors_whitelist)
+
+
+def _verify_local_setup_host(request: Request) -> None:
+    """
+    防范本地免登模式下的 DNS 重绑定劫持：
+    local_bypass 调用 /api/admin/auth/setup 时，请求目标主机必须为本机回环地址
+    （localhost / 127.0.0.1 / ::1），或显式命中非 '*' 的 CORS_ALLOW_ORIGINS 完整源白名单。
+    """
+    req_origin = _get_request_effective_origin(request)
+    if req_origin is None:
+        raise HTTPException(
+            status_code=403,
+            detail="本地匿名初始化仅允许从本机回环地址访问，或请使用 ADMIN_TOKEN / admin_cli 初始化",
+        )
+    if req_origin[1] in _LOCAL_SETUP_LOOPBACK_HOSTS:
+        return
+    for origin_item in get_cors_origins():
+        if origin_item == "*":
+            continue
+        norm = _normalize_origin(origin_item)
+        if norm is not None and norm == req_origin:
+            return
+    raise HTTPException(
+        status_code=403,
+        detail="本地匿名初始化仅允许从本机回环地址访问，或请使用 ADMIN_TOKEN / admin_cli 初始化",
+    )
+
+
+def _set_admin_session_cookie(response: Response, request: Request, raw_token: str) -> None:
+    ttl_hours = get_session_ttl_hours()
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        value=raw_token,
+        max_age=ttl_hours * 3600,
+        path="/api",
+        httponly=True,
+        samesite="lax",
+        secure=should_set_secure_cookie(request),
+    )
+
+
+def _clear_admin_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=ADMIN_SESSION_COOKIE_NAME,
+        path="/api",
+        httponly=True,
+        samesite="lax",
+        secure=should_set_secure_cookie(request),
+    )
+
+
+def _build_auth_status_payload(
+    *,
+    public_mode: bool,
+    admin_token_configured: bool,
+    admin_account_configured: bool,
+    authenticated: bool,
+    auth_method: Literal["session", "token", "local_bypass"] | None,
+    username: str | None,
+    must_change_password: bool = False,
+) -> dict[str, Any]:
+    can_setup_account = (not admin_account_configured) and (
+        auth_method in ("token", "local_bypass")
+    )
+    return {
+        "public_mode": public_mode,
+        "admin_token_configured": admin_token_configured,
+        "admin_account_configured": admin_account_configured,
+        "authenticated": authenticated,
+        "auth_method": auth_method,
+        "username": username if authenticated else None,
+        "can_setup_account": can_setup_account,
+        "must_change_password": bool(must_change_password) if authenticated else False,
+    }
+
+
 def _extract_admin_token(
     x_admin_token: str | None = None,
     authorization: str | None = None,
@@ -342,27 +556,104 @@ def _require_admin(
 ) -> None:
     """
     统一管理员鉴权（适用于全部受保护管理与写接口：/api/admin/*、/api/sync、/api/demo*）：
-    - 若配置了 ADMIN_TOKEN（无论 PUBLIC_MODE=0 还是 1）：先检查共享防爆破封锁，再校验令牌；
-      携带错误令牌（或访问 /api/admin/auth/verify 鉴权失败）计入统一失败桶并返回 401（超限返回 429 + Retry-After）；
-    - 若未配置 ADMIN_TOKEN：
-      * PUBLIC_MODE=1 → 禁止管理/写入，返回 403；
-      * PUBLIC_MODE=0 → 本地免登录直通。
+    1. 已建管理员账号（无论 PUBLIC_MODE=0/1、无论是否配置 ADMIN_TOKEN）：必须认证，
+       支持 ADMIN_TOKEN（Authorization: Bearer / X-Admin-Token）或有效 HttpOnly Session Cookie；
+       - 普通受保护路由携带有效 Session Cookie 时免受同 IP 密码爆破 429 误封，且在残留无效 token 头时回退使用有效 Cookie；
+       - POST /api/admin/auth/verify 严格校验 ADMIN_TOKEN，绝不回退到 Cookie；
+       - Session Cookie 写请求强制执行 CSRF 校验。
+    2. 未建管理员账号 + 配了 ADMIN_TOKEN：保持令牌鉴权（缺失或错误 401）。
+    3. 未建管理员账号 + 无 ADMIN_TOKEN + PUBLIC_MODE=1：返回 403 禁用管理操作。
+    4. 未建管理员账号 + 无 ADMIN_TOKEN + PUBLIC_MODE=0：本地免登录直通。
     """
-    expected = get_admin_token()
-    if expected:
+    expected_token = get_admin_token()
+    token_configured = bool(expected_token)
+    account = get_admin_account()
+    account_configured = account is not None
+
+    if not account_configured and not token_configured:
+        if is_public_mode():
+            raise HTTPException(
+                status_code=403,
+                detail="公开模式未配置管理员账号或 ADMIN_TOKEN，管理操作已禁用",
+            )
         if request is not None:
-            check_admin_auth_rate_limit(request)
-        provided = _extract_admin_token(x_admin_token, authorization)
-        if not _tokens_match(provided, expected):
-            if request is not None and (
-                provided or request.url.path == "/api/admin/auth/verify"
-            ):
-                record_admin_auth_failure(request)
-            raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
+            request.state.admin_auth = {
+                "auth_method": "local_bypass",
+                "username": None,
+            }
         return
 
-    if is_public_mode():
-        raise HTTPException(status_code=403, detail="公开模式未配置 ADMIN_TOKEN，管理操作已禁用")
+    provided_token = _extract_admin_token(x_admin_token, authorization)
+    raw_cookie = (
+        (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+        if request is not None
+        else ""
+    )
+    is_verify_endpoint = request is not None and request.url.path == "/api/admin/auth/verify"
+
+    # /api/admin/auth/verify 专用于验证 ADMIN_TOKEN：
+    # - 未传令牌但携带强制改密 Session Cookie 时，统一返回 403（不计入失败桶）；
+    # - 其他情况严格校验令牌与防爆破桶，绝不以 Cookie 替代令牌验证。
+    if is_verify_endpoint:
+        if not provided_token and account_configured and raw_cookie:
+            verify_session = get_admin_session(raw_cookie)
+            if verify_session is not None and verify_session.get("must_change_password"):
+                raise HTTPException(status_code=403, detail="首次登录必须先修改初始密码")
+        check_admin_auth_rate_limit(request)
+        if provided_token and token_configured and _tokens_match(provided_token, expected_token):
+            request.state.admin_auth = {
+                "auth_method": "token",
+                "username": account["username"] if account is not None else None,
+            }
+            return
+        record_admin_auth_failure(request)
+        raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
+
+    valid_session = (
+        get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
+    )
+
+    # 1. 若同时携带了正确 ADMIN_TOKEN（且未因防爆破被封锁），优先按 token 鉴权（豁免 CSRF）
+    if provided_token and token_configured and _tokens_match(provided_token, expected_token):
+        if valid_session is None and request is not None:
+            check_admin_auth_rate_limit(request)
+        if request is not None:
+            request.state.admin_auth = {
+                "auth_method": "token",
+                "username": account["username"] if account is not None else None,
+            }
+        return
+
+    # 2. 若携带了有效 Session Cookie：免受同 IP 密码爆破 429 误封，且回退接管残留无效 token 头
+    if valid_session is not None:
+        if request is not None and request.method.upper() in _CSRF_UNSAFE_METHODS:
+            _verify_cookie_csrf(request)
+        if (
+            valid_session.get("must_change_password")
+            and request is not None
+            and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWED_PATHS
+        ):
+            raise HTTPException(status_code=403, detail="首次登录必须先修改初始密码")
+        if request is not None:
+            request.state.admin_auth = {
+                "auth_method": "session",
+                "username": valid_session["username"],
+            }
+        return
+
+    # 3. 未持有有效会话与有效令牌：检查共享防爆破桶并记录无效凭据失败
+    if request is not None:
+        check_admin_auth_rate_limit(request)
+        if provided_token or raw_cookie:
+            record_admin_auth_failure(request)
+
+    if provided_token:
+        raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
+    if account_configured and raw_cookie:
+        raise HTTPException(status_code=401, detail="管理员登录状态已失效，请重新登录")
+    if account_configured:
+        raise HTTPException(status_code=401, detail="请先在管理后台登录管理员账号")
+    raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
 
 
 # 统一别名，确保全项目所有受保护写接口与管理接口鉴权口径唯一
@@ -420,6 +711,7 @@ async def _rss_scheduler_loop(stop_event: asyncio.Event) -> None:
 async def lifespan(_app: FastAPI):
     configure_logging()
     init_db(retries=10, retry_delay=1.5)
+    bootstrap_admin_from_env()
     stop_event = asyncio.Event()
     scheduler_task: asyncio.Task[None] | None = None
     if is_scheduler_enabled():
@@ -452,6 +744,46 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def _sanitized_validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+):
+    """对 /api/admin/auth/* 的 422 校验错误脱敏，严禁回显密码原文或敏感 input/ctx。"""
+    if request.url.path.startswith("/api/admin/auth/"):
+        sanitized_errors = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "参数校验失败")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={"detail": sanitized_errors},
+            headers={"Cache-Control": "no-store"},
+        )
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.middleware("http")
+async def _admin_auth_no_store_middleware(request: Request, call_next):
+    if not request.url.path.startswith("/api/admin/auth/"):
+        return await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("管理认证接口发生未捕获异常: %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "认证服务内部异常，请稍后重试"},
+            headers={"Cache-Control": "no-store"},
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _db_backend_label() -> str:
@@ -679,30 +1011,58 @@ def api_admin_auth_status(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """
-    登录页所需的公开只读布尔状态探针：
-    仅返回 public_mode / admin_token_configured / authenticated 三个布尔标志，
-    绝不泄露任何令牌、AI 密钥、数据库或服务端敏感配置值；
-    当携带令牌验证且令牌错误时，与 _require_admin 共享同一防爆破失败限流桶。
+    登录页所需的公开只读认证状态探针：
+    - 未认证时绝不泄露管理员用户名、令牌或服务端敏感配置；
+    - 携带有效 Session Cookie 时免受同 IP 密码爆破 429 误封，且可在残留无效 token 头时回退识别有效会话；
+    - 携带无效令牌或无效 Session Cookie 且无有效会话时，与 _require_admin 共享同一防爆破失败限流桶。
     """
     public = is_public_mode()
-    expected = get_admin_token()
-    configured = bool(expected)
-    if configured:
-        provided = _extract_admin_token(x_admin_token, authorization)
-        if provided:
-            check_admin_auth_rate_limit(request)
-            authenticated = _tokens_match(provided, expected)
-            if not authenticated:
-                record_admin_auth_failure(request)
-        else:
-            authenticated = False
+    expected_token = get_admin_token()
+    token_configured = bool(expected_token)
+    account = get_admin_account()
+    account_configured = account is not None
+
+    authenticated = False
+    auth_method: Literal["session", "token", "local_bypass"] | None = None
+    username: str | None = None
+    must_change = False
+
+    if not account_configured and not token_configured:
+        if not public:
+            authenticated = True
+            auth_method = "local_bypass"
     else:
-        authenticated = not public
-    return {
-        "public_mode": public,
-        "admin_token_configured": configured,
-        "authenticated": authenticated,
-    }
+        provided_token = _extract_admin_token(x_admin_token, authorization)
+        raw_cookie = (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+        valid_session = (
+            get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
+        )
+
+        if provided_token and token_configured and _tokens_match(provided_token, expected_token):
+            if valid_session is None:
+                check_admin_auth_rate_limit(request)
+            authenticated = True
+            auth_method = "token"
+            username = account["username"] if account is not None else None
+            must_change = bool(account["must_change_password"]) if account is not None else False
+        elif valid_session is not None:
+            authenticated = True
+            auth_method = "session"
+            username = valid_session["username"]
+            must_change = bool(valid_session.get("must_change_password", False))
+        elif provided_token or (account_configured and raw_cookie):
+            check_admin_auth_rate_limit(request)
+            record_admin_auth_failure(request)
+
+    return _build_auth_status_payload(
+        public_mode=public,
+        admin_token_configured=token_configured,
+        admin_account_configured=account_configured,
+        authenticated=authenticated,
+        auth_method=auth_method,
+        username=username if authenticated else None,
+        must_change_password=must_change if authenticated else False,
+    )
 
 
 @app.post(
@@ -711,6 +1071,207 @@ def api_admin_auth_status(
 )
 def api_admin_auth_verify() -> dict[str, Any]:
     return {"authenticated": True}
+
+
+@app.post("/api/admin/auth/login")
+def api_admin_auth_login(
+    body: AdminLoginBody,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    _verify_request_origin(request, allow_cors_whitelist=True)
+    check_admin_auth_rate_limit(request)
+    if get_admin_account() is None:
+        raise HTTPException(
+            status_code=400,
+            detail="服务端尚未初始化管理员账号，请先初始化管理员账号",
+        )
+
+    client_ip = extract_client_ip(request)
+    allowed, retry_after, attempt_id = reserve_admin_auth_attempt(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="管理员认证失败次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    try:
+        auth_res = authenticate_and_create_admin_session(
+            body.username,
+            body.password,
+            ttl_hours=get_session_ttl_hours(),
+        )
+    except Exception:
+        release_admin_auth_attempt(attempt_id)
+        raise
+
+    if auth_res is None:
+        record_admin_auth_failure(request)
+        raise HTTPException(status_code=401, detail="管理员用户名或密码错误")
+
+    release_admin_auth_attempt(attempt_id)
+    account, raw_token, _expires_at = auth_res
+    _set_admin_session_cookie(response, request, raw_token)
+    return _build_auth_status_payload(
+        public_mode=is_public_mode(),
+        admin_token_configured=bool(get_admin_token()),
+        admin_account_configured=True,
+        authenticated=True,
+        auth_method="session",
+        username=account["username"],
+        must_change_password=bool(account.get("must_change_password", False)),
+    )
+
+
+@app.post("/api/admin/auth/logout")
+def api_admin_auth_logout(
+    request: Request,
+    response: Response,
+    x_admin_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    expected_token = get_admin_token()
+    provided_token = _extract_admin_token(x_admin_token, authorization)
+    token_ok = bool(expected_token) and _tokens_match(provided_token, expected_token)
+    raw_cookie = (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+
+    if raw_cookie and not token_ok:
+        _verify_cookie_csrf(request)
+
+    if raw_cookie:
+        revoke_admin_session(raw_cookie)
+    _clear_admin_session_cookie(response, request)
+    return {"authenticated": False}
+
+
+@app.post("/api/admin/auth/setup", dependencies=[Depends(_require_admin)])
+def api_admin_auth_setup(
+    body: AdminSetupBody,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    auth_ctx = getattr(request.state, "admin_auth", {}) or {}
+    current_method = auth_ctx.get("auth_method")
+
+    # 本地免登（local_bypass）首次初始化强制校验目标主机（防 DNS 重绑定）+ X-Requested-With + 严格同源
+    if current_method == "local_bypass":
+        _verify_local_setup_host(request)
+        _verify_cookie_csrf(request, allow_cors_whitelist=False)
+
+    try:
+        account, raw_token, _expires_at = create_initial_admin_with_session(
+            body.username,
+            body.password,
+            ttl_hours=get_session_ttl_hours(),
+        )
+    except AdminAuthValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminAuthConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    _set_admin_session_cookie(response, request, raw_token)
+    next_method: Literal["session", "token"] = "token" if current_method == "token" else "session"
+    return _build_auth_status_payload(
+        public_mode=is_public_mode(),
+        admin_token_configured=bool(get_admin_token()),
+        admin_account_configured=True,
+        authenticated=True,
+        auth_method=next_method,
+        username=account["username"],
+    )
+
+
+@app.post("/api/admin/auth/change-password", dependencies=[Depends(_require_admin)])
+def api_admin_auth_change_password(
+    body: AdminChangePasswordBody,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    if get_admin_account() is None:
+        raise HTTPException(
+            status_code=400,
+            detail="尚未初始化管理员账号，请先创建管理员账号",
+        )
+
+    auth_ctx = getattr(request.state, "admin_auth", {}) or {}
+    current_method = auth_ctx.get("auth_method")
+    verify_old_password = current_method != "token" or (
+        body.current_password is not None and body.current_password != ""
+    )
+
+    if verify_old_password:
+        if body.current_password is None or body.current_password == "":
+            raise HTTPException(status_code=422, detail="修改密码时必须提供当前密码")
+        check_admin_auth_rate_limit(request)
+        client_ip = extract_client_ip(request)
+        allowed, retry_after, attempt_id = reserve_admin_auth_attempt(client_ip)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="管理员认证失败次数过多，请稍后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
+        required_session_tok = (
+            (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+            if current_method == "session"
+            else None
+        )
+        try:
+            account, raw_token, _expires_at = change_admin_password(
+                body.current_password,
+                body.new_password,
+                new_username=body.new_username,
+                required_session_token=required_session_tok,
+                issue_new_session=True,
+                ttl_hours=get_session_ttl_hours(),
+            )
+        except AdminAuthSessionRevokedError as exc:
+            release_admin_auth_attempt(attempt_id)
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except AdminAuthInvalidCredentialsError as exc:
+            record_admin_auth_failure(request)
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except AdminAuthValidationError as exc:
+            release_admin_auth_attempt(attempt_id)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AdminAuthNotFoundError as exc:
+            release_admin_auth_attempt(attempt_id)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            release_admin_auth_attempt(attempt_id)
+            raise
+        release_admin_auth_attempt(attempt_id)
+    else:
+        try:
+            account, raw_token, _expires_at = reset_admin_password(
+                body.new_password,
+                username=body.new_username,
+                must_change_password=False,
+                forbid_same_if_must_change=True,
+                issue_new_session=True,
+                ttl_hours=get_session_ttl_hours(),
+            )
+        except AdminAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AdminAuthNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if raw_token:
+        _set_admin_session_cookie(response, request, raw_token)
+
+    result_method: Literal["session", "token"] = "token" if current_method == "token" else "session"
+    payload = _build_auth_status_payload(
+        public_mode=is_public_mode(),
+        admin_token_configured=bool(get_admin_token()),
+        admin_account_configured=True,
+        authenticated=True,
+        auth_method=result_method,
+        username=account["username"],
+        must_change_password=bool(account.get("must_change_password", False)),
+    )
+    payload["sessions_revoked"] = True
+    return payload
 
 
 @app.get("/api/admin/settings/ai", dependencies=[Depends(_require_admin)])

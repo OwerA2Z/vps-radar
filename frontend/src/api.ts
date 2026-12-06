@@ -1,5 +1,7 @@
 import type {
   AdminAuthStatus,
+  AdminChangePasswordPayload,
+  AdminChangePasswordResponse,
   AdminFxSettingsResponse,
   AdminNonVpsKeywordsResponse,
   AdminOpsStatusResponse,
@@ -51,6 +53,19 @@ const ADMIN_TOKEN_KEY = "vps_radar_admin_token";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const LONG_TIMEOUT_MS = 65_000;
 const ADMIN_LONG_TIMEOUT_MS = 180_000;
+
+// 模块级认证 Cookie 变更请求串行队列：跨组件卸载/重挂载严格串行执行 login/logout/setup/change-password，
+// 防止迟到的 logout 响应头 Set-Cookie 乱序覆盖新登录的 Session Cookie
+let authCookieRequestQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueAuthCookieRequest<T>(task: () => Promise<T>): Promise<T> {
+  const run = authCookieRequestQueue.then(task, task);
+  authCookieRequestQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -188,6 +203,15 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
   }
 
   const headers = new Headers(init.headers || {});
+  const method = (init.method || "GET").toUpperCase();
+  if (
+    method !== "GET" &&
+    method !== "HEAD" &&
+    method !== "OPTIONS" &&
+    !headers.has("X-Requested-With")
+  ) {
+    headers.set("X-Requested-With", "XMLHttpRequest");
+  }
   const hasBody = init.body !== undefined && init.body !== null;
   if (hasBody && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -223,6 +247,7 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
   try {
     const resp = await fetch(url, {
       ...init,
+      credentials: init.credentials ?? "same-origin",
       headers,
       signal: controller.signal,
     });
@@ -645,6 +670,41 @@ export const api = {
       method: "POST",
       headers,
     });
+  },
+
+  loginAdmin(username: string, password: string): Promise<AdminAuthStatus> {
+    return enqueueAuthCookieRequest(() =>
+      requestJson<AdminAuthStatus>("/api/admin/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      })
+    );
+  },
+
+  logoutAdmin(): Promise<{ authenticated: boolean }> {
+    return enqueueAuthCookieRequest(() =>
+      requestJson<{ authenticated: boolean }>("/api/admin/auth/logout", {
+        method: "POST",
+      })
+    );
+  },
+
+  setupAdminAccount(username: string, password: string): Promise<AdminAuthStatus> {
+    return enqueueAuthCookieRequest(() =>
+      requestJson<AdminAuthStatus>("/api/admin/auth/setup", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      })
+    );
+  },
+
+  changeAdminPassword(payload: AdminChangePasswordPayload): Promise<AdminChangePasswordResponse> {
+    return enqueueAuthCookieRequest(() =>
+      requestJson<AdminChangePasswordResponse>("/api/admin/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+    );
   },
 
   getAISettings(signal?: AbortSignal): Promise<AISettingsResponse> {

@@ -75,15 +75,22 @@ def _setup_env(tmp_path, monkeypatch, db_name: str = "admin_test.db", public_mod
 
 def test_admin_auth_matrix_local_token_and_non_ascii_token(tmp_path, monkeypatch):
     _setup_env(tmp_path, monkeypatch, db_name="auth.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
 
     with TestClient(app) as client:
-        # 1. 公开模式未配置 ADMIN_TOKEN：状态可读，全部受保护接口统一 403
+        # 1. 公开模式未配置 ADMIN_TOKEN 且关闭自动初始化：状态可读，全部受保护接口统一 403
         st = client.get("/api/admin/auth/status")
         assert st.status_code == 200
+        assert st.headers.get("cache-control") == "no-store"
         assert st.json() == {
             "public_mode": True,
             "admin_token_configured": False,
+            "admin_account_configured": False,
             "authenticated": False,
+            "auth_method": None,
+            "username": None,
+            "can_setup_account": False,
+            "must_change_password": False,
         }
         assert client.post("/api/admin/auth/verify").status_code == 403
         assert client.get("/api/admin/settings/ai").status_code == 403
@@ -100,7 +107,12 @@ def test_admin_auth_matrix_local_token_and_non_ascii_token(tmp_path, monkeypatch
         assert st2 == {
             "public_mode": True,
             "admin_token_configured": True,
+            "admin_account_configured": False,
             "authenticated": False,
+            "auth_method": None,
+            "username": None,
+            "can_setup_account": False,
+            "must_change_password": False,
         }
         for call in (
             lambda: client.post("/api/admin/auth/verify"),
@@ -142,7 +154,12 @@ def test_admin_auth_matrix_local_token_and_non_ascii_token(tmp_path, monkeypatch
         assert client.get("/api/admin/auth/status").json() == {
             "public_mode": False,
             "admin_token_configured": True,
+            "admin_account_configured": False,
             "authenticated": False,
+            "auth_method": None,
+            "username": None,
+            "can_setup_account": False,
+            "must_change_password": False,
         }
         assert client.post("/api/sync").status_code == 401
         assert client.post("/api/demo/load").status_code == 401
@@ -161,7 +178,12 @@ def test_admin_auth_matrix_local_token_and_non_ascii_token(tmp_path, monkeypatch
         assert client.get("/api/admin/auth/status").json() == {
             "public_mode": False,
             "admin_token_configured": False,
+            "admin_account_configured": False,
             "authenticated": True,
+            "auth_method": "local_bypass",
+            "username": None,
+            "can_setup_account": True,
+            "must_change_password": False,
         }
         assert client.post("/api/admin/auth/verify").status_code == 200
         assert client.get("/api/admin/settings/ai").status_code == 200
@@ -1506,6 +1528,7 @@ def test_ai_test_connection_max_tokens_32_and_reasoning_model_omits_temperature(
 
 def test_admin_notify_endpoints_auth_and_crud(tmp_path, monkeypatch):
     _setup_env(tmp_path, monkeypatch, db_name="admin_notify.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
     _mock_dns(monkeypatch, ["93.184.216.34"])
 
     with TestClient(app) as client:
@@ -2023,6 +2046,1377 @@ def test_fx_overflow_env_inf_error_cache_guard_and_readback_status(tmp_path, mon
         assert r_rb_nvk.status_code == 200
         assert r_rb_nvk.json()["source"] == "error"
         assert r_rb_nvk.json()["write_committed"] is True
+
+
+def test_admin_account_bootstrap_env_rules_and_no_overwrite(tmp_path, monkeypatch, caplog):
+    """环境变量首次启动引导：残缺跳过、仅空库创建、已存在绝不覆盖且密码哈希独立于 APP_SECRET_KEY。"""
+    from app.admin_auth import (
+        bootstrap_admin_from_env,
+        get_admin_account,
+        verify_admin_credentials,
+    )
+    from app.db import admin_accounts
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="bootstrap_auth.db", public_mode="1", admin_token="")
+
+    # 1. 仅配置 ADMIN_USERNAME 未配置 ADMIN_PASSWORD：打 WARNING 跳过，不崩溃
+    monkeypatch.setenv("ADMIN_USERNAME", "ops_admin")
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    caplog.clear()
+    res_partial = bootstrap_admin_from_env(db_path=db_path)
+    assert res_partial["status"] == "incomplete"
+    assert get_admin_account(db_path=db_path) is None
+
+    # 2. 同时配置合法账号密码，通过 FastAPI lifespan 自动引导创建
+    monkeypatch.setenv("ADMIN_USERNAME", "ops_admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "InitPass#2026")
+    with TestClient(app) as client:
+        st = client.get("/api/admin/auth/status")
+        assert st.status_code == 200
+        assert st.headers.get("cache-control") == "no-store"
+        data = st.json()
+        assert data == {
+            "public_mode": True,
+            "admin_token_configured": False,
+            "admin_account_configured": True,
+            "authenticated": False,
+            "auth_method": None,
+            "username": None,
+            "can_setup_account": False,
+            "must_change_password": False,
+        }
+        # 未登录绝不泄露用户名
+        assert "ops_admin" not in st.text
+
+    # 验证落库为 scrypt 加盐哈希（绝不明文、不依赖 APP_SECRET_KEY）
+    with get_conn(db_path) as conn:
+        raw_row = conn.execute(select(admin_accounts).where(admin_accounts.c.id == 1)).mappings().first()
+        assert raw_row is not None
+        assert raw_row["username"] == "ops_admin"
+        assert str(raw_row["password_hash"]).startswith("scrypt:16384:8:1$")
+        assert "InitPass#2026" not in str(raw_row["password_hash"])
+
+    assert verify_admin_credentials("ops_admin", "InitPass#2026", db_path=db_path) is not None
+
+    # 3. 修改环境变量再次重启/引导：绝不覆盖已有密码与用户名
+    monkeypatch.setenv("ADMIN_USERNAME", "attacker_admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "NewEnvPass#9999")
+    res_skip = bootstrap_admin_from_env(db_path=db_path)
+    assert res_skip["status"] == "skipped_existing"
+    assert verify_admin_credentials("ops_admin", "InitPass#2026", db_path=db_path) is not None
+    assert verify_admin_credentials("attacker_admin", "NewEnvPass#9999", db_path=db_path) is None
+
+
+def test_admin_account_setup_anti_hijack_and_local_auto_session(tmp_path, monkeypatch):
+    """防公网抢注（PUBLIC_MODE=1 匿名 /setup 403）+ 本地直通 /setup 自动签发 Cookie 并开启鉴权 + 重复创建 409。"""
+    from app.admin_auth import ADMIN_SESSION_COOKIE_NAME
+
+    _setup_env(tmp_path, monkeypatch, db_name="setup_flow.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # 1. PUBLIC_MODE=1 且未配 ADMIN_TOKEN：匿名 /setup 必须 403，且 status.can_setup_account=False
+        st_pub = client.get("/api/admin/auth/status")
+        assert st_pub.status_code == 200
+        assert st_pub.json()["can_setup_account"] is False
+        r_hijack = client.post(
+            "/api/admin/auth/setup",
+            json={"username": "hacker", "password": "StrongPassword!1"},
+        )
+        assert r_hijack.status_code == 403
+        assert r_hijack.headers.get("cache-control") == "no-store"
+
+        # 2. 切为本地模式免登录直通：can_setup_account=True，调用 /setup 创建账号并立即签发 HttpOnly Cookie
+        monkeypatch.setenv("PUBLIC_MODE", "0")
+        st_local = client.get("/api/admin/auth/status").json()
+        assert st_local["authenticated"] is True
+        assert st_local["auth_method"] == "local_bypass"
+        assert st_local["can_setup_account"] is True
+
+        r_setup = client.post(
+            "/api/admin/auth/setup",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={"username": "local_boss", "password": "LocalSecret!2026"},
+        )
+        assert r_setup.status_code == 200
+        assert r_setup.headers.get("cache-control") == "no-store"
+        set_cookie_hdr = r_setup.headers.get("set-cookie", "")
+        assert f"{ADMIN_SESSION_COOKIE_NAME}=" in set_cookie_hdr
+        assert "httponly" in set_cookie_hdr.lower()
+        assert "path=/api" in set_cookie_hdr.lower()
+        assert "samesite=lax" in set_cookie_hdr.lower()
+        assert r_setup.json() == {
+            "public_mode": False,
+            "admin_token_configured": False,
+            "admin_account_configured": True,
+            "authenticated": True,
+            "auth_method": "session",
+            "username": "local_boss",
+            "can_setup_account": False,
+            "must_change_password": False,
+        }
+
+        # 当前持有 Cookie 可直接访问受保护 GET 与带 CSRF 头的写接口
+        assert client.get("/api/admin/settings/ai").status_code == 200
+        assert (
+            client.post(
+                "/api/admin/auth/setup",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+                json={"username": "second_admin", "password": "AnotherPassword!1"},
+            ).status_code
+            == 409
+        )
+
+    # 3. 新的无 Cookie 客户端在本地模式下也必须被 401 拦截（不能再免登录直通）
+    with TestClient(app) as anon_client:
+        st_anon = anon_client.get("/api/admin/auth/status").json()
+        assert st_anon["admin_account_configured"] is True
+        assert st_anon["authenticated"] is False
+        assert st_anon["username"] is None
+        assert st_anon["can_setup_account"] is False
+        assert anon_client.get("/api/admin/settings/ai").status_code == 401
+        assert anon_client.post("/api/sync").status_code == 401
+        assert anon_client.post("/api/demo/load").status_code == 401
+
+        # 兼容直接调用 _require_admin(x_admin_token=..., authorization=None)
+        with pytest.raises(main_mod.HTTPException) as exc_direct:
+            main_mod._require_admin(x_admin_token="wrong-token", authorization=None)
+        assert exc_direct.value.status_code == 401
+
+
+def test_admin_session_login_logout_expiry_change_password_and_rate_limit(tmp_path, monkeypatch):
+    """登录/退出/会话过期/在线改密吊销旧会话/Token重置密码/共享失败限流桶。"""
+    from app.admin_auth import ADMIN_SESSION_COOKIE_NAME, create_initial_admin, hash_session_token
+    from app.db import admin_sessions
+    from app.rate_limit import reset_rate_limiter
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="session_lifecycle.db", public_mode="1", admin_token="ops-tok-123")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "1")
+    reset_rate_limiter()
+
+    # 1. 未创建管理员前调用 /login 返回 400
+    with TestClient(app) as client:
+        r_no_acc = client.post(
+            "/api/admin/auth/login",
+            json={"username": "admin", "password": "AnyPassword!123"},
+        )
+        assert r_no_acc.status_code == 400
+        assert r_no_acc.headers.get("cache-control") == "no-store"
+
+    # 创建单管理员账号
+    create_initial_admin("admin_user", "OldPass#2026!", db_path=db_path)
+
+    # 2. 两台设备分别登录（两个独立 Session Cookie）
+    with TestClient(app) as dev1, TestClient(app) as dev2:
+        r_l1 = dev1.post(
+            "/api/admin/auth/login",
+            json={"username": "admin_user", "password": "OldPass#2026!"},
+        )
+        assert r_l1.status_code == 200
+        assert r_l1.headers.get("cache-control") == "no-store"
+        assert r_l1.json()["auth_method"] == "session"
+        assert r_l1.json()["username"] == "admin_user"
+        tok1 = dev1.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert tok1
+
+        # 数据库仅存 SHA-256 摘要，绝不落明文
+        with get_conn(db_path) as conn:
+            s_rows = conn.execute(select(admin_sessions.c.token_hash)).all()
+            hashes = {r[0] for r in s_rows}
+            assert hash_session_token(tok1) in hashes
+            assert tok1 not in hashes
+
+        r_l2 = dev2.post(
+            "/api/admin/auth/login",
+            json={"username": "admin_user", "password": "OldPass#2026!"},
+        )
+        assert r_l2.status_code == 200
+        assert dev2.get("/api/admin/settings/ai").status_code == 200
+
+        # 3. 在线改密：旧密码错误返回 401 且不踢出 dev1；正确旧密码则更新密码、吊销 dev2、为 dev1 签发新 Cookie
+        r_bad_old = dev1.post(
+            "/api/admin/auth/change-password",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={"current_password": "WrongOldPassword!", "new_password": "NewPass#2026!"},
+        )
+        assert r_bad_old.status_code == 401
+        assert r_bad_old.headers.get("cache-control") == "no-store"
+        assert dev1.get("/api/admin/settings/ai").status_code == 200
+
+        r_chg = dev1.post(
+            "/api/admin/auth/change-password",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={"current_password": "OldPass#2026!", "new_password": "NewPass#2026!"},
+        )
+        assert r_chg.status_code == 200
+        assert r_chg.json()["sessions_revoked"] is True
+        new_tok1 = dev1.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert new_tok1 and new_tok1 != tok1
+
+        # dev1 新 Cookie 立即生效，dev2 旧会话已被吊销返回 401
+        assert dev1.get("/api/admin/settings/ai").status_code == 200
+        assert dev2.get("/api/admin/settings/ai").status_code == 401
+
+        # 4. 退出登录：Cookie 吊销 + 清除 Cookie，之后受保护接口返回 401
+        r_out = dev1.post(
+            "/api/admin/auth/logout",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        assert r_out.status_code == 200
+        assert r_out.json() == {"authenticated": False}
+        assert dev1.get("/api/admin/settings/ai").status_code == 401
+
+        # 旧密码无法再登录，新密码可登录
+        assert (
+            dev1.post(
+                "/api/admin/auth/login",
+                json={"username": "admin_user", "password": "OldPass#2026!"},
+            ).status_code
+            == 401
+        )
+        r_relogin = dev1.post(
+            "/api/admin/auth/login",
+            json={"username": "admin_user", "password": "NewPass#2026!"},
+        )
+        assert r_relogin.status_code == 200
+
+        # 5. 过期会话自动拒绝
+        active_tok = dev1.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert active_tok
+        with get_conn(db_path) as conn:
+            conn.execute(
+                admin_sessions.update()
+                .where(admin_sessions.c.token_hash == hash_session_token(active_tok))
+                .values(expires_at="2000-01-01T00:00:00.000000+00:00")
+            )
+        assert dev1.get("/api/admin/settings/ai").status_code == 401
+
+        # 6. ADMIN_TOKEN 与账号密码并存：Token 认证无需旧密码即可重置密码并吊销所有会话
+        r_l3 = dev2.post(
+            "/api/admin/auth/login",
+            json={"username": "admin_user", "password": "NewPass#2026!"},
+        )
+        assert r_l3.status_code == 200
+        assert dev2.get("/api/admin/settings/ai").status_code == 200
+
+        with TestClient(app) as tok_client:
+            tok_headers = {"Authorization": "Bearer ops-tok-123"}
+            st_tok = tok_client.get("/api/admin/auth/status", headers=tok_headers).json()
+            assert st_tok["authenticated"] is True
+            assert st_tok["auth_method"] == "token"
+            assert st_tok["username"] == "admin_user"
+            assert st_tok["can_setup_account"] is False
+
+            r_reset = tok_client.post(
+                "/api/admin/auth/change-password",
+                headers=tok_headers,
+                json={"new_password": "TokenReset#2026!"},
+            )
+            assert r_reset.status_code == 200
+            assert r_reset.json()["sessions_revoked"] is True
+
+        # dev2 的旧会话已被 Token 重置吊销，且新密码生效
+        assert dev2.get("/api/admin/settings/ai").status_code == 401
+        assert (
+            dev2.post(
+                "/api/admin/auth/login",
+                json={"username": "admin_user", "password": "TokenReset#2026!"},
+            ).status_code
+            == 200
+        )
+
+    # 7. 共享 admin_auth_fail 防爆破桶：混合 /login、/verify、伪造 Cookie 连续 10 次失败后第 11 次触发 429
+    reset_rate_limiter()
+    with TestClient(app, client=("198.51.100.88", 52000)) as brute:
+        for _ in range(5):
+            assert (
+                brute.post(
+                    "/api/admin/auth/login",
+                    json={"username": "admin_user", "password": "WrongPassword!"},
+                ).status_code
+                == 401
+            )
+        brute.cookies.set(ADMIN_SESSION_COOKIE_NAME, "forged-invalid-cookie")
+        for _ in range(3):
+            assert brute.get("/api/admin/settings/ai").status_code == 401
+        brute.cookies.clear()
+        for _ in range(2):
+            assert (
+                brute.post(
+                    "/api/admin/auth/verify",
+                    headers={"X-Admin-Token": "wrong-tok"},
+                ).status_code
+                == 401
+            )
+
+        # 第 11 次即便传正确密码或正确 Token 均返回 429 + Retry-After + Cache-Control: no-store
+        r_blk = brute.post(
+            "/api/admin/auth/login",
+            json={"username": "admin_user", "password": "TokenReset#2026!"},
+        )
+        assert r_blk.status_code == 429
+        assert int(r_blk.headers["Retry-After"]) >= 1
+        assert r_blk.headers.get("cache-control") == "no-store"
+
+
+def test_admin_cookie_csrf_and_secure_flag_proxy_matrix(tmp_path, monkeypatch):
+    """CSRF 校验（Cookie 写请求缺头/跨源 403、同源/显式白名单 200、Token 豁免）+ Cookie Secure 属性矩阵。"""
+    from app.admin_auth import ADMIN_SESSION_COOKIE_NAME, create_initial_admin
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="csrf_secure.db", public_mode="1", admin_token="csrf-exempt-tok")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "0")
+    create_initial_admin("sec_admin", "SecurePass#2026!", db_path=db_path)
+
+    with TestClient(app, base_url="http://radar.local") as client:
+        # 1. HTTP + SESSION_COOKIE_SECURE=auto → Secure 标志未设置
+        monkeypatch.setenv("SESSION_COOKIE_SECURE", "auto")
+        r_http = client.post(
+            "/api/admin/auth/login",
+            json={"username": "sec_admin", "password": "SecurePass#2026!"},
+        )
+        assert r_http.status_code == 200
+        assert "secure" not in r_http.headers.get("set-cookie", "").lower()
+
+        # 2. Cookie 写请求缺少 X-Requested-With → 403
+        r_no_hdr = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            json={"keywords": ["测试词"]},
+        )
+        assert r_no_hdr.status_code == 403
+
+        # 3. Cookie 写请求跨源 Origin / Origin: null / 跨源 Referer → 403（即使 CORS_ALLOW_ORIGINS=*）
+        monkeypatch.setenv("CORS_ALLOW_ORIGINS", "*")
+        for bad_headers in (
+            {"X-Requested-With": "XMLHttpRequest", "Origin": "https://evil.example.com"},
+            {"X-Requested-With": "XMLHttpRequest", "Origin": "null"},
+            {"X-Requested-With": "XMLHttpRequest", "Referer": "https://evil.example.com/attack.html"},
+        ):
+            r_bad = client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers=bad_headers,
+                json={"keywords": ["测试词"]},
+            )
+            assert r_bad.status_code == 403
+
+        # logout 也受 CSRF 保护
+        assert client.post("/api/admin/auth/logout").status_code == 403
+        assert (
+            client.post(
+                "/api/admin/auth/logout",
+                headers={"X-Requested-With": "XMLHttpRequest", "Origin": "https://evil.example.com"},
+            ).status_code
+            == 403
+        )
+
+        # 4. 同源 Origin + X-Requested-With → 200
+        r_same = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers={"X-Requested-With": "XMLHttpRequest", "Origin": "http://radar.local"},
+            json={"keywords": ["测试词"]},
+        )
+        assert r_same.status_code == 200
+
+        # 5. 显式非 '*' 的 CORS_ALLOW_ORIGINS 白名单 + X-Requested-With → 200
+        monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://console.example.com")
+        r_cors_ok = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers={"X-Requested-With": "XMLHttpRequest", "Origin": "https://console.example.com"},
+            json={"keywords": ["白名单测试"]},
+        )
+        assert r_cors_ok.status_code == 200
+        monkeypatch.setenv("CORS_ALLOW_ORIGINS", "*")
+
+        # 6. ADMIN_TOKEN 头部鉴权豁免 CSRF（无 X-Requested-With 亦可正常写操作）
+        r_tok_write = client.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers={"Authorization": "Bearer csrf-exempt-tok"},
+            json={"keywords": ["令牌写入"]},
+        )
+        assert r_tok_write.status_code == 200
+
+        # 7. SESSION_COOKIE_SECURE=true / false 显式覆盖
+        monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+        r_force_true = client.post(
+            "/api/admin/auth/login",
+            json={"username": "sec_admin", "password": "SecurePass#2026!"},
+        )
+        assert "secure" in r_force_true.headers.get("set-cookie", "").lower()
+
+        monkeypatch.setenv("SESSION_COOKIE_SECURE", "false")
+        r_force_false = client.post(
+            "/api/admin/auth/login",
+            json={"username": "sec_admin", "password": "SecurePass#2026!"},
+        )
+        assert "secure" not in r_force_false.headers.get("set-cookie", "").lower()
+
+    # 8. SESSION_COOKIE_SECURE=auto + TRUST_PROXY_HEADERS=1：可信代理 X-Forwarded-Proto=https → Secure=True；非可信代理 → False
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "auto")
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "1")
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1/128")
+
+    with TestClient(app, base_url="http://radar.example.com", client=("127.0.0.1", 53000)) as trusted_proxy:
+        r_px_https = trusted_proxy.post(
+            "/api/admin/auth/login",
+            headers={"X-Forwarded-Proto": "https, http"},
+            json={"username": "sec_admin", "password": "SecurePass#2026!"},
+        )
+        assert r_px_https.status_code == 200
+        assert "secure" in r_px_https.headers.get("set-cookie", "").lower()
+        # 可信代理透传 X-Forwarded-Proto: https 时，Origin: https://radar.example.com 判定为同源
+        tok_https = r_px_https.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert tok_https
+        r_px_csrf = trusted_proxy.put(
+            "/api/admin/settings/non-vps-keywords",
+            headers={
+                "Cookie": f"{ADMIN_SESSION_COOKIE_NAME}={tok_https}",
+                "X-Forwarded-Proto": "https",
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "https://radar.example.com",
+            },
+            json={"keywords": ["反代同源测试"]},
+        )
+        assert r_px_csrf.status_code == 200
+
+    with TestClient(app, base_url="http://radar.example.com", client=("203.0.113.9", 53001)) as untrusted_proxy:
+        r_untrusted = untrusted_proxy.post(
+            "/api/admin/auth/login",
+            headers={"X-Forwarded-Proto": "https"},
+            json={"username": "sec_admin", "password": "SecurePass#2026!"},
+        )
+        assert r_untrusted.status_code == 200
+        assert "secure" not in r_untrusted.headers.get("set-cookie", "").lower()
+
+
+def test_admin_cli_init_status_and_reset_password(tmp_path, monkeypatch, capsys):
+    """运维 CLI：init-admin / status / reset-password 及吊销会话、脱敏输出与错误退出码。"""
+    from app import admin_cli
+    from app.admin_auth import create_admin_session, get_admin_session, verify_admin_credentials
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="cli_auth.db", public_mode="1", admin_token="")
+
+    # 1. 未初始化时 status 返回 0 且显示未初始化；reset-password 返回 1
+    assert admin_cli.main(["status"]) == 0
+    out0 = capsys.readouterr().out
+    assert "未初始化" in out0
+
+    assert admin_cli.main(["reset-password", "--password", "NewCliPass#2026"]) == 1
+    capsys.readouterr()
+
+    # 2. init-admin 使用 --password-env 成功创建，重复执行返回 1
+    monkeypatch.setenv("TEST_INIT_PWD", "CliInitPass#2026")
+    assert admin_cli.main(["init-admin", "--username", "cli_root", "--password-env", "TEST_INIT_PWD"]) == 0
+    out_init = capsys.readouterr().out
+    assert "cli_root" in out_init
+    assert "CliInitPass#2026" not in out_init
+    assert "scrypt:" not in out_init
+
+    assert admin_cli.main(["init-admin", "--username", "cli_root", "--password", "AnotherPass#2026"]) == 1
+    capsys.readouterr()
+
+    # 3. 创建一个活跃会话，验证 status 输出活跃会话数且绝不打印密码/哈希
+    raw_sess, _ = create_admin_session("cli_root", db_path=db_path)
+    assert get_admin_session(raw_sess, db_path=db_path) is not None
+
+    assert admin_cli.main(["status"]) == 0
+    out_st = capsys.readouterr().out
+    assert "已初始化" in out_st
+    assert "cli_root" in out_st
+    assert "当前活跃会话数: 1" in out_st
+    assert "CliInitPass#2026" not in out_st
+    assert "scrypt:" not in out_st
+
+    # 4. reset-password 重置密码并强制吊销全部存量会话
+    assert admin_cli.main(["reset-password", "--password", "CliResetPass#2026"]) == 0
+    out_rst = capsys.readouterr().out
+    assert "cli_root" in out_rst
+    assert "CliResetPass#2026" not in out_rst
+    assert "scrypt:" not in out_rst
+
+    assert get_admin_session(raw_sess, db_path=db_path) is None
+    assert verify_admin_credentials("cli_root", "CliInitPass#2026", db_path=db_path) is None
+    assert verify_admin_credentials("cli_root", "CliResetPass#2026", db_path=db_path) is not None
+
+    assert admin_cli.main(["status"]) == 0
+    out_st2 = capsys.readouterr().out
+    assert "当前活跃会话数: 0" in out_st2
+
+    # 5. 非 TTY 环境未传 --password / --password-env 时明确报错退出，不挂死或回显
+    class _NonTtyStdin:
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr(admin_cli.sys, "stdin", _NonTtyStdin())
+    assert admin_cli.main(["reset-password"]) == 1
+    err_non_tty = capsys.readouterr().err
+    assert "TTY" in err_non_tty or "--password-env" in err_non_tty
+
+
+def test_admin_login_race_password_changed_mid_verify_rejects_session(tmp_path, monkeypatch):
+    """P1-1: 验密通过后、签发会话写事务前若发生改密/重置，必须拒绝签发旧密码会话。"""
+    from app import admin_auth
+    from app.admin_auth import ADMIN_SESSION_COOKIE_NAME, change_admin_password, create_initial_admin
+    from app.db import admin_sessions
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="race_login.db", public_mode="1", admin_token="")
+    create_initial_admin("race_admin", "OldRacePass#1", db_path=db_path)
+
+    orig_verify = admin_auth.verify_password
+    injected = {"done": False}
+
+    def _race_verify(password: str, stored_hash: str) -> bool:
+        ok = orig_verify(password, stored_hash)
+        if ok and not injected["done"] and password == "OldRacePass#1":
+            injected["done"] = True
+            # 模拟并发改密在 scrypt 验密完成后、签发会话写事务前提交
+            change_admin_password(
+                "OldRacePass#1",
+                "NewRacePass#2",
+                issue_new_session=False,
+                db_path=db_path,
+            )
+        return ok
+
+    monkeypatch.setattr(admin_auth, "verify_password", _race_verify)
+
+    with TestClient(app) as client:
+        r_race = client.post(
+            "/api/admin/auth/login",
+            json={"username": "race_admin", "password": "OldRacePass#1"},
+        )
+        assert r_race.status_code == 401
+        assert injected["done"] is True
+        assert not client.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+
+    with get_conn(db_path) as conn:
+        rows = conn.execute(select(admin_sessions)).all()
+        assert rows == []
+
+
+def test_admin_local_setup_and_login_origin_csrf_guards(tmp_path, monkeypatch):
+    """P1-2: local_bypass 调用 /setup 强制要求 X-Requested-With + 严格同源；Token 豁免；/login 校验 Origin。"""
+    _setup_env(tmp_path, monkeypatch, db_name="setup_origin.db", public_mode="0", admin_token="")
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://allowed-cors.example.com")
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # 1. local_bypass 缺少 X-Requested-With → 403
+        assert (
+            client.post(
+                "/api/admin/auth/setup",
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 403
+        )
+        # 2. local_bypass 跨源 Origin（即使命中 CORS_ALLOW_ORIGINS 白名单）→ 403（严格同源）
+        assert (
+            client.post(
+                "/api/admin/auth/setup",
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Origin": "https://allowed-cors.example.com",
+                },
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 403
+        )
+        # 3. Origin: null → 403
+        assert (
+            client.post(
+                "/api/admin/auth/setup",
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Origin": "null",
+                },
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 403
+        )
+
+    # 3.5. P1-2 收尾：DNS 重绑定防护（外部域名解析到 127.0.0.1，Host 与 Origin 同为外部域名仍必须 403，即使 CORS_ALLOW_ORIGINS=*）
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "*")
+    with TestClient(app, base_url="http://evil.example.com") as rebind_client:
+        r_rebind = rebind_client.post(
+            "/api/admin/auth/setup",
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "http://evil.example.com",
+            },
+            json={"username": "rebind_adm", "password": "SetupPass#2026"},
+        )
+        assert r_rebind.status_code == 403
+        assert "回环" in r_rebind.json()["detail"]
+
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://allowed-cors.example.com")
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # 4. 严格同源回环主机 + X-Requested-With → 200
+        r_ok = client.post(
+            "/api/admin/auth/setup",
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "http://127.0.0.1:8000",
+            },
+            json={"username": "local_adm", "password": "SetupPass#2026"},
+        )
+        assert r_ok.status_code == 200
+
+        # 5. /login 来源校验：非法/跨源 Origin → 403；同源、显式白名单、无 Origin → 200
+        assert (
+            client.post(
+                "/api/admin/auth/login",
+                headers={"Origin": "https://evil.example.com"},
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/admin/auth/login",
+                headers={"Origin": "null"},
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/admin/auth/login",
+                headers={"Origin": "https://allowed-cors.example.com"},
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/admin/auth/login",
+                headers={"Origin": "http://127.0.0.1:8000"},
+                json={"username": "local_adm", "password": "SetupPass#2026"},
+            ).status_code
+            == 200
+        )
+
+    # 6. 有效 ADMIN_TOKEN 调用 /setup 豁免 X-Requested-With 与严格同源/回环限制
+    _setup_env(tmp_path, monkeypatch, db_name="setup_token_exempt.db", public_mode="1", admin_token="setup-tok-ok")
+    with TestClient(app, base_url="http://evil.example.com") as tok_client:
+        r_tok_setup = tok_client.post(
+            "/api/admin/auth/setup",
+            headers={
+                "Authorization": "Bearer setup-tok-ok",
+                "Origin": "https://other-origin.example.com",
+            },
+            json={"username": "tok_adm", "password": "TokSetupPass#2026"},
+        )
+        assert r_tok_setup.status_code == 200
+
+    # 7. 显式非 '*' CORS_ALLOW_ORIGINS 完整源白名单下，同源非回环本地访问允许初始化
+    _setup_env(tmp_path, monkeypatch, db_name="setup_explicit_origin.db", public_mode="0", admin_token="")
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "http://lan-radar.local:8000")
+    with TestClient(app, base_url="http://lan-radar.local:8000") as lan_client:
+        r_lan_ok = lan_client.post(
+            "/api/admin/auth/setup",
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "http://lan-radar.local:8000",
+            },
+            json={"username": "lan_adm", "password": "LanSetupPass#2026"},
+        )
+        assert r_lan_ok.status_code == 200
+
+
+def test_admin_db_shared_rate_limit_cross_worker_and_session_cookie_exempt(tmp_path, monkeypatch):
+    """P1-3: 跨 Worker 数据库共享原子预占防爆破 + 同 IP 密码爆破不误封已持有有效 Session Cookie 的合法管理员。"""
+    from app.admin_auth import create_initial_admin
+    from app.db import admin_auth_attempts
+    from app.rate_limit import reset_rate_limiter
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="shared_rl.db", public_mode="1", admin_token="tok-p13")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "1")
+    reset_rate_limiter()
+    create_initial_admin("nat_admin", "GoodPass#2026!", db_path=db_path)
+
+    shared_ip = ("198.51.100.77", 54000)
+    with TestClient(app, client=shared_ip) as legit_client, TestClient(app, client=shared_ip) as attacker:
+        # 1. 合法管理员正常登录，成功登录应释放预占记录（不残留失败计数）
+        r_ok_login = legit_client.post(
+            "/api/admin/auth/login",
+            json={"username": "nat_admin", "password": "GoodPass#2026!"},
+        )
+        assert r_ok_login.status_code == 200
+        with get_conn(db_path) as conn:
+            assert conn.execute(select(admin_auth_attempts)).all() == []
+
+        # 2. 同 NAT IP 下攻击者连续输错密码 10 次
+        for _ in range(10):
+            r_fail = attacker.post(
+                "/api/admin/auth/login",
+                json={"username": "nat_admin", "password": "WrongPass!"},
+            )
+            assert r_fail.status_code == 401
+
+        # 3. 模拟另一 Uvicorn Worker（清空进程内存桶）：DB 共享表仍立即拦截第 11 次登录（429）
+        reset_rate_limiter()
+        r_cross_worker_blk = attacker.post(
+            "/api/admin/auth/login",
+            json={"username": "nat_admin", "password": "GoodPass#2026!"},
+        )
+        assert r_cross_worker_blk.status_code == 429
+        assert int(r_cross_worker_blk.headers["Retry-After"]) >= 1
+
+        # 4. 同一 IP 下已持有有效 Session Cookie 的合法管理员不受密码爆破 429 误封！
+        st_legit = legit_client.get("/api/admin/auth/status")
+        assert st_legit.status_code == 200
+        assert st_legit.json()["authenticated"] is True
+        assert st_legit.json()["auth_method"] == "session"
+        assert legit_client.get("/api/admin/settings/ai").status_code == 200
+        assert (
+            legit_client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+                json={"keywords": ["同IP合法会话放行"]},
+            ).status_code
+            == 200
+        )
+
+        # 5. 即使持有会话，尝试在被爆破封锁的 IP 上通过 change-password 爆破旧密码仍受 DB 共享预占拦截 429
+        r_chg_blk = legit_client.post(
+            "/api/admin/auth/change-password",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={"current_password": "WrongOldPassword!", "new_password": "BrandNew#2026!"},
+        )
+        assert r_chg_blk.status_code == 429
+
+
+def test_admin_stale_token_falls_back_to_valid_session_except_verify(tmp_path, monkeypatch):
+    """P1-4: 残留失效/错误 Authorization Bearer + 有效 Session Cookie 访问普通接口与 /status 自动回退会话，/verify 严格 401。"""
+    from app.admin_auth import create_initial_admin
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="stale_tok_fallback.db", public_mode="1", admin_token="real-ops-token")
+    create_initial_admin("fallback_admin", "FallBack#2026!", db_path=db_path)
+
+    with TestClient(app) as client:
+        r_login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "fallback_admin", "password": "FallBack#2026!"},
+        )
+        assert r_login.status_code == 200
+
+        stale_headers = {"Authorization": "Bearer stale-wrong-token"}
+
+        # 1. /status 回退到有效 Session Cookie
+        st = client.get("/api/admin/auth/status", headers=stale_headers)
+        assert st.status_code == 200
+        assert st.json()["authenticated"] is True
+        assert st.json()["auth_method"] == "session"
+        assert st.json()["username"] == "fallback_admin"
+
+        # 2. 受保护只读接口回退到有效 Session Cookie
+        assert client.get("/api/admin/settings/ai", headers=stale_headers).status_code == 200
+
+        # 3. 受保护写接口回退到 Session Cookie 且照常执行 CSRF 校验
+        assert (
+            client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers=stale_headers,
+                json={"keywords": ["缺CSRF头应403"]},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.put(
+                "/api/admin/settings/non-vps-keywords",
+                headers={**stale_headers, "X-Requested-With": "XMLHttpRequest"},
+                json={"keywords": ["带CSRF头回退会话成功"]},
+            ).status_code
+            == 200
+        )
+
+        # 4. /api/admin/auth/verify 绝不回退到 Cookie，错误令牌必须 401
+        assert (
+            client.post(
+                "/api/admin/auth/verify",
+                headers={**stale_headers, "X-Requested-With": "XMLHttpRequest"},
+            ).status_code
+            == 401
+        )
+        # 正确令牌访问 /verify 正常 200
+        assert (
+            client.post(
+                "/api/admin/auth/verify",
+                headers={"Authorization": "Bearer real-ops-token"},
+            ).status_code
+            == 200
+        )
+
+
+def test_admin_auth_422_redacts_password_and_500_sets_no_store(tmp_path, monkeypatch):
+    """P1-6: 认证接口 422 彻底脱敏（绝不回显密码明文与 input/ctx）且带 no-store；未捕获 500 同样带 no-store。"""
+    _setup_env(tmp_path, monkeypatch, db_name="redact_422_500.db", public_mode="0", admin_token="tok-p16")
+    oversized_secret = "SUPER_SECRET_PASSWORD_LEAK_CHECK_" + ("X" * 260)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path, headers, payload in (
+            (
+                "/api/admin/auth/login",
+                {"X-Requested-With": "XMLHttpRequest"},
+                {"username": "admin", "password": oversized_secret},
+            ),
+            (
+                "/api/admin/auth/setup",
+                {"Authorization": "Bearer tok-p16"},
+                {"username": "admin", "password": oversized_secret},
+            ),
+            (
+                "/api/admin/auth/change-password",
+                {"Authorization": "Bearer tok-p16"},
+                {"current_password": oversized_secret, "new_password": oversized_secret},
+            ),
+        ):
+            resp = client.post(path, headers=headers, json=payload)
+            assert resp.status_code == 422
+            assert resp.headers.get("cache-control") == "no-store"
+            assert "SUPER_SECRET_PASSWORD_LEAK_CHECK_" not in resp.text
+            body = resp.json()
+            assert isinstance(body.get("detail"), list) and len(body["detail"]) >= 1
+            for item in body["detail"]:
+                assert "input" not in item
+                assert "ctx" not in item
+                assert set(item.keys()) == {"loc", "msg", "type"}
+
+        # 模拟 /api/admin/auth/* 内部未捕获异常 → 500 JSON + Cache-Control: no-store 且不泄露堆栈
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("internal-db-secret-dsn-failure")
+
+        monkeypatch.setattr(main_mod, "get_admin_account", _boom)
+        r_500 = client.get("/api/admin/auth/status")
+        assert r_500.status_code == 500
+        assert r_500.headers.get("cache-control") == "no-store"
+        assert "internal-db-secret-dsn-failure" not in r_500.text
+
+
+def test_admin_auth_attempts_random_attempt_id_prevents_late_release_collision_and_migrates_legacy(
+    tmp_path, monkeypatch
+):
+    """P1-3 收尾：不可复用随机 attempt_id 防迟到释放误删新占位 + 旧结构表自动迁移重建 + created_at 单列索引。"""
+    from sqlalchemy import inspect as sa_inspect, text as sa_text
+    from app.admin_auth import release_admin_auth_attempt, reserve_admin_auth_attempt
+    from app.db import admin_auth_attempts
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="attempt_id_safe.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "1")
+
+    # 1. 模拟旧版整型自增表结构，验证 init_db 自动安全重建为 attempt_id 主键并建时间索引
+    with get_conn(db_path) as conn:
+        conn.execute(sa_text("DROP TABLE admin_auth_attempts"))
+        conn.execute(
+            sa_text(
+                "CREATE TABLE admin_auth_attempts ("
+                "id INTEGER PRIMARY KEY, "
+                "bucket_key VARCHAR(128) NOT NULL, "
+                "created_at VARCHAR(64) NOT NULL)"
+            )
+        )
+        conn.execute(
+            sa_text(
+                "INSERT INTO admin_auth_attempts (id, bucket_key, created_at) "
+                "VALUES (1, 'admin_auth_fail:1.2.3.4', '2026-01-01T00:00:00.000000+00:00')"
+            )
+        )
+
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        insp = sa_inspect(conn)
+        cols = {c["name"] for c in insp.get_columns("admin_auth_attempts")}
+        idx_names = {idx["name"] for idx in insp.get_indexes("admin_auth_attempts")}
+        assert "attempt_id" in cols
+        assert "id" not in cols
+        assert "idx_admin_auth_attempts_created_at" in idx_names
+        assert "idx_admin_auth_attempts_bucket_created" in idx_names
+
+    # 2. 旧占位过期被清理后写入新占位：迟到调用 release_admin_auth_attempt(old_id) 绝不误删新占位
+    ok1, _, old_id = reserve_admin_auth_attempt("203.0.113.10", db_path=db_path)
+    assert ok1 is True and isinstance(old_id, str) and len(old_id) == 32
+
+    with get_conn(db_path) as conn:
+        conn.execute(
+            admin_auth_attempts.update()
+            .where(admin_auth_attempts.c.attempt_id == old_id)
+            .values(created_at="2000-01-01T00:00:00.000000+00:00")
+        )
+
+    ok2, _, new_id = reserve_admin_auth_attempt("203.0.113.10", db_path=db_path)
+    assert ok2 is True and isinstance(new_id, str) and new_id != old_id
+
+    # 模拟旧请求迟到释放
+    release_admin_auth_attempt(old_id, db_path=db_path)
+
+    with get_conn(db_path) as conn:
+        remaining = [r[0] for r in conn.execute(select(admin_auth_attempts.c.attempt_id)).all()]
+        assert remaining == [new_id]
+
+
+def test_public_auto_bootstrap_forced_first_login_change_password_and_username(
+    tmp_path, monkeypatch, caplog
+):
+    """公网空库自动生成 admin + 一次性随机初始密码 + 首次登录强制改密拦截（403）与同时修改用户名。"""
+    import logging
+    import re
+    from app.admin_auth import bootstrap_admin_from_env, get_admin_account
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="auto_bootstrap.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "1")
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.admin_auth"):
+        with TestClient(app) as client:
+            # 1. 启动自动创建 admin + 随机初始密码，日志中输出一次且未登录 /status 不泄露状态
+            acc = get_admin_account(db_path=db_path)
+            assert acc is not None
+            assert acc["username"] == "admin"
+            assert acc["must_change_password"] is True
+
+            m = re.search(r"一次性随机初始密码:\s*(\S+)", caplog.text)
+            assert m is not None, f"未在启动日志中找到随机初始密码: {caplog.text}"
+            initial_pwd = m.group(1)
+            assert len(initial_pwd) >= 20
+
+            # 匿名请求受保护接口统一返回 401（已建账号）
+            assert client.get("/api/admin/settings/ai").status_code == 401
+            assert client.post("/api/sync").status_code == 401
+            assert client.post("/api/demo/load").status_code == 401
+
+            # 未登录 /status 绝不泄露 must_change_password=True 或 username
+            st_anon = client.get("/api/admin/auth/status").json()
+            assert st_anon["admin_account_configured"] is True
+            assert st_anon["authenticated"] is False
+            assert st_anon["username"] is None
+            assert st_anon["must_change_password"] is False
+
+            # 2. 二次调用引导绝不覆盖密码、不重复打印初始密码
+            caplog.clear()
+            res_second = bootstrap_admin_from_env(db_path=db_path)
+            assert res_second["status"] == "skipped_existing"
+            assert "一次性随机初始密码" not in caplog.text
+
+            # 3. 首次登录返回 must_change_password=True
+            r_login = client.post(
+                "/api/admin/auth/login",
+                json={"username": "admin", "password": initial_pwd},
+            )
+            assert r_login.status_code == 200
+            assert r_login.json()["authenticated"] is True
+            assert r_login.json()["must_change_password"] is True
+            assert r_login.json()["username"] == "admin"
+
+            st_authed = client.get("/api/admin/auth/status").json()
+            assert st_authed["authenticated"] is True
+            assert st_authed["must_change_password"] is True
+
+            # 4. 处于首次改密状态时：其他受保护接口全部 403，/logout 放行
+            for r_blk in (
+                client.get("/api/admin/settings/ai"),
+                client.get("/api/admin/vendors"),
+                client.post("/api/sync", headers={"X-Requested-With": "XMLHttpRequest"}),
+                client.post("/api/demo/load", headers={"X-Requested-With": "XMLHttpRequest"}),
+            ):
+                assert r_blk.status_code == 403
+                assert "初始密码" in r_blk.json()["detail"]
+
+            # 若同时配了 ADMIN_TOKEN，通过 ADMIN_TOKEN 认证不受首次改密阻塞
+            monkeypatch.setenv("ADMIN_TOKEN", "ops-bypass-tok")
+            assert (
+                client.get(
+                    "/api/admin/settings/ai",
+                    headers={"Authorization": "Bearer ops-bypass-tok"},
+                ).status_code
+                == 200
+            )
+            monkeypatch.setenv("ADMIN_TOKEN", "")
+
+            # /logout 正常放行
+            r_out = client.post(
+                "/api/admin/auth/logout",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            assert r_out.status_code == 200
+            assert r_out.json() == {"authenticated": False}
+
+            # 5. 重新登录，尝试把新密码设为与初始密码相同 → 422 且不回显密码
+            assert (
+                client.post(
+                    "/api/admin/auth/login",
+                    json={"username": "admin", "password": initial_pwd},
+                ).status_code
+                == 200
+            )
+            r_same = client.post(
+                "/api/admin/auth/change-password",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+                json={
+                    "current_password": initial_pwd,
+                    "new_password": initial_pwd,
+                    "new_username": "radar_owner",
+                },
+            )
+            assert r_same.status_code == 422
+            assert initial_pwd not in r_same.text
+
+            # 6. 首次改密同时修改 new_username + new_password → 200，解除限制且新会话生效
+            r_done = client.post(
+                "/api/admin/auth/change-password",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+                json={
+                    "current_password": initial_pwd,
+                    "new_password": "BrandNewStrong#2026!",
+                    "new_username": "radar_owner",
+                },
+            )
+            assert r_done.status_code == 200
+            assert r_done.json()["must_change_password"] is False
+            assert r_done.json()["username"] == "radar_owner"
+            assert r_done.json()["authenticated"] is True
+
+            # 其他受保护管理接口立即恢复 200
+            assert client.get("/api/admin/settings/ai").status_code == 200
+            assert client.get("/api/admin/vendors").status_code == 200
+
+            # 旧用户名 admin 登录失败，新用户名 radar_owner + 新密码登录成功且 must_change_password=False
+            assert (
+                client.post(
+                    "/api/admin/auth/login",
+                    json={"username": "admin", "password": "BrandNewStrong#2026!"},
+                ).status_code
+                == 401
+            )
+            r_new_login = client.post(
+                "/api/admin/auth/login",
+                json={"username": "radar_owner", "password": "BrandNewStrong#2026!"},
+            )
+            assert r_new_login.status_code == 200
+            assert r_new_login.json()["must_change_password"] is False
+            assert r_new_login.json()["username"] == "radar_owner"
+
+
+def test_auto_bootstrap_guards_local_mode_token_mode_and_disabled_flag(tmp_path, monkeypatch):
+    """本地模式、已配 ADMIN_TOKEN 或 ADMIN_AUTO_BOOTSTRAP=0 时绝不自动生成随机管理员账号。"""
+    from app.admin_auth import get_admin_account
+
+    # 1. PUBLIC_MODE=1 + 已配 ADMIN_TOKEN → 不自动建号
+    db1 = _setup_env(tmp_path, monkeypatch, db_name="auto_guard_tok.db", public_mode="1", admin_token="exist-tok")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "1")
+    with TestClient(app) as c1:
+        assert get_admin_account(db_path=db1) is None
+        st1 = c1.get("/api/admin/auth/status").json()
+        assert st1["admin_account_configured"] is False
+        assert st1["admin_token_configured"] is True
+
+    # 2. PUBLIC_MODE=0（本地模式）+ ADMIN_AUTO_BOOTSTRAP=1 → 不自动建号，保持免登录直通
+    db2 = _setup_env(tmp_path, monkeypatch, db_name="auto_guard_local.db", public_mode="0", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "1")
+    with TestClient(app) as c2:
+        assert get_admin_account(db_path=db2) is None
+        st2 = c2.get("/api/admin/auth/status").json()
+        assert st2["authenticated"] is True
+        assert st2["auth_method"] == "local_bypass"
+        assert c2.get("/api/admin/settings/ai").status_code == 200
+
+    # 3. PUBLIC_MODE=1 + ADMIN_AUTO_BOOTSTRAP=0 + 无 ADMIN_TOKEN → 不自动建号，全部受保护接口返回 403
+    db3 = _setup_env(tmp_path, monkeypatch, db_name="auto_guard_off.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
+    with TestClient(app) as c3:
+        assert get_admin_account(db_path=db3) is None
+        assert c3.get("/api/admin/settings/ai").status_code == 403
+        assert c3.post("/api/sync").status_code == 403
+
+
+def test_admin_accounts_legacy_migration_and_cli_force_change(tmp_path, monkeypatch, capsys):
+    """旧库缺少 must_change_password 列时的 init_db 幂等迁移 + CLI --force-change 与 status 展示。"""
+    from sqlalchemy import inspect as sa_inspect, text as sa_text
+    from app import admin_cli
+    from app.admin_auth import get_admin_account, hash_password
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="legacy_must_change.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
+
+    # 1. 模拟旧版 admin_accounts 表（缺少 must_change_password 列）
+    pwd_hash = hash_password("LegacyPass#2026")
+    with get_conn(db_path) as conn:
+        conn.execute(sa_text("DROP TABLE admin_accounts"))
+        conn.execute(
+            sa_text(
+                "CREATE TABLE admin_accounts ("
+                "id INTEGER PRIMARY KEY, "
+                "username VARCHAR(64) NOT NULL UNIQUE, "
+                "password_hash TEXT NOT NULL, "
+                "created_at VARCHAR(64) NOT NULL, "
+                "updated_at VARCHAR(64) NOT NULL)"
+            )
+        )
+        conn.execute(
+            sa_text(
+                "INSERT INTO admin_accounts (id, username, password_hash, created_at, updated_at) "
+                "VALUES (1, 'legacy_admin', :ph, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+            ),
+            {"ph": pwd_hash},
+        )
+
+    # 幂等迁移补齐 must_change_password（默认 0）
+    init_db(db_path)
+    init_db(db_path)
+    with get_conn(db_path) as conn:
+        cols = {c["name"] for c in sa_inspect(conn).get_columns("admin_accounts")}
+        assert "must_change_password" in cols
+    acc = get_admin_account(db_path=db_path)
+    assert acc is not None
+    assert acc["username"] == "legacy_admin"
+    assert acc["must_change_password"] is False
+
+    # 2. CLI reset-password --force-change 设置 must_change_password=True，普通 reset-password 清除
+    assert admin_cli.main(["reset-password", "--password", "ForcedReset#2026", "--force-change"]) == 0
+    capsys.readouterr()
+    assert get_admin_account(db_path=db_path)["must_change_password"] is True
+    assert admin_cli.main(["status"]) == 0
+    out_forced = capsys.readouterr().out
+    assert "must_change_password" in out_forced and "是" in out_forced
+
+    assert admin_cli.main(["reset-password", "--password", "NormalReset#2026"]) == 0
+    capsys.readouterr()
+    assert get_admin_account(db_path=db_path)["must_change_password"] is False
+    assert admin_cli.main(["status"]) == 0
+    out_clear = capsys.readouterr().out
+    assert "must_change_password" in out_clear and "否" in out_clear
+
+
+def test_change_password_rechecks_initiating_session_inside_write_tx(tmp_path, monkeypatch):
+    """P1-B: _require_admin 放行后、change_admin_password 写锁前若并发重置吊销了会话，必须 401 且不改密、不签新会话。"""
+    from app import admin_auth
+    from app.admin_auth import (
+        ADMIN_SESSION_COOKIE_NAME,
+        create_initial_admin,
+        reset_admin_password,
+        verify_admin_credentials,
+    )
+    from app.db import admin_sessions
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="chg_pwd_session_revoked.db", public_mode="1", admin_token="")
+    create_initial_admin("sess_guard_admin", "SamePass#2026!", db_path=db_path)
+
+    with TestClient(app) as client:
+        r_login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "sess_guard_admin", "password": "SamePass#2026!"},
+        )
+        assert r_login.status_code == 200
+        old_cookie = client.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert old_cookie
+
+        orig_verify = admin_auth.verify_password
+        revoked = {"done": False}
+
+        def _race_revoke_during_verify(password: str, stored_hash: str) -> bool:
+            ok = orig_verify(password, stored_hash)
+            if ok and not revoked["done"] and password == "SamePass#2026!":
+                revoked["done"] = True
+                # 模拟并发 CLI 使用相同密码重置并吊销全部会话
+                reset_admin_password("SamePass#2026!", issue_new_session=False, db_path=db_path)
+            return ok
+
+        monkeypatch.setattr(admin_auth, "verify_password", _race_revoke_during_verify)
+
+        r_chg = client.post(
+            "/api/admin/auth/change-password",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={
+                "current_password": "SamePass#2026!",
+                "new_password": "HijackedNewPass#999!",
+            },
+        )
+        assert r_chg.status_code == 401
+        assert revoked["done"] is True
+        assert f"{ADMIN_SESSION_COOKIE_NAME}=" not in r_chg.headers.get("set-cookie", "")
+
+    # 密码未被修改为 HijackedNewPass#999!，且未签发任何新会话
+    assert verify_admin_credentials("sess_guard_admin", "SamePass#2026!", db_path=db_path) is not None
+    assert verify_admin_credentials("sess_guard_admin", "HijackedNewPass#999!", db_path=db_path) is None
+    with get_conn(db_path) as conn:
+        assert conn.execute(select(admin_sessions)).all() == []
+
+
+def test_public_auto_bootstrap_writes_initial_password_to_stderr_when_log_level_error(
+    tmp_path, monkeypatch, capsys
+):
+    """P1-C: LOG_LEVEL=ERROR / CRITICAL 下唯一一次随机初始密码仍通过 stderr 必达，二次调用不重复输出。"""
+    import logging
+    import re
+    from app import admin_auth
+    from app.config import configure_logging
+
+    root_logger = logging.getLogger()
+    app_logger = logging.getLogger("app")
+    auth_logger = admin_auth.logger
+    orig_levels = (root_logger.level, app_logger.level, auth_logger.level)
+    try:
+        for level_name, level_val, db_file in (
+            ("ERROR", logging.ERROR, "auto_bootstrap_errlog.db"),
+            ("CRITICAL", logging.CRITICAL, "auto_bootstrap_critlog.db"),
+        ):
+            db_path = _setup_env(tmp_path, monkeypatch, db_name=db_file, public_mode="1", admin_token="")
+            monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "1")
+            monkeypatch.setenv("LOG_LEVEL", level_name)
+            monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+            monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+
+            configure_logging()
+            auth_logger.setLevel(level_val)
+            capsys.readouterr()
+
+            with TestClient(app) as client:
+                captured_err = capsys.readouterr().err
+                m = re.search(r"一次性随机初始密码:\s*(\S+)", captured_err)
+                assert m is not None, f"LOG_LEVEL={level_name} 下未在 stderr 中输出初始密码: {captured_err!r}"
+                initial_pwd = m.group(1)
+                assert len(initial_pwd) >= 20
+
+                # 二次调用引导绝不重复输出到 stderr
+                res_again = admin_auth.bootstrap_admin_from_env(db_path=db_path)
+                assert res_again["status"] == "skipped_existing"
+                assert capsys.readouterr().err == ""
+
+                r_login = client.post(
+                    "/api/admin/auth/login",
+                    json={"username": "admin", "password": initial_pwd},
+                )
+                assert r_login.status_code == 200
+                assert r_login.json()["must_change_password"] is True
+    finally:
+        root_logger.setLevel(orig_levels[0])
+        app_logger.setLevel(orig_levels[1])
+        auth_logger.setLevel(orig_levels[2])
+
+
+def test_change_password_rejects_session_expired_before_write_lock(tmp_path, monkeypatch):
+    """P1-B 收尾：写锁内实时取当前时间复核会话有效期，若拿锁前会话已过期（记录仍在表中）必须 401 且不改密。"""
+    from datetime import datetime, timedelta, timezone
+    from app import admin_auth
+    from app.admin_auth import (
+        ADMIN_SESSION_COOKIE_NAME,
+        create_initial_admin,
+        verify_admin_credentials,
+    )
+    from app.db import admin_sessions
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="chg_pwd_session_expired.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("SESSION_TTL_HOURS", "1")
+    create_initial_admin("exp_guard_admin", "OrigPass#2026!", db_path=db_path)
+
+    base_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": base_now}
+    monkeypatch.setattr(admin_auth, "_utc_now", lambda: clock["now"])
+
+    with TestClient(app) as client:
+        r_login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "exp_guard_admin", "password": "OrigPass#2026!"},
+        )
+        assert r_login.status_code == 200
+        orig_cookie = client.cookies.get(ADMIN_SESSION_COOKIE_NAME)
+        assert orig_cookie
+
+        orig_verify = admin_auth.verify_password
+        advanced = {"done": False}
+
+        def _advance_clock_before_write_lock(password: str, stored_hash: str) -> bool:
+            ok = orig_verify(password, stored_hash)
+            if ok and not advanced["done"] and password == "OrigPass#2026!":
+                advanced["done"] = True
+                # 模拟在 _require_admin 放行并完成锁外验密后、拿到写锁前，时钟推进超过 1h 会话过期时间
+                clock["now"] = base_now + timedelta(hours=2)
+            return ok
+
+        monkeypatch.setattr(admin_auth, "verify_password", _advance_clock_before_write_lock)
+
+        r_chg = client.post(
+            "/api/admin/auth/change-password",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            json={
+                "current_password": "OrigPass#2026!",
+                "new_password": "ExpiredAttempt#2026!",
+            },
+        )
+        assert r_chg.status_code == 401
+        assert advanced["done"] is True
+        assert f"{ADMIN_SESSION_COOKIE_NAME}=" not in r_chg.headers.get("set-cookie", "")
+
+    # 密码未被修改，且原过期记录未被替换为新会话
+    assert verify_admin_credentials("exp_guard_admin", "OrigPass#2026!", db_path=db_path) is not None
+    assert verify_admin_credentials("exp_guard_admin", "ExpiredAttempt#2026!", db_path=db_path) is None
+    with get_conn(db_path) as conn:
+        rows = conn.execute(select(admin_sessions.c.token_hash)).all()
+        assert len(rows) == 1
+        assert rows[0][0] == admin_auth.hash_session_token(orig_cookie)
+
+
+def test_verify_endpoint_returns_403_for_must_change_session_cookie_without_token(
+    tmp_path, monkeypatch
+):
+    """P1-D: /api/admin/auth/verify 仅带强制改密 Session Cookie 返回 403；带有效 Token 返回 200；普通 Cookie 返回 401。"""
+    from app.admin_auth import create_initial_admin, reset_admin_password
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="verify_must_change.db", public_mode="1", admin_token="verify-tok-ok")
+    create_initial_admin("v_admin", "InitPass#2026!", db_path=db_path)
+    reset_admin_password("InitPass#2026!", must_change_password=True, issue_new_session=False, db_path=db_path)
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/admin/auth/login",
+                json={"username": "v_admin", "password": "InitPass#2026!"},
+            ).status_code
+            == 200
+        )
+
+        # 1. 仅携带强制改密 Session Cookie（无令牌）调 /verify → 403（不计入失败桶）
+        r_403 = client.post(
+            "/api/admin/auth/verify",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        assert r_403.status_code == 403
+        assert "初始密码" in r_403.json()["detail"]
+
+        # 2. 同时携带有效 ADMIN_TOKEN 调 /verify → 200
+        r_200 = client.post(
+            "/api/admin/auth/verify",
+            headers={"Authorization": "Bearer verify-tok-ok"},
+        )
+        assert r_200.status_code == 200
+        assert r_200.json() == {"authenticated": True}
+
+        # 3. 携带错误 ADMIN_TOKEN 调 /verify → 严格 401（绝不用 Cookie 替代令牌）
+        assert (
+            client.post(
+                "/api/admin/auth/verify",
+                headers={"Authorization": "Bearer wrong-tok"},
+            ).status_code
+            == 401
+        )
+
+        # 4. 完成改密后（普通非强制改密 Session Cookie），不带令牌调 /verify → 仍返回 401
+        assert (
+            client.post(
+                "/api/admin/auth/change-password",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+                json={"current_password": "InitPass#2026!", "new_password": "FinalPass#2026!"},
+            ).status_code
+            == 200
+        )
+        r_401 = client.post(
+            "/api/admin/auth/verify",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        assert r_401.status_code == 401
+
+
+
+
+
 
 
 

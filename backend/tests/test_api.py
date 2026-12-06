@@ -516,9 +516,10 @@ def test_public_mode_without_admin_token_blocks_writes_and_hides_global_watch_an
         # 将最新预警标为服务端已读，模拟本地历史已读状态
         conn.execute(update(alerts).values(is_read=1))
 
-    # 切到公开模式且未设置 ADMIN_TOKEN
+    # 切到公开模式且未设置 ADMIN_TOKEN（关闭自动初始化以验证无认证彻底关闭后台 403 路径）
     monkeypatch.setenv("PUBLIC_MODE", "1")
     monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
     api_cache.clear()
 
     with TestClient(app) as client:

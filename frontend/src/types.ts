@@ -258,10 +258,37 @@ export interface UserSearchItem {
   latest_pub: string;
 }
 
+export type AdminAuthMethod = "session" | "token" | "local_bypass" | null;
+
 export interface AdminAuthStatus {
   public_mode: boolean;
   admin_token_configured: boolean;
+  admin_account_configured: boolean;
   authenticated: boolean;
+  auth_method: AdminAuthMethod;
+  username: string | null;
+  can_setup_account: boolean;
+  must_change_password: boolean;
+}
+
+export interface AdminLoginPayload {
+  username: string;
+  password: string;
+}
+
+export interface AdminSetupPayload {
+  username: string;
+  password: string;
+}
+
+export interface AdminChangePasswordPayload {
+  current_password?: string;
+  new_password: string;
+  new_username?: string;
+}
+
+export interface AdminChangePasswordResponse extends AdminAuthStatus {
+  sessions_revoked?: boolean;
 }
 
 export type AIJsonMode = "auto" | "on" | "off";

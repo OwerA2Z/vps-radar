@@ -14,6 +14,7 @@ import {
   Save,
   Search,
   Server,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Wrench,
@@ -37,6 +38,7 @@ import {
   clearAdminToken,
   formatDateTime,
   generateOperationId,
+  getAdminToken,
   isAbortError,
   setAdminToken,
 } from "../api";
@@ -53,6 +55,24 @@ import type {
   ParserIssueScope,
   ReparseResponse,
 } from "../types";
+import {
+  advanceAuthEpoch,
+  type AuthActionKind,
+  type AuthCoordinatorState,
+  beginAuthAction,
+  beginAuthProbe,
+  canApplyAuthProbeResult,
+  canClearAuthLoading,
+  createAuthCoordinatorState,
+  finishAuthAction,
+  isAuthActionStillCurrent,
+  markAuthCoordinatorMounted,
+  resolveChangePassword422Fallback,
+  shouldApply403RefreshResult,
+  shouldApplyBackgroundAuthError,
+  shouldRetryCheckAuthAfterClearingToken,
+  unmountAuthCoordinator,
+} from "../utils/adminAuthState";
 
 interface AdminTabProps {
   publicMode: boolean;
@@ -180,10 +200,34 @@ export function AdminTab({
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState("");
+  const [loginMode, setLoginMode] = useState<"password" | "token">("password");
+  const [usernameInput, setUsernameInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
   const [tokenInput, setTokenInput] = useState("");
-  const [loginBusy, setLoginBusy] = useState(false);
+  const [authAction, setAuthAction] = useState<AuthActionKind | null>(null);
+  const authCoordRef = useRef<AuthCoordinatorState | null>(null);
+  if (authCoordRef.current === null) {
+    authCoordRef.current = createAuthCoordinatorState();
+  }
+  const [authEpoch, setAuthEpoch] = useState(() => authCoordRef.current!.authEpoch);
+  const authActionBusy = authAction !== null;
+  const loginBusy = authAction === "login";
+  const logoutBusy = authAction === "logout";
+  const setupBusy = authAction === "setup";
+  const changePwdBusy = authAction === "change-password";
   const [loginError, setLoginError] = useState("");
   const [adminSection, setAdminSection] = useState<"general" | "notify" | "vendors" | "parser">("general");
+
+  // 账号与安全状态（初始化管理员 / 修改密码与用户名）
+  const [setupUsername, setSetupUsername] = useState("admin");
+  const [setupPassword, setSetupPassword] = useState("");
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState("");
+  const [setupError, setSetupError] = useState("");
+  const [newUsernameInput, setNewUsernameInput] = useState("admin");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [changePwdError, setChangePwdError] = useState("");
 
   // AI 配置状态
   const [aiSettings, setAiSettings] = useState<AISettingsResponse | null>(null);
@@ -242,37 +286,86 @@ export function AdminTab({
   const reparsePendingOpIdRef = useRef<string | null>(reparsePendingOpId);
   reparsePendingOpIdRef.current = reparsePendingOpId;
 
-  const handleAuthError = useCallback(
-    (err: unknown, fallback: string) => {
+  const handleBackgroundAuthError = useCallback(
+    (err: unknown, fallback: string, capturedEpoch: number) => {
       if (err instanceof ApiError && err.status === 401) {
+        if (!shouldApplyBackgroundAuthError(authCoordRef.current!, capturedEpoch)) {
+          return;
+        }
+        const nextEpoch = advanceAuthEpoch(authCoordRef.current!);
+        setAuthEpoch(nextEpoch);
         clearAdminToken();
         setAuthStatus((prev) =>
-          prev ? { ...prev, authenticated: false } : prev
+          prev
+            ? {
+                ...prev,
+                authenticated: false,
+                auth_method: null,
+                username: null,
+                can_setup_account: false,
+                must_change_password: false,
+              }
+            : prev
         );
-        onNotify("管理员令牌无效或已过期，请重新登录", true);
+        onNotify("管理员登录状态已失效，请重新登录", true);
         return;
       }
       if (err instanceof ApiError && err.status === 403) {
+        if (!shouldApplyBackgroundAuthError(authCoordRef.current!, capturedEpoch)) {
+          return;
+        }
         onNotify(err.message || "管理接口权限受限，正在重新校验服务端状态", true);
         void api
           .getAdminAuthStatus()
           .then((status) => {
-            if (!status.authenticated || !status.admin_token_configured) {
+            if (!shouldApply403RefreshResult(authCoordRef.current!, capturedEpoch)) {
+              return;
+            }
+            if (!status.authenticated || status.auth_method !== "token") {
               clearAdminToken();
+            }
+            if (!status.authenticated) {
+              const nextEpoch = advanceAuthEpoch(authCoordRef.current!);
+              setAuthEpoch(nextEpoch);
             }
             setAuthStatus(status);
           })
           .catch(() => {
+            if (!shouldApply403RefreshResult(authCoordRef.current!, capturedEpoch)) {
+              return;
+            }
+            const nextEpoch = advanceAuthEpoch(authCoordRef.current!);
+            setAuthEpoch(nextEpoch);
             clearAdminToken();
             setAuthStatus((prev) =>
-              prev ? { ...prev, authenticated: false } : prev
+              prev
+                ? {
+                    ...prev,
+                    authenticated: false,
+                    auth_method: null,
+                    username: null,
+                    can_setup_account: false,
+                    must_change_password: false,
+                  }
+                : prev
             );
           });
+        return;
+      }
+      if (!authCoordRef.current!.mounted) {
         return;
       }
       onNotify(err instanceof Error ? err.message : fallback, true);
     },
     [onNotify]
+  );
+
+  // 透传给子分区的错误回调绑定当前渲染代次，彻底隔离旧会话迟到 401/403
+  const childAuthErrorHandler = useCallback(
+    (err: unknown, fallback: string) => {
+      handleBackgroundAuthError(err, fallback, authEpoch);
+    },
+    [handleBackgroundAuthError, authEpoch]
   );
 
   const applyAiSettings = useCallback((cfg: AISettingsResponse) => {
@@ -313,6 +406,7 @@ export function AdminTab({
 
   const loadAiSettings = useCallback(
     async (signal?: AbortSignal) => {
+      const reqEpoch = authCoordRef.current!.authEpoch;
       setAiSettingsLoading(true);
       try {
         const aiRes = await api.getAISettings(signal);
@@ -340,17 +434,18 @@ export function AdminTab({
         setAiSaveReadbackError(false);
         setAiForceOverwrite(false);
         setAiSettingsLoadError(`加载 AI 配置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定保存与测试，请点击「重新加载配置」。`);
-        handleAuthError(err, "加载 AI 配置失败");
+        handleBackgroundAuthError(err, "加载 AI 配置失败", reqEpoch);
       } finally {
         if (!signal?.aborted) {
           setAiSettingsLoading(false);
         }
       }
     },
-    [applyAiSettings, handleAuthError]
+    [applyAiSettings, handleBackgroundAuthError]
   );
 
   const loadAdminData = useCallback(async (signal?: AbortSignal) => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     void loadAiUsage(signal);
     const aiPromise = loadAiSettings(signal);
     try {
@@ -382,44 +477,77 @@ export function AdminTab({
       }
     } catch (err) {
       if (isAbortError(err)) return;
-      handleAuthError(err, "加载管理后台数据失败");
+      handleBackgroundAuthError(err, "加载管理后台数据失败", reqEpoch);
     }
     await aiPromise;
-  }, [handleAuthError, loadAiSettings, loadAiUsage, onSyncOpStateObserved]);
+  }, [handleBackgroundAuthError, loadAiSettings, loadAiUsage, onSyncOpStateObserved]);
 
   const checkAuth = useCallback(async (signal?: AbortSignal) => {
+    const coord = authCoordRef.current!;
+    const { probeSeq, startEpoch } = beginAuthProbe(coord);
     setAuthLoading(true);
     setAuthError("");
     try {
-      const status = await api.getAdminAuthStatus(signal);
-      if (signal?.aborted) return;
-      if (!status.authenticated || !status.admin_token_configured) {
+      const hadStoredToken = Boolean(getAdminToken());
+      let status = await api.getAdminAuthStatus(signal);
+      if (signal?.aborted || !canApplyAuthProbeResult(coord, probeSeq, startEpoch)) {
+        return;
+      }
+      if (!status.authenticated || status.auth_method !== "token") {
         clearAdminToken();
       }
+      if (shouldRetryCheckAuthAfterClearingToken(hadStoredToken, status)) {
+        status = await api.getAdminAuthStatus(signal);
+        if (signal?.aborted || !canApplyAuthProbeResult(coord, probeSeq, startEpoch)) {
+          return;
+        }
+        if (!status.authenticated || status.auth_method !== "token") {
+          clearAdminToken();
+        }
+      }
       setAuthStatus(status);
-      if (status.authenticated) {
+      if (status.username) {
+        setNewUsernameInput(status.username);
+      }
+      if (status.authenticated && !(status.must_change_password && status.auth_method === "session")) {
         await loadAdminData(signal);
       }
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (isAbortError(err) || !canApplyAuthProbeResult(coord, probeSeq, startEpoch)) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : "检查管理权限状态失败";
       setAuthStatus(null);
       setAuthError(msg);
       onNotify(msg, true);
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && canClearAuthLoading(coord, probeSeq)) {
         setAuthLoading(false);
       }
     }
   }, [loadAdminData, onNotify]);
 
   useEffect(() => {
+    const coord = authCoordRef.current!;
+    const mountedEpoch = markAuthCoordinatorMounted(coord);
+    setAuthEpoch(mountedEpoch);
     const controller = new AbortController();
     void checkAuth(controller.signal);
     return () => {
       controller.abort();
+      unmountAuthCoordinator(coord);
     };
   }, [checkAuth]);
+
+  const completeAuthAction = useCallback((action: AuthActionKind): number | null => {
+    const coord = authCoordRef.current!;
+    const nextEpoch = finishAuthAction(coord, action);
+    if (nextEpoch !== null && coord.mounted) {
+      setAuthEpoch(nextEpoch);
+      setAuthAction(null);
+    }
+    return nextEpoch;
+  }, []);
 
   // 同步当前选中厂家到编辑草稿
   useEffect(() => {
@@ -446,35 +574,351 @@ export function AdminTab({
     );
   }, [vendors, vendorSearch]);
 
-  const handleLogin = async (e: FormEvent) => {
+  const handlePasswordLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedUser = usernameInput.trim();
+    if (!cleanedUser) {
+      setLoginError("请输入管理员用户名");
+      return;
+    }
+    if (!passwordInput) {
+      setLoginError("请输入管理员密码");
+      return;
+    }
+    const coord = authCoordRef.current!;
+    const actionEpoch = beginAuthAction(coord, "login");
+    if (actionEpoch === null) return;
+    setAuthEpoch(actionEpoch);
+    setAuthAction("login");
+    setLoginError("");
+    try {
+      const status = await api.loginAdmin(cleanedUser, passwordInput);
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      clearAdminToken();
+      setPasswordInput("");
+      setAuthStatus(status);
+      if (status.username) {
+        setNewUsernameInput(status.username);
+      }
+      // 先结束写操作推进至新稳定代次，再在新稳定代次下触发后台数据加载
+      completeAuthAction("login");
+      if (status.must_change_password) {
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmNewPassword("");
+        setChangePwdError("");
+        onNotify("首次登录请先修改初始密码");
+      } else {
+        void loadAdminData();
+        onNotify("管理员登录成功");
+      }
+    } catch (err) {
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      setLoginError(err instanceof Error ? err.message : "登录失败，请检查用户名与密码");
+    } finally {
+      completeAuthAction("login");
+    }
+  };
+
+  const handleTokenLogin = async (e: FormEvent) => {
     e.preventDefault();
     const cleaned = tokenInput.trim();
     if (!cleaned) {
       setLoginError("请输入管理员令牌");
       return;
     }
-    setLoginBusy(true);
+    const coord = authCoordRef.current!;
+    const actionEpoch = beginAuthAction(coord, "login");
+    if (actionEpoch === null) return;
+    setAuthEpoch(actionEpoch);
+    setAuthAction("login");
     setLoginError("");
     try {
       await api.verifyAdminToken(cleaned);
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
       setAdminToken(cleaned);
       setTokenInput("");
       const status = await api.getAdminAuthStatus();
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
       setAuthStatus(status);
-      await loadAdminData();
-      onNotify("管理员登录成功");
+      if (status.username) {
+        setNewUsernameInput(status.username);
+      }
+      completeAuthAction("login");
+      if (status.authenticated && !(status.must_change_password && status.auth_method === "session")) {
+        void loadAdminData();
+      }
+      onNotify("管理员令牌验证成功");
     } catch (err) {
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
       setLoginError(err instanceof Error ? err.message : "令牌验证失败");
     } finally {
-      setLoginBusy(false);
+      completeAuthAction("login");
     }
   };
 
-  const handleLogout = () => {
-    clearAdminToken();
-    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
-    setAiTestResult(null);
-    onNotify("已退出管理员登录");
+  const handleLogout = async () => {
+    const coord = authCoordRef.current!;
+    const actionEpoch = beginAuthAction(coord, "logout");
+    if (actionEpoch === null) return;
+    setAuthEpoch(actionEpoch);
+    setAuthAction("logout");
+    try {
+      await api.logoutAdmin();
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      clearAdminToken();
+      const status = await api.getAdminAuthStatus();
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      if (status.authenticated && status.auth_method !== "local_bypass") {
+        setAuthStatus(status);
+        onNotify("退出登录失败，请重试", true);
+        return;
+      }
+      setAuthStatus(status);
+      setAiTestResult(null);
+      setPasswordInput("");
+      setTokenInput("");
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setChangePwdError("");
+      onNotify("已退出管理员登录");
+    } catch (err) {
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      const msg = err instanceof Error ? err.message : "退出登录失败，请重试";
+      onNotify(`退出登录失败：${msg}`, true);
+    } finally {
+      completeAuthAction("logout");
+    }
+  };
+
+  const handleSetupAdminAccount = async (e: FormEvent) => {
+    e.preventDefault();
+    setSetupError("");
+    const cleanedUser = setupUsername.trim();
+    if (cleanedUser.length < 3 || cleanedUser.length > 64 || !/^[A-Za-z0-9_.@-]{3,64}$/.test(cleanedUser)) {
+      setSetupError("用户名须为 3~64 位，仅允许字母、数字、_、-、.、@");
+      return;
+    }
+    const pwdCodePoints = Array.from(setupPassword).length;
+    if (pwdCodePoints < 8 || pwdCodePoints > 128 || !setupPassword.trim()) {
+      setSetupError("密码须为 8~128 位且不能仅包含空白字符");
+      return;
+    }
+    if (setupPassword !== setupConfirmPassword) {
+      setSetupError("两次输入的密码不一致");
+      return;
+    }
+    const coord = authCoordRef.current!;
+    const actionEpoch = beginAuthAction(coord, "setup");
+    if (actionEpoch === null) return;
+    setAuthEpoch(actionEpoch);
+    setAuthAction("setup");
+    try {
+      const nextStatus = await api.setupAdminAccount(cleanedUser, setupPassword);
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      clearAdminToken();
+      const syncedStatus =
+        nextStatus.auth_method === "token"
+          ? await api.getAdminAuthStatus().catch(() => ({
+              ...nextStatus,
+              auth_method: "session" as const,
+            }))
+          : nextStatus;
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      setAuthStatus(syncedStatus);
+      if (syncedStatus.username) {
+        setNewUsernameInput(syncedStatus.username);
+      }
+      setSetupPassword("");
+      setSetupConfirmPassword("");
+      setSetupError("");
+      onNotify(`管理员账号「${syncedStatus.username || cleanedUser}」已创建并自动保持登录`);
+    } catch (err) {
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      const msg = err instanceof Error ? err.message : "初始化管理员账号失败";
+      setSetupError(msg);
+      if (err instanceof ApiError && err.status === 401) {
+        clearAdminToken();
+        setAuthStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                authenticated: false,
+                auth_method: null,
+                username: null,
+                can_setup_account: false,
+                must_change_password: false,
+              }
+            : prev
+        );
+        onNotify("管理员登录状态已失效，请重新登录", true);
+      } else if (err instanceof ApiError && err.status === 403) {
+        onNotify(msg, true);
+        try {
+          const refreshed = await api.getAdminAuthStatus();
+          if (isAuthActionStillCurrent(coord, actionEpoch)) {
+            if (!refreshed.authenticated || refreshed.auth_method !== "token") {
+              clearAdminToken();
+            }
+            setAuthStatus(refreshed);
+          }
+        } catch {
+          // 保留错误提示
+        }
+      } else {
+        onNotify(msg, true);
+      }
+    } finally {
+      completeAuthAction("setup");
+    }
+  };
+
+  const handleChangeAdminPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setChangePwdError("");
+    const isTokenAuth = authStatus?.auth_method === "token";
+    const wasForcedFirstChange = Boolean(authStatus?.must_change_password && authStatus?.auth_method === "session");
+    const trimmedNewUser = newUsernameInput.trim();
+    if (
+      trimmedNewUser &&
+      (trimmedNewUser.length < 3 ||
+        trimmedNewUser.length > 64 ||
+        !/^[A-Za-z0-9_.@-]{3,64}$/.test(trimmedNewUser))
+    ) {
+      setChangePwdError("用户名须为 3~64 位，仅允许字母、数字、_、-、.、@");
+      return;
+    }
+    if (!isTokenAuth && !currentPassword) {
+      setChangePwdError(wasForcedFirstChange ? "请输入当前初始密码" : "请输入当前密码");
+      return;
+    }
+    const newPwdCodePoints = Array.from(newPassword).length;
+    if (newPwdCodePoints < 8 || newPwdCodePoints > 128 || !newPassword.trim()) {
+      setChangePwdError("新密码须为 8~128 位且不能仅包含空白字符");
+      return;
+    }
+    if (wasForcedFirstChange && newPassword === currentPassword) {
+      setChangePwdError("新密码不能与初始密码相同，请设置新的密码");
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setChangePwdError("两次输入的新密码不一致");
+      return;
+    }
+    const coord = authCoordRef.current!;
+    const actionEpoch = beginAuthAction(coord, "change-password");
+    if (actionEpoch === null) return;
+    setAuthEpoch(actionEpoch);
+    setAuthAction("change-password");
+    try {
+      const payload = {
+        ...(isTokenAuth ? {} : { current_password: currentPassword }),
+        new_password: newPassword,
+        ...(trimmedNewUser ? { new_username: trimmedNewUser } : {}),
+      };
+      const nextStatus = await api.changeAdminPassword(payload);
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      setAuthStatus(nextStatus);
+      if (nextStatus.username) {
+        setNewUsernameInput(nextStatus.username);
+      }
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setChangePwdError("");
+      // 先结束写操作推进稳定代次，彻底隔离改密过渡期发出的旧 Cookie 后台请求
+      completeAuthAction("change-password");
+      if (wasForcedFirstChange && !nextStatus.must_change_password) {
+        void loadAdminData();
+        onNotify(`安全设置已完成（账号：${nextStatus.username || trimmedNewUser || "admin"}），已进入管理后台`);
+      } else {
+        onNotify("管理员账号密码已更新，其他设备的登录会话已全部退出");
+      }
+    } catch (err) {
+      if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+      const msg = err instanceof Error ? err.message : "修改管理员密码失败";
+
+      // P1-4 收尾：Token 轮换失效后后端回退 Session 返回 422 时，自动清理旧令牌并切换为账号密码改密表单，保留新密码草稿
+      if (isTokenAuth && err instanceof ApiError && err.status === 422) {
+        if (err.message.includes("当前密码")) {
+          clearAdminToken();
+        }
+        let refreshed: AdminAuthStatus | null = null;
+        try {
+          refreshed = await api.getAdminAuthStatus();
+        } catch {
+          refreshed = null;
+        }
+        if (!isAuthActionStillCurrent(coord, actionEpoch)) return;
+        const resolution = resolveChangePassword422Fallback({
+          wasTokenAuth: true,
+          errorStatus: err.status,
+          errorMessage: msg,
+          refreshedStatus: refreshed,
+        });
+        if (resolution.kind === "switched_to_session" && refreshed) {
+          clearAdminToken();
+          setAuthStatus(refreshed);
+          setChangePwdError(resolution.message);
+          onNotify(resolution.message, true);
+          return;
+        }
+        if (resolution.kind === "lost_auth" && refreshed) {
+          clearAdminToken();
+          setAuthStatus(refreshed);
+          setChangePwdError(resolution.message);
+          onNotify(resolution.message, true);
+          return;
+        }
+        setChangePwdError(resolution.message);
+        onNotify(resolution.message, true);
+        return;
+      }
+
+      setChangePwdError(msg);
+      if (
+        err instanceof ApiError &&
+        err.status === 401 &&
+        !isTokenAuth &&
+        err.message.includes("当前密码")
+      ) {
+        // 当前密码错误仅在表单内提示，不强制踢出当前已登录会话
+        onNotify(msg, true);
+      } else if (err instanceof ApiError && err.status === 401) {
+        clearAdminToken();
+        setAuthStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                authenticated: false,
+                auth_method: null,
+                username: null,
+                can_setup_account: false,
+                must_change_password: false,
+              }
+            : prev
+        );
+        onNotify("管理员登录状态已失效，请重新登录", true);
+      } else if (err instanceof ApiError && err.status === 403) {
+        onNotify(msg, true);
+        try {
+          const refreshed = await api.getAdminAuthStatus();
+          if (isAuthActionStillCurrent(coord, actionEpoch)) {
+            if (!refreshed.authenticated || refreshed.auth_method !== "token") {
+              clearAdminToken();
+            }
+            setAuthStatus(refreshed);
+          }
+        } catch {
+          // 保留错误提示
+        }
+      } else {
+        onNotify(msg, true);
+      }
+    } finally {
+      completeAuthAction("change-password");
+    }
   };
 
   // ==================== AI 配置操作 ====================
@@ -576,6 +1020,7 @@ export function AdminTab({
       onNotify("每日调用上限需为 0~50000 之间的整数（0 表示不限）", true);
       return;
     }
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setAiSaving(true);
     try {
       const updated = await api.updateAISettings({
@@ -610,7 +1055,7 @@ export function AdminTab({
       onNotify("AI API 配置已保存并实时生效");
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "保存 AI 配置失败");
+      handleBackgroundAuthError(err, "保存 AI 配置失败", reqEpoch);
     } finally {
       setAiSaving(false);
     }
@@ -625,6 +1070,7 @@ export function AdminTab({
     if (!ensureDraftKeyBoundToTarget()) {
       return;
     }
+    const reqEpoch = authCoordRef.current!.authEpoch;
     const seq = ++aiTestSeqRef.current;
     const timeoutNum = Number(aiTimeout);
     setAiTesting(true);
@@ -641,7 +1087,7 @@ export function AdminTab({
       }
     } catch (err) {
       if (aiTestSeqRef.current === seq) {
-        handleAuthError(err, "AI 连通性测试失败");
+        handleBackgroundAuthError(err, "AI 连通性测试失败", reqEpoch);
       }
     } finally {
       if (aiTestSeqRef.current === seq) {
@@ -665,6 +1111,7 @@ export function AdminTab({
   };
 
   const handleQuickToggleVendor = async (v: AdminVendorConfig) => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setTogglingVendorId(v.vendor_id);
     try {
       const res = await api.updateAdminVendor(v.vendor_id, {
@@ -685,7 +1132,7 @@ export function AdminTab({
       );
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "切换厂家状态失败");
+      handleBackgroundAuthError(err, "切换厂家状态失败", reqEpoch);
     } finally {
       setTogglingVendorId(null);
     }
@@ -742,6 +1189,7 @@ export function AdminTab({
     const aliases = splitAliases(draft.aliasesText);
     const skus = editableToSkus(draft.skus);
 
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setVendorSaving(true);
     try {
       if (isCreatingVendor) {
@@ -775,13 +1223,14 @@ export function AdminTab({
       }
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "保存厂家配置失败");
+      handleBackgroundAuthError(err, "保存厂家配置失败", reqEpoch);
     } finally {
       setVendorSaving(false);
     }
   };
 
   const handleDeleteVendor = async (vendorId: string) => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setVendorSaving(true);
     try {
       await api.deleteAdminVendor(vendorId);
@@ -793,13 +1242,14 @@ export function AdminTab({
       onNotify(`已删除厂家 ${vendorId}`);
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "删除厂家失败");
+      handleBackgroundAuthError(err, "删除厂家失败", reqEpoch);
     } finally {
       setVendorSaving(false);
     }
   };
 
   const handleResetDefaults = async (mode: "merge" | "replace") => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setResetBusy(true);
     try {
       const res = await api.resetAdminVendors(mode);
@@ -816,7 +1266,7 @@ export function AdminTab({
       );
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "恢复默认词典失败");
+      handleBackgroundAuthError(err, "恢复默认词典失败", reqEpoch);
     } finally {
       setResetBusy(false);
     }
@@ -825,11 +1275,13 @@ export function AdminTab({
   // ==================== 运维操作 ====================
 
   const handleSyncRss = () => {
-    void onSyncRss(handleAuthError);
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    void onSyncRss((err, fallback) => handleBackgroundAuthError(err, fallback, reqEpoch));
   };
 
   const handleCheckSyncStatus = () => {
-    void onCheckSyncStatus(handleAuthError);
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    void onCheckSyncStatus((err, fallback) => handleBackgroundAuthError(err, fallback, reqEpoch));
   };
 
   const handleClearReparsePending = () => {
@@ -849,6 +1301,7 @@ export function AdminTab({
     limit?: number;
   }) => {
     if (reparseBusy || reparsePending) return;
+    const reqEpoch = authCoordRef.current!.authEpoch;
     const opId = generateOperationId("reparse");
     setReparseBusy(true);
     setReparsePendingNotice(null);
@@ -897,7 +1350,7 @@ export function AdminTab({
         );
         return;
       }
-      handleAuthError(err, "历史重解析失败");
+      handleBackgroundAuthError(err, "历史重解析失败", reqEpoch);
     } finally {
       setReparseBusy(false);
     }
@@ -926,6 +1379,7 @@ export function AdminTab({
 
   const handleCheckReparseStatus = async () => {
     if (reparseChecking) return;
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setReparseChecking(true);
     try {
       const targetOpId = reparsePendingOpIdRef.current;
@@ -996,13 +1450,14 @@ export function AdminTab({
         onDataChanged();
       }
     } catch (err) {
-      handleAuthError(err, "查询历史重解析状态失败");
+      handleBackgroundAuthError(err, "查询历史重解析状态失败", reqEpoch);
     } finally {
       setReparseChecking(false);
     }
   };
 
   const handleLoadDemo = async () => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setDemoBusy(true);
     try {
       const res = await api.loadDemo();
@@ -1011,20 +1466,21 @@ export function AdminTab({
       );
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "导入演示数据失败");
+      handleBackgroundAuthError(err, "导入演示数据失败", reqEpoch);
     } finally {
       setDemoBusy(false);
     }
   };
 
   const handleClearDemo = async () => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
     setDemoBusy(true);
     try {
       const res = await api.clearDemo();
       onNotify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实数据未受影响。`);
       onDataChanged();
     } catch (err) {
-      handleAuthError(err, "清空演示数据失败");
+      handleBackgroundAuthError(err, "清空演示数据失败", reqEpoch);
     } finally {
       setDemoBusy(false);
     }
@@ -1065,7 +1521,7 @@ export function AdminTab({
   }
 
   if (!authStatus.authenticated) {
-    if (!authStatus.admin_token_configured) {
+    if (!authStatus.admin_account_configured && !authStatus.admin_token_configured) {
       return (
         <div className="admin-auth-wrap">
           <div className="panel admin-auth-card">
@@ -1074,51 +1530,223 @@ export function AdminTab({
             </div>
             <h2 className="admin-auth-title">管理后台未启用（公开模式）</h2>
             <p className="admin-auth-desc">
-              当前实例运行在公开模式（<code>PUBLIC_MODE=1</code>），但服务端尚未配置{" "}
+              当前实例运行在公开模式（<code>PUBLIC_MODE=1</code>），尚未初始化管理员账号，也未配置{" "}
               <code>ADMIN_TOKEN</code>，因此已自动锁定全部管理接口。
             </p>
             <div className="admin-code-box mono">
-              <div># 在 .env 或 Docker 环境变量中配置高强度口令：</div>
+              <div># 方式 1：在 .env 或 Docker 环境变量中配置首次启动引导账号：</div>
+              <div>ADMIN_USERNAME=admin</div>
+              <div>ADMIN_PASSWORD=your-strong-password</div>
+              <div style={{ marginTop: 6 }}># 方式 2：通过命令行初始化管理员账号：</div>
+              <div>python -m app.admin_cli init-admin --username admin</div>
+              <div style={{ marginTop: 6 }}># 方式 3：或配置 API/运维令牌：</div>
               <div>ADMIN_TOKEN=your-strong-random-token</div>
-              <div># 重启 Web 服务后刷新本页即可使用令牌登录</div>
             </div>
           </div>
         </div>
       );
     }
 
+    const canUsePassword = Boolean(authStatus.admin_account_configured);
+    const canUseToken = Boolean(authStatus.admin_token_configured);
+    const activeLoginMode: "password" | "token" = canUsePassword
+      ? canUseToken
+        ? loginMode
+        : "password"
+      : "token";
+
     return (
       <div className="admin-auth-wrap">
-        <form className="panel admin-auth-card" onSubmit={handleLogin}>
+        <div className="panel admin-auth-card">
           <div className="admin-auth-icon">
-            <KeyRound size={24} />
+            {activeLoginMode === "password" ? <ShieldCheck size={24} /> : <KeyRound size={24} />}
           </div>
           <h2 className="admin-auth-title">管理员登录</h2>
-          <p className="admin-auth-desc">
-            当前服务端已配置 <code>ADMIN_TOKEN</code>，修改 AI API 配置、厂家词典与触发运维操作需要验证管理员口令。令牌仅保存在当前标签页会话（sessionStorage）中。
-          </p>
-          <div className="admin-field">
-            <label htmlFor="admin-token-input">管理员令牌（ADMIN_TOKEN）</label>
-            <input
-              id="admin-token-input"
-              type="password"
-              className="text-input"
-              placeholder="请输入管理员口令..."
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              autoComplete="current-password"
-            />
+
+          {canUsePassword && canUseToken && (
+            <div className="segmented admin-auth-switcher">
+              <button
+                type="button"
+                className={activeLoginMode === "password" ? "active" : ""}
+                onClick={() => {
+                  setLoginMode("password");
+                  setLoginError("");
+                }}
+              >
+                账号密码登录
+              </button>
+              <button
+                type="button"
+                className={activeLoginMode === "token" ? "active" : ""}
+                onClick={() => {
+                  setLoginMode("token");
+                  setLoginError("");
+                }}
+              >
+                改用 ADMIN_TOKEN 登录
+              </button>
+            </div>
+          )}
+
+          {activeLoginMode === "password" ? (
+            <form className="admin-form" onSubmit={handlePasswordLogin}>
+              <p className="admin-auth-desc">
+                请使用管理员用户名和密码登录。登录成功后由服务端签发安全的 HttpOnly 会话 Cookie，无需在浏览器存储明文密钥。
+              </p>
+              <div className="admin-field">
+                <label htmlFor="admin-username-input">管理员用户名</label>
+                <input
+                  id="admin-username-input"
+                  name="username"
+                  type="text"
+                  className="text-input"
+                  placeholder="请输入管理员用户名..."
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value)}
+                  autoComplete="username"
+                />
+              </div>
+              <div className="admin-field">
+                <label htmlFor="admin-password-input">管理员密码</label>
+                <input
+                  id="admin-password-input"
+                  name="password"
+                  type="password"
+                  className="text-input"
+                  placeholder="请输入管理员密码..."
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  autoComplete="current-password"
+                />
+              </div>
+              {loginError && <div className="admin-inline-error">{loginError}</div>}
+              <button
+                type="submit"
+                className="btn btn-primary admin-auth-submit"
+                disabled={authActionBusy}
+              >
+                <ShieldCheck size={14} />
+                {loginBusy ? "登录中..." : "登录管理后台"}
+              </button>
+            </form>
+          ) : (
+            <form className="admin-form" onSubmit={handleTokenLogin}>
+              <p className="admin-auth-desc">
+                当前服务端已配置 <code>ADMIN_TOKEN</code>，验证通过后可管理 AI API 配置、厂家词典与运维任务。令牌仅保存在当前标签页会话（sessionStorage）中。
+              </p>
+              <div className="admin-field">
+                <label htmlFor="admin-token-input">管理员令牌（ADMIN_TOKEN）</label>
+                <input
+                  id="admin-token-input"
+                  type="password"
+                  className="text-input"
+                  placeholder="请输入管理员令牌..."
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  autoComplete="current-password"
+                />
+              </div>
+              {loginError && <div className="admin-inline-error">{loginError}</div>}
+              <button
+                type="submit"
+                className="btn btn-primary admin-auth-submit"
+                disabled={authActionBusy}
+              >
+                <KeyRound size={14} />
+                {loginBusy ? "验证中..." : "验证并进入管理后台"}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 首次登录强制改密门禁（Session 认证且 must_change_password=true 时拦截普通后台视图）
+  if (authStatus.must_change_password && authStatus.auth_method === "session") {
+    return (
+      <div className="admin-auth-wrap">
+        <div className="panel admin-auth-card">
+          <div className="admin-auth-icon warn">
+            <ShieldCheck size={24} />
           </div>
-          {loginError && <div className="admin-inline-error">{loginError}</div>}
-          <button
-            type="submit"
-            className="btn btn-primary admin-auth-submit"
-            disabled={loginBusy}
-          >
-            <KeyRound size={14} />
-            {loginBusy ? "验证中..." : "验证并进入管理后台"}
-          </button>
-        </form>
+          <h2 className="admin-auth-title">首次登录安全设置</h2>
+          <p className="admin-auth-desc">
+            当前管理员账号使用的是首次启动自动生成的一次性随机初始密码。为保障站点安全，请先修改密码（可同时修改管理员用户名），保存后将自动进入管理后台。
+          </p>
+          <form className="admin-form" onSubmit={handleChangeAdminPassword}>
+            <div className="admin-field">
+              <label htmlFor="first-change-username">新用户名（可修改或保持默认）</label>
+              <input
+                id="first-change-username"
+                name="username"
+                type="text"
+                className="text-input"
+                placeholder="例如：admin"
+                value={newUsernameInput}
+                onChange={(e) => setNewUsernameInput(e.target.value)}
+                autoComplete="username"
+              />
+              <div className="admin-field-hint">
+                3~64 位，仅允许字母、数字、<code>_</code>、<code>-</code>、<code>.</code>、<code>@</code>。
+              </div>
+            </div>
+            <div className="admin-field">
+              <label htmlFor="first-current-password">当前初始密码</label>
+              <input
+                id="first-current-password"
+                type="password"
+                className="text-input"
+                placeholder="请输入启动日志中的一次性初始密码..."
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                autoComplete="current-password"
+              />
+            </div>
+            <div className="admin-field">
+              <label htmlFor="first-new-password">新密码（8~128 位，不可与初始密码相同）</label>
+              <input
+                id="first-new-password"
+                type="password"
+                className="text-input"
+                placeholder="请设置高强度新密码..."
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                autoComplete="new-password"
+              />
+            </div>
+            <div className="admin-field">
+              <label htmlFor="first-confirm-password">确认新密码</label>
+              <input
+                id="first-confirm-password"
+                type="password"
+                className="text-input"
+                placeholder="再次输入新密码..."
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+                autoComplete="new-password"
+              />
+            </div>
+            {changePwdError && <div className="admin-inline-error">{changePwdError}</div>}
+            <button
+              type="submit"
+              className="btn btn-primary admin-auth-submit"
+              disabled={authActionBusy}
+            >
+              <Save size={14} />
+              {changePwdBusy ? "保存中..." : "保存并进入管理后台"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost admin-auth-submit"
+              onClick={() => void handleLogout()}
+              disabled={authActionBusy}
+            >
+              <LogOut size={14} />
+              {logoutBusy ? "退出中..." : "退出登录"}
+            </button>
+          </form>
+        </div>
       </div>
     );
   }
@@ -1126,7 +1754,14 @@ export function AdminTab({
   // ==================== 管理后台主界面 ====================
 
   const effectivePublic = Boolean(authStatus.public_mode ?? publicMode);
-  const tokenProtected = Boolean(authStatus.admin_token_configured);
+  const authMethod = authStatus.auth_method;
+  const isLocalBypass = authMethod === "local_bypass";
+  const authBadgeText =
+    authMethod === "session"
+      ? `账号密码已登录（${authStatus.username || "admin"}）`
+      : authMethod === "token"
+        ? "管理员令牌已认证"
+        : "本地模式 · 免登录直通";
   const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
   const parsedAliasesPreview = splitAliases(draft.aliasesText);
   const aiSourceError = aiSettings?.source === "error";
@@ -1149,21 +1784,22 @@ export function AdminTab({
       {/* 顶部模式状态栏 */}
       <div className="admin-banner">
         <div className="admin-banner-left">
-          <span className={`badge ${effectivePublic || tokenProtected ? "badge-info" : "badge-low"}`}>
-            {effectivePublic
-              ? "公开模式 · 管理员已认证"
-              : tokenProtected
-                ? "本地模式 · 管理员令牌已认证"
-                : "本地模式 · 免登录直通"}
+          {effectivePublic && <span className="badge badge-info">公开模式</span>}
+          <span className={`badge ${isLocalBypass ? "badge-low" : "badge-info"}`}>
+            {authBadgeText}
           </span>
           <span className="admin-banner-hint">
             配置修改持久化至数据库，Web 与独立 Worker 进程无需重启即可实时同步生效。
           </span>
         </div>
-        {tokenProtected && (
-          <button className="btn btn-danger btn-sm" onClick={handleLogout}>
+        {!isLocalBypass && (
+          <button
+            className="btn btn-danger btn-sm"
+            onClick={() => void handleLogout()}
+            disabled={authActionBusy}
+          >
             <LogOut size={13} />
-            退出登录
+            {logoutBusy ? "退出中..." : "退出登录"}
           </button>
         )}
       </div>
@@ -1209,7 +1845,7 @@ export function AdminTab({
       <div style={{ display: adminSection === "notify" ? undefined : "none" }}>
         <AdminNotifySection
           vendors={vendors}
-          onAuthError={handleAuthError}
+          onAuthError={childAuthErrorHandler}
           onNotify={onNotify}
         />
       </div>
@@ -1225,7 +1861,7 @@ export function AdminTab({
           reparseFinishSeq={reparseFinishSeq}
           onTriggerReparse={executeReparse}
           onCheckReparseStatus={handleCheckReparseStatus}
-          onAuthError={handleAuthError}
+          onAuthError={childAuthErrorHandler}
           onNotify={onNotify}
         />
       </div>
@@ -1890,6 +2526,182 @@ export function AdminTab({
         </section>
 
         <AdminDigestSection onNotify={onNotify} onDataChanged={onDataChanged} />
+
+        {/* 账号与安全 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <ShieldCheck size={16} color="var(--accent-cyan)" />
+              账号与安全
+            </div>
+            <div className="tag-row">
+              <span
+                className={`badge ${
+                  authStatus.admin_account_configured ? "badge-low" : "badge-neutral"
+                }`}
+              >
+                {authStatus.admin_account_configured ? "已启用账号密码" : "未设置账号密码"}
+              </span>
+              {authStatus.admin_token_configured && (
+                <span className="badge badge-info">已配置 ADMIN_TOKEN</span>
+              )}
+            </div>
+          </div>
+
+          {authStatus.can_setup_account ? (
+            <form className="admin-form" onSubmit={handleSetupAdminAccount}>
+              <div className="admin-inline-info">
+                {isLocalBypass
+                  ? "当前处于本地免登录直通模式。设置管理员账号密码后，管理后台及受保护写接口将切换为账号密码保护，并自动为当前浏览器签发登录会话。"
+                  : "当前使用 ADMIN_TOKEN 登录，尚未初始化管理员账号密码。创建后即可直接使用账号密码登录后台，原有 ADMIN_TOKEN 仍可作为 API/运维令牌保留使用。"}
+              </div>
+              <div className="admin-field">
+                <label htmlFor="setup-admin-username">管理员用户名（3~64 位）</label>
+                <input
+                  id="setup-admin-username"
+                  type="text"
+                  className="text-input"
+                  placeholder="例如：admin"
+                  value={setupUsername}
+                  onChange={(e) => setSetupUsername(e.target.value)}
+                  autoComplete="username"
+                />
+                <div className="admin-field-hint">
+                  仅允许字母、数字、<code>_</code>、<code>-</code>、<code>.</code>、<code>@</code>。
+                </div>
+              </div>
+              <div className="admin-form-grid-2">
+                <div className="admin-field">
+                  <label htmlFor="setup-admin-password">设置密码（8~128 位）</label>
+                  <input
+                    id="setup-admin-password"
+                    type="password"
+                    className="text-input"
+                    placeholder="请输入高强度密码..."
+                    value={setupPassword}
+                    onChange={(e) => setSetupPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="setup-admin-confirm">确认密码</label>
+                  <input
+                    id="setup-admin-confirm"
+                    type="password"
+                    className="text-input"
+                    placeholder="再次输入密码..."
+                    value={setupConfirmPassword}
+                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+              {setupError && <div className="admin-inline-error">{setupError}</div>}
+              <div className="admin-actions-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={authActionBusy}
+                >
+                  <ShieldCheck size={13} />
+                  {setupBusy ? "初始化中..." : "初始化管理员账号"}
+                </button>
+              </div>
+            </form>
+          ) : authStatus.admin_account_configured ? (
+            <form className="admin-form" onSubmit={handleChangeAdminPassword}>
+              <div className="admin-toggle-row">
+                <div>
+                  <div className="admin-toggle-label">
+                    当前管理员账号：<span className="mono">{authStatus.username || "admin"}</span>
+                  </div>
+                  <div className="admin-field-hint">
+                    密码使用 scrypt 加盐哈希存储于数据库；修改密码后将自动吊销其他设备的全部存量登录会话。
+                  </div>
+                </div>
+              </div>
+
+              <div className="admin-field">
+                <label htmlFor="change-admin-username">管理员用户名（可选修改，3~64 位）</label>
+                <input
+                  id="change-admin-username"
+                  type="text"
+                  className="text-input"
+                  placeholder="留空则保持当前用户名不变"
+                  value={newUsernameInput}
+                  onChange={(e) => setNewUsernameInput(e.target.value)}
+                  autoComplete="username"
+                />
+              </div>
+
+              {authMethod === "token" ? (
+                <div className="admin-inline-info">
+                  当前通过 <code>ADMIN_TOKEN</code> 认证，可直接重置管理员新密码与用户名（无需输入旧密码）。
+                </div>
+              ) : (
+                <div className="admin-field">
+                  <label htmlFor="change-current-password">当前密码</label>
+                  <input
+                    id="change-current-password"
+                    type="password"
+                    className="text-input"
+                    placeholder="请输入当前管理员密码..."
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    autoComplete="current-password"
+                  />
+                </div>
+              )}
+
+              <div className="admin-form-grid-2">
+                <div className="admin-field">
+                  <label htmlFor="change-new-password">新密码（8~128 位）</label>
+                  <input
+                    id="change-new-password"
+                    type="password"
+                    className="text-input"
+                    placeholder="请输入新密码..."
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="change-confirm-password">确认新密码</label>
+                  <input
+                    id="change-confirm-password"
+                    type="password"
+                    className="text-input"
+                    placeholder="再次输入新密码..."
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+
+              {changePwdError && <div className="admin-inline-error">{changePwdError}</div>}
+              <div className="admin-actions-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={authActionBusy}
+                >
+                  <Save size={13} />
+                  {changePwdBusy
+                    ? "保存中..."
+                    : authMethod === "token"
+                      ? "重置管理员密码"
+                      : "修改管理员密码"}
+                </button>
+              </div>
+              <div className="admin-meta-foot">
+                忘记密码时，可在服务器执行{" "}
+                <code>python -m app.admin_cli reset-password</code> 重置。
+              </div>
+            </form>
+          ) : null}
+        </section>
       </div>
 
       {/* 分区 2：监听的 VPS 厂家与机型词典 */}
@@ -2376,7 +3188,7 @@ export function AdminTab({
 
       <div style={{ display: adminSection === "vendors" ? undefined : "none" }}>
         <AdminRuntimeRulesSection
-          onAuthError={handleAuthError}
+          onAuthError={childAuthErrorHandler}
           onDataChanged={onDataChanged}
           onNotify={onNotify}
         />

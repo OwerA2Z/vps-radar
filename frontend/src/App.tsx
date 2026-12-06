@@ -370,6 +370,8 @@ export default function App() {
         }
         if (onError) {
           onError(err, "RSS 同步异常");
+        } else if (err instanceof ApiError && err.status === 401) {
+          notify(err.message || "该操作需要管理员权限，请先前往「管理后台」登录", true);
         } else {
           notify(err instanceof Error ? err.message : "RSS 同步异常", true);
         }
@@ -464,7 +466,11 @@ export default function App() {
       notify(`已导入演示数据：${res.fetched} 帖 / ${res.parsed_trades} 条交易 / ${res.flip_pairs} 组低收高出记录。`);
       bumpAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : "导入演示数据失败", true);
+      if (err instanceof ApiError && err.status === 401) {
+        notify(err.message || "该操作需要管理员权限，请先前往「管理后台」登录", true);
+      } else {
+        notify(err instanceof Error ? err.message : "导入演示数据失败", true);
+      }
     } finally {
       setDemoBusy(false);
     }
@@ -477,7 +483,11 @@ export default function App() {
       notify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实 RSS 数据未受影响。`);
       bumpAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : "清空演示数据失败", true);
+      if (err instanceof ApiError && err.status === 401) {
+        notify(err.message || "该操作需要管理员权限，请先前往「管理后台」登录", true);
+      } else {
+        notify(err instanceof Error ? err.message : "清空演示数据失败", true);
+      }
     } finally {
       setDemoBusy(false);
     }

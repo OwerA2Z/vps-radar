@@ -36,6 +36,7 @@ from app.config import VENDORS_PATH, get_database_url_obj
 logger = logging.getLogger(__name__)
 
 ADVISORY_LOCK_INIT_DB = 742001
+ADVISORY_LOCK_AUTH = 742004
 ADVISORY_LOCK_ANALYTICS_REAL = 742010
 ADVISORY_LOCK_ANALYTICS_DEMO = 742011
 ADVISORY_LOCK_ADMIN = 742020
@@ -288,6 +289,38 @@ market_digests = Table(
     Column("created_at", String(64), nullable=False),
     Column("updated_at", String(64), nullable=True),
     Index("idx_digests_period_demo_created", "period_type", "is_demo", "created_at"),
+)
+
+admin_accounts = Table(
+    "admin_accounts",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("username", String(64), nullable=False, unique=True),
+    Column("password_hash", Text, nullable=False),
+    Column("must_change_password", Integer, nullable=False, server_default="0", default=0),
+    Column("created_at", String(64), nullable=False),
+    Column("updated_at", String(64), nullable=False),
+)
+
+admin_sessions = Table(
+    "admin_sessions",
+    metadata,
+    Column("token_hash", String(64), primary_key=True),
+    Column("username", String(64), nullable=False),
+    Column("created_at", String(64), nullable=False),
+    Column("expires_at", String(64), nullable=False),
+    Column("last_seen_at", String(64), nullable=False),
+    Index("idx_admin_sessions_expires_at", "expires_at"),
+)
+
+admin_auth_attempts = Table(
+    "admin_auth_attempts",
+    metadata,
+    Column("attempt_id", String(64), primary_key=True),
+    Column("bucket_key", String(128), nullable=False),
+    Column("created_at", String(64), nullable=False),
+    Index("idx_admin_auth_attempts_bucket_created", "bucket_key", "created_at"),
+    Index("idx_admin_auth_attempts_created_at", "created_at"),
 )
 
 _ENGINES_LOCK = threading.Lock()
@@ -637,6 +670,29 @@ def _ensure_market_digests_columns(conn: Connection) -> None:
             conn.execute(text(f"ALTER TABLE market_digests ADD COLUMN {col_name} {col_ddl}"))
 
 
+def _ensure_admin_auth_attempts_schema(conn: Connection) -> None:
+    """兼容旧结构 admin_auth_attempts（无 attempt_id 主键列时安全重建，该表仅存 60s 临时计数）。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    inspector = sa_inspect(conn)
+    if not inspector.has_table("admin_auth_attempts"):
+        return
+    existing_cols = {c["name"] for c in inspector.get_columns("admin_auth_attempts")}
+    if "attempt_id" not in existing_cols:
+        conn.execute(text("DROP TABLE admin_auth_attempts"))
+
+
+def _ensure_admin_accounts_columns(conn: Connection) -> None:
+    """兼容已有旧表结构，幂等补齐 admin_accounts.must_change_password 列（SQLite / PostgreSQL 通用）。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns("admin_accounts")}
+    if "must_change_password" not in existing_cols:
+        conn.execute(
+            text("ALTER TABLE admin_accounts ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+        )
+
+
 def init_db(
     db_path: Path | None = None,
     database_url: str | URL | None = None,
@@ -654,10 +710,12 @@ def init_db(
                 database_url=database_url,
                 lock_id=ADVISORY_LOCK_INIT_DB,
             ) as conn:
+                _ensure_admin_auth_attempts_schema(conn)
                 metadata.create_all(bind=conn)
                 added_trade_status = _ensure_trade_records_columns(conn)
                 _ensure_alert_deliveries_columns(conn)
                 _ensure_market_digests_columns(conn)
+                _ensure_admin_accounts_columns(conn)
                 idx_trade_demo_asset_dir_pub.create(bind=conn, checkfirst=True)
                 idx_trade_demo_asset_status_pub.create(bind=conn, checkfirst=True)
                 stmt = (

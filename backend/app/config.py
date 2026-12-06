@@ -211,6 +211,36 @@ def get_admin_token() -> str:
     return os.getenv("ADMIN_TOKEN", "").strip()
 
 
+def get_admin_bootstrap_username() -> str:
+    return os.getenv("ADMIN_USERNAME", "").strip()
+
+
+def get_admin_bootstrap_password() -> str:
+    return os.getenv("ADMIN_PASSWORD", "")
+
+
+def is_admin_auto_bootstrap_enabled() -> bool:
+    return os.getenv("ADMIN_AUTO_BOOTSTRAP", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def get_session_ttl_hours() -> int:
+    raw = os.getenv("SESSION_TTL_HOURS", "168").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 168
+    return max(1, min(24 * 90, val))
+
+
+def get_session_cookie_secure_mode() -> str:
+    raw = os.getenv("SESSION_COOKIE_SECURE", "auto").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return "true"
+    if raw in {"0", "false", "no", "off"}:
+        return "false"
+    return "auto"
+
+
 def get_cors_origins() -> list[str]:
     raw = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
     if not raw or raw == "*":

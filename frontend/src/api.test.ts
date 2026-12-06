@@ -1,0 +1,215 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api, clearAdminToken, getAdminToken, setAdminToken } from "./api";
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  clear(): void {
+    this.map.clear();
+  }
+  getItem(key: string): string | null {
+    return this.map.has(key) ? this.map.get(key)! : null;
+  }
+  key(index: number): string | null {
+    return Array.from(this.map.keys())[index] ?? null;
+  }
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+}
+
+describe("api auth requests, credentials and CSRF headers", () => {
+  const origWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  let sessionStorageMock: MemoryStorage;
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    sessionStorageMock = new MemoryStorage();
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        sessionStorage: sessionStorageMock,
+        setTimeout: globalThis.setTimeout.bind(globalThis),
+        clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ authenticated: true }),
+      text: async () => JSON.stringify({ authenticated: true }),
+    }));
+    Object.defineProperty(globalThis, "fetch", {
+      value: fetchMock,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    clearAdminToken();
+    if (origWindow === undefined) {
+      Reflect.deleteProperty(globalThis, "window");
+    } else {
+      Object.defineProperty(globalThis, "window", {
+        value: origWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
+    if (origFetch === undefined) {
+      Reflect.deleteProperty(globalThis, "fetch");
+    } else {
+      Object.defineProperty(globalThis, "fetch", {
+        value: origFetch,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it("sends credentials=same-origin on all requests and X-Requested-With on non-GET requests", async () => {
+    await api.getAdminAuthStatus();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [getUrl, getInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(getUrl).toBe("/api/admin/auth/status");
+    expect(getInit.credentials).toBe("same-origin");
+    expect((getInit.headers as Headers).get("X-Requested-With")).toBeNull();
+
+    await api.loginAdmin("admin", "StrongPass#2026");
+    const [loginUrl, loginInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(loginUrl).toBe("/api/admin/auth/login");
+    expect(loginInit.method).toBe("POST");
+    expect(loginInit.credentials).toBe("same-origin");
+    expect((loginInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect((loginInit.headers as Headers).get("Content-Type")).toBe("application/json");
+    expect(loginInit.body).toBe(JSON.stringify({ username: "admin", password: "StrongPass#2026" }));
+
+    await api.logoutAdmin();
+    const [logoutUrl, logoutInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(logoutUrl).toBe("/api/admin/auth/logout");
+    expect(logoutInit.method).toBe("POST");
+    expect(logoutInit.credentials).toBe("same-origin");
+    expect((logoutInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+
+    await api.setupAdminAccount("admin", "StrongPass#2026");
+    const [setupUrl, setupInit] = fetchMock.mock.calls[3] as [string, RequestInit];
+    expect(setupUrl).toBe("/api/admin/auth/setup");
+    expect(setupInit.method).toBe("POST");
+    expect((setupInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+
+    await api.changeAdminPassword({
+      current_password: "OldPassword#1",
+      new_password: "NewPassword#2",
+      new_username: "new_admin",
+    });
+    const [chgUrl, chgInit] = fetchMock.mock.calls[4] as [string, RequestInit];
+    expect(chgUrl).toBe("/api/admin/auth/change-password");
+    expect(chgInit.method).toBe("POST");
+    expect(chgInit.credentials).toBe("same-origin");
+    expect((chgInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect(chgInit.body).toBe(
+      JSON.stringify({
+        current_password: "OldPassword#1",
+        new_password: "NewPassword#2",
+        new_username: "new_admin",
+      })
+    );
+  });
+
+  it("attaches Bearer token when stored in sessionStorage for protected admin endpoints", async () => {
+    setAdminToken("my-ops-token");
+    await api.clearDemo();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/demo");
+    expect(init.method).toBe("DELETE");
+    expect((init.headers as Headers).get("Authorization")).toBe("Bearer my-ops-token");
+    expect((init.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+  });
+
+  it("serializes cookie-mutating auth requests so late logout cannot race with newer login", async () => {
+    const callOrder: string[] = [];
+    let resolveLogout!: () => void;
+    let rejectSecondLogout!: (err: Error) => void;
+
+    fetchMock.mockImplementation((url: string) => {
+      callOrder.push(url);
+      if (url === "/api/admin/auth/logout" && callOrder.length === 1) {
+        return new Promise((resolve) => {
+          resolveLogout = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ authenticated: false }),
+              text: async () => JSON.stringify({ authenticated: false }),
+            });
+        });
+      }
+      if (url === "/api/admin/auth/logout") {
+        return new Promise((_resolve, reject) => {
+          rejectSecondLogout = reject;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: true, auth_method: "session" }),
+        text: async () => JSON.stringify({ authenticated: true, auth_method: "session" }),
+      });
+    });
+
+    // 1. 发起延迟返回的 logoutAdmin，紧接着新实例发起 loginAdmin
+    const pLogout = api.logoutAdmin();
+    const pLogin = api.loginAdmin("admin", "StrongPass#2026");
+
+    // 刷新微任务队列，确认 loginAdmin 严格等待 logoutAdmin 完成后才发出 fetch
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callOrder).toEqual(["/api/admin/auth/logout"]);
+
+    // logoutAdmin 返回后，loginAdmin 才发出并成功完成
+    resolveLogout();
+    await pLogout;
+    const loginRes = await pLogin;
+    expect(loginRes.authenticated).toBe(true);
+    expect(callOrder).toEqual(["/api/admin/auth/logout", "/api/admin/auth/login"]);
+
+    // 2. 前序认证请求失败后队列自动恢复，不阻塞后续 loginAdmin
+    const pFailLogout = api.logoutAdmin();
+    const pNextLogin = api.loginAdmin("admin", "StrongPass#2026");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callOrder).toEqual([
+      "/api/admin/auth/logout",
+      "/api/admin/auth/login",
+      "/api/admin/auth/logout",
+    ]);
+    rejectSecondLogout(new Error("network down"));
+    await expect(pFailLogout).rejects.toThrow();
+    const nextRes = await pNextLogin;
+    expect(nextRes.authenticated).toBe(true);
+    expect(callOrder).toEqual([
+      "/api/admin/auth/logout",
+      "/api/admin/auth/login",
+      "/api/admin/auth/logout",
+      "/api/admin/auth/login",
+    ]);
+  });
+
+  it("does not mutate sessionStorage token inside loginAdmin or setupAdminAccount directly", async () => {
+    setAdminToken("managed-by-component");
+    await api.loginAdmin("admin", "StrongPass#2026");
+    expect(getAdminToken()).toBe("managed-by-component");
+
+    await api.setupAdminAccount("admin", "StrongPass#2026");
+    expect(getAdminToken()).toBe("managed-by-component");
+  });
+});

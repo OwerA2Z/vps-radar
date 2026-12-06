@@ -128,6 +128,41 @@ def _is_in_networks(
     return any(ip_obj in net for net in networks)
 
 
+def is_trusted_proxy_request(request: Request) -> bool:
+    """判断直连对端是否启用代理头信任且命中 TRUSTED_PROXY_IPS 白名单。"""
+    if not get_trust_proxy_headers():
+        return False
+    direct_host = (request.client.host if request.client and request.client.host else "") or ""
+    direct_ip_obj = _parse_ip_obj(direct_host)
+    if direct_ip_obj is None:
+        return False
+    trusted_nets = get_trusted_proxy_networks()
+    return _is_in_networks(direct_ip_obj, trusted_nets)
+
+
+def get_effective_request_scheme(request: Request) -> str:
+    """结合可信反代 X-Forwarded-Proto 解析请求有效协议（http/https）。"""
+    scheme = (request.url.scheme or "http").strip().lower()
+    if is_trusted_proxy_request(request):
+        xfp = request.headers.get("x-forwarded-proto", "")
+        if xfp:
+            first = xfp.split(",", 1)[0].strip().lower()
+            if first in {"http", "https"}:
+                return first
+    return scheme
+
+
+def is_request_https(request: Request) -> bool:
+    """判断请求是否为 HTTPS（直连 HTTPS 或来自可信代理且 X-Forwarded-Proto 首段为 https）。"""
+    if (request.url.scheme or "").strip().lower() == "https":
+        return True
+    if is_trusted_proxy_request(request):
+        xfp = request.headers.get("x-forwarded-proto", "")
+        if xfp and xfp.split(",", 1)[0].strip().lower() == "https":
+            return True
+    return False
+
+
 def extract_client_ip(request: Request) -> str:
     """
     安全提取客户端 IP：

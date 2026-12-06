@@ -30,6 +30,13 @@ def _isolate_test_environment(tmp_path, monkeypatch):
         "TRUST_PROXY_HEADERS",
         "TRUSTED_PROXY_IPS",
         "RATE_LIMIT_ENABLED",
+        "PUBLIC_MODE",
+        "ADMIN_TOKEN",
+        "ADMIN_USERNAME",
+        "ADMIN_PASSWORD",
+        "ADMIN_AUTO_BOOTSTRAP",
+        "SESSION_TTL_HOURS",
+        "SESSION_COOKIE_SECURE",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
