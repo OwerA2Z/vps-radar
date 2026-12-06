@@ -19,8 +19,9 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, StrictBool, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy import and_, delete, desc, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.admin_auth import (
     ADMIN_SESSION_COOKIE_NAME,
@@ -48,12 +49,20 @@ from app.admin_store import (
     AdminValidationError,
     RSS_SYNC_MAX_INTERVAL_SECONDS,
     RSS_SYNC_MIN_INTERVAL_SECONDS,
+    RUNTIME_MEDIAN_WINDOW_MAX_DAYS,
+    RUNTIME_MEDIAN_WINDOW_MIN_DAYS,
+    RUNTIME_RSS_URL_MAX_LEN,
+    RUNTIME_SESSION_TTL_MAX_HOURS,
+    RUNTIME_SESSION_TTL_MIN_HOURS,
+    RUNTIME_TIMEZONE_MAX_LEN,
     bump_watchlist_revision_in_conn,
     create_admin_vendor,
     delete_admin_vendor,
     finish_op,
     get_digest_settings,
     get_effective_ai_config,
+    get_effective_runtime_settings,
+    get_effective_session_ttl_hours,
     get_fx_settings_detail,
     get_llm_usage_summary,
     get_non_vps_keywords_detail,
@@ -66,18 +75,22 @@ from app.admin_store import (
     get_rss_sync_settings,
     list_admin_vendors,
     read_rss_sync_settings_state,
+    read_runtime_settings_state,
     renew_op_heartbeat,
     reset_default_vendors,
     reset_fx_settings,
     reset_non_vps_keywords,
     reset_ops_state,
     reset_rss_sync_settings,
+    reset_runtime_settings,
     save_ai_settings,
     save_digest_settings,
     save_fx_settings,
     save_non_vps_keywords,
     save_notify_settings,
     save_rss_sync_settings,
+    save_runtime_settings,
+    set_rss_sync_enabled,
     test_ai_connection,
     try_acquire_op,
     update_admin_vendor,
@@ -119,9 +132,6 @@ from app.config import (
     get_admin_token,
     get_cors_origins,
     get_database_url,
-    get_display_timezone,
-    get_display_timezone_name,
-    get_session_ttl_hours,
     get_sync_interval_seconds,
     is_public_mode,
     is_scheduler_enabled,
@@ -359,6 +369,25 @@ class RssSyncSettingsUpdateBody(BaseModel):
     )
 
 
+class RssSyncToggleBody(BaseModel):
+    enabled: StrictBool
+
+
+class RuntimeSettingsUpdateBody(BaseModel):
+    median_window_days: StrictInt = Field(
+        ...,
+        ge=RUNTIME_MEDIAN_WINDOW_MIN_DAYS,
+        le=RUNTIME_MEDIAN_WINDOW_MAX_DAYS,
+    )
+    rss_url: StrictStr = Field(..., min_length=1, max_length=RUNTIME_RSS_URL_MAX_LEN)
+    display_timezone: StrictStr = Field(..., min_length=1, max_length=RUNTIME_TIMEZONE_MAX_LEN)
+    session_ttl_hours: StrictInt = Field(
+        ...,
+        ge=RUNTIME_SESSION_TTL_MIN_HOURS,
+        le=RUNTIME_SESSION_TTL_MAX_HOURS,
+    )
+
+
 class AdminLoginBody(BaseModel):
     username: str = Field(..., min_length=1, max_length=128)
     password: str = Field(..., min_length=1, max_length=256)
@@ -499,12 +528,18 @@ def _verify_local_setup_host(request: Request) -> None:
     )
 
 
-def _set_admin_session_cookie(response: Response, request: Request, raw_token: str) -> None:
-    ttl_hours = get_session_ttl_hours()
+def _set_admin_session_cookie(
+    response: Response,
+    request: Request,
+    raw_token: str,
+    *,
+    ttl_hours: int | None = None,
+) -> None:
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours()
     response.set_cookie(
         key=ADMIN_SESSION_COOKIE_NAME,
         value=raw_token,
-        max_age=ttl_hours * 3600,
+        max_age=effective_ttl * 3600,
         path="/api",
         httponly=True,
         samesite="lax",
@@ -565,6 +600,28 @@ def _tokens_match(provided: str, expected: str) -> bool:
     return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _safe_get_admin_account() -> dict[str, Any] | None:
+    try:
+        return get_admin_account()
+    except (SQLAlchemyError, AdminStorageError) as exc:
+        logger.warning("管理员鉴权查询账号失败（数据库暂不可用）: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="管理服务数据库暂不可用，请稍后重试",
+        ) from None
+
+
+def _safe_get_admin_session(raw_cookie: str) -> dict[str, Any] | None:
+    try:
+        return get_admin_session(raw_cookie)
+    except (SQLAlchemyError, AdminStorageError) as exc:
+        logger.warning("管理员鉴权查询会话失败（数据库暂不可用）: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="管理服务数据库暂不可用，请稍后重试",
+        ) from None
+
+
 def _require_admin(
     request: Request = None,  # type: ignore[assignment]
     x_admin_token: str | None = Header(default=None),
@@ -583,7 +640,7 @@ def _require_admin(
     """
     expected_token = get_admin_token()
     token_configured = bool(expected_token)
-    account = get_admin_account()
+    account = _safe_get_admin_account()
     account_configured = account is not None
 
     if not account_configured and not token_configured:
@@ -612,7 +669,7 @@ def _require_admin(
     # - 其他情况严格校验令牌与防爆破桶，绝不以 Cookie 替代令牌验证。
     if is_verify_endpoint:
         if not provided_token and account_configured and raw_cookie:
-            verify_session = get_admin_session(raw_cookie)
+            verify_session = _safe_get_admin_session(raw_cookie)
             if verify_session is not None and verify_session.get("must_change_password"):
                 raise HTTPException(status_code=403, detail="首次登录必须先修改初始密码")
         check_admin_auth_rate_limit(request)
@@ -626,7 +683,7 @@ def _require_admin(
         raise HTTPException(status_code=401, detail="管理员令牌无效或未提供")
 
     valid_session = (
-        get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
+        _safe_get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
     )
 
     # 1. 若同时携带了正确 ADMIN_TOKEN（且未因防爆破被封锁），优先按 token 鉴权（豁免 CSRF）
@@ -932,7 +989,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=False if cors_origins == ["*"] else True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -1045,12 +1102,20 @@ def api_overview(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
     cat_rev = get_persisted_catalog_revision()
-    cache_key = f"overview:{effective_mode}:{public}:rev={cat_rev}"
+    rt_cfg = get_effective_runtime_settings()
+    mw_days = int(rt_cfg["median_window_days"])
+    tz_name = str(rt_cfg["display_timezone"])
+    cache_key = f"overview:{effective_mode}:{public}:rev={cat_rev}:mw={mw_days}:tz={tz_name}"
 
     def _load() -> dict[str, Any]:
         llm_cfg = get_effective_ai_config()
         with get_conn() as conn:
-            data = get_overview(conn, mode=effective_mode, public_mode=public)
+            data = get_overview(
+                conn,
+                mode=effective_mode,
+                public_mode=public,
+                runtime_settings=rt_cfg,
+            )
         data["sync_meta"] = _sanitize_sync_meta(data.get("sync_meta"))
         data["llm_enabled"] = bool(llm_cfg["enabled"])
         data["llm_model"] = llm_cfg["model"] if llm_cfg["enabled"] else None
@@ -1218,7 +1283,7 @@ def api_admin_auth_status(
     public = is_public_mode()
     expected_token = get_admin_token()
     token_configured = bool(expected_token)
-    account = get_admin_account()
+    account = _safe_get_admin_account()
     account_configured = account is not None
 
     authenticated = False
@@ -1234,7 +1299,7 @@ def api_admin_auth_status(
         provided_token = _extract_admin_token(x_admin_token, authorization)
         raw_cookie = (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
         valid_session = (
-            get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
+            _safe_get_admin_session(raw_cookie) if (account_configured and raw_cookie) else None
         )
 
         if provided_token and token_configured and _tokens_match(provided_token, expected_token):
@@ -1280,7 +1345,7 @@ def api_admin_auth_login(
 ) -> dict[str, Any]:
     _verify_request_origin(request, allow_cors_whitelist=True)
     check_admin_auth_rate_limit(request)
-    if get_admin_account() is None:
+    if _safe_get_admin_account() is None:
         raise HTTPException(
             status_code=400,
             detail="服务端尚未初始化管理员账号，请先初始化管理员账号",
@@ -1295,11 +1360,12 @@ def api_admin_auth_login(
             headers={"Retry-After": str(retry_after)},
         )
 
+    session_ttl_hours = get_effective_session_ttl_hours()
     try:
         auth_res = authenticate_and_create_admin_session(
             body.username,
             body.password,
-            ttl_hours=get_session_ttl_hours(),
+            ttl_hours=session_ttl_hours,
         )
     except Exception:
         release_admin_auth_attempt(attempt_id)
@@ -1311,7 +1377,7 @@ def api_admin_auth_login(
 
     release_admin_auth_attempt(attempt_id)
     account, raw_token, _expires_at = auth_res
-    _set_admin_session_cookie(response, request, raw_token)
+    _set_admin_session_cookie(response, request, raw_token, ttl_hours=session_ttl_hours)
     return _build_auth_status_payload(
         public_mode=is_public_mode(),
         admin_token_configured=bool(get_admin_token()),
@@ -1358,18 +1424,19 @@ def api_admin_auth_setup(
         _verify_local_setup_host(request)
         _verify_cookie_csrf(request, allow_cors_whitelist=False)
 
+    session_ttl_hours = get_effective_session_ttl_hours()
     try:
         account, raw_token, _expires_at = create_initial_admin_with_session(
             body.username,
             body.password,
-            ttl_hours=get_session_ttl_hours(),
+            ttl_hours=session_ttl_hours,
         )
     except AdminAuthValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AdminAuthConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    _set_admin_session_cookie(response, request, raw_token)
+    _set_admin_session_cookie(response, request, raw_token, ttl_hours=session_ttl_hours)
     next_method: Literal["session", "token"] = "token" if current_method == "token" else "session"
     return _build_auth_status_payload(
         public_mode=is_public_mode(),
@@ -1387,7 +1454,7 @@ def api_admin_auth_change_password(
     request: Request,
     response: Response,
 ) -> dict[str, Any]:
-    if get_admin_account() is None:
+    if _safe_get_admin_account() is None:
         raise HTTPException(
             status_code=400,
             detail="尚未初始化管理员账号，请先创建管理员账号",
@@ -1399,6 +1466,7 @@ def api_admin_auth_change_password(
         body.current_password is not None and body.current_password != ""
     )
 
+    session_ttl_hours = get_effective_session_ttl_hours()
     if verify_old_password:
         if body.current_password is None or body.current_password == "":
             raise HTTPException(status_code=422, detail="修改密码时必须提供当前密码")
@@ -1423,7 +1491,7 @@ def api_admin_auth_change_password(
                 new_username=body.new_username,
                 required_session_token=required_session_tok,
                 issue_new_session=True,
-                ttl_hours=get_session_ttl_hours(),
+                ttl_hours=session_ttl_hours,
             )
         except AdminAuthSessionRevokedError as exc:
             release_admin_auth_attempt(attempt_id)
@@ -1449,7 +1517,7 @@ def api_admin_auth_change_password(
                 must_change_password=False,
                 forbid_same_if_must_change=True,
                 issue_new_session=True,
-                ttl_hours=get_session_ttl_hours(),
+                ttl_hours=session_ttl_hours,
             )
         except AdminAuthValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1457,7 +1525,7 @@ def api_admin_auth_change_password(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if raw_token:
-        _set_admin_session_cookie(response, request, raw_token)
+        _set_admin_session_cookie(response, request, raw_token, ttl_hours=session_ttl_hours)
 
     result_method: Literal["session", "token"] = "token" if current_method == "token" else "session"
     payload = _build_auth_status_payload(
@@ -1651,6 +1719,19 @@ def api_admin_update_rss_sync_settings(body: RssSyncSettingsUpdateBody) -> dict[
     return saved
 
 
+@app.patch("/api/admin/settings/rss-sync/enabled", dependencies=[Depends(_require_admin)])
+def api_admin_toggle_rss_sync_enabled(body: RssSyncToggleBody) -> dict[str, Any]:
+    try:
+        saved = set_rss_sync_enabled(body.enabled)
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    api_cache.clear()
+    _notify_scheduler_config_changed()
+    return saved
+
+
 @app.delete("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
 def api_admin_reset_rss_sync_settings() -> dict[str, Any]:
     try:
@@ -1659,6 +1740,39 @@ def api_admin_reset_rss_sync_settings() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     api_cache.clear()
     _notify_scheduler_config_changed()
+    return reset
+
+
+@app.get("/api/admin/settings/runtime", dependencies=[Depends(_require_admin)])
+def api_admin_get_runtime_settings() -> dict[str, Any]:
+    state, cfg = read_runtime_settings_state()
+    if state == "error" or cfg is None:
+        raise HTTPException(
+            status_code=503,
+            detail="读取系统运行参数失败或配置内容损坏，请检查数据库后重试",
+        )
+    return cfg
+
+
+@app.put("/api/admin/settings/runtime", dependencies=[Depends(_require_admin)])
+def api_admin_update_runtime_settings(body: RuntimeSettingsUpdateBody) -> dict[str, Any]:
+    try:
+        saved = save_runtime_settings(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    api_cache.clear()
+    return saved
+
+
+@app.delete("/api/admin/settings/runtime", dependencies=[Depends(_require_admin)])
+def api_admin_reset_runtime_settings() -> dict[str, Any]:
+    try:
+        reset = reset_runtime_settings()
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    api_cache.clear()
     return reset
 
 
@@ -1832,11 +1946,20 @@ def api_skus(
     vendor_clean = vendor.strip() if vendor else None
     cat_rev = get_persisted_catalog_revision()
     wl_rev = 0 if public else get_persisted_watchlist_revision()
-    cache_key = f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:cr={cat_rev}:wr={wl_rev}"
+    rt_cfg = get_effective_runtime_settings()
+    mw_days = int(rt_cfg["median_window_days"])
+    tz_name = str(rt_cfg["display_timezone"])
+    cache_key = f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:cr={cat_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
-            items = list_skus(conn, mode=effective_mode, vendor=vendor_clean, public_mode=public)
+            items = list_skus(
+                conn,
+                mode=effective_mode,
+                vendor=vendor_clean,
+                public_mode=public,
+                runtime_settings=rt_cfg,
+            )
         return {"items": items}
 
     return api_cache.get_or_set(cache_key, _load, cache_if=lambda data: bool(data.get("items")))
@@ -1882,7 +2005,9 @@ def api_skus_compare(
 
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    tz_name = get_display_timezone_name(get_display_timezone())
+    rt_cfg = get_effective_runtime_settings()
+    tz_name = str(rt_cfg["display_timezone"])
+    mw_days = int(rt_cfg["median_window_days"])
     skus_sorted = sorted(sku_list)
     wl_rev = 0 if public else get_persisted_watchlist_revision()
 
@@ -1895,11 +2020,12 @@ def api_skus_compare(
                 metric=metric,
                 days=days,
                 public_mode=public,
+                runtime_settings=rt_cfg,
             )
 
     if days in (0, 7, 30, 90):
         cache_key = (
-            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:{tz_name}:wr={wl_rev}"
+            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:{tz_name}:mw={mw_days}:wr={wl_rev}"
         )
         cached = api_cache.get_or_set(
             cache_key,
@@ -1932,9 +2058,11 @@ def api_sku_trend(
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    tz_name = get_display_timezone_name(get_display_timezone())
+    rt_cfg = get_effective_runtime_settings()
+    tz_name = str(rt_cfg["display_timezone"])
+    mw_days = int(rt_cfg["median_window_days"])
     wl_rev = 0 if public else get_persisted_watchlist_revision()
-    cache_key = f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:{tz_name}:wr={wl_rev}"
+    cache_key = f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:{tz_name}:mw={mw_days}:wr={wl_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -1946,6 +2074,7 @@ def api_sku_trend(
                 days=days,
                 limit=limit,
                 public_mode=public,
+                runtime_settings=rt_cfg,
             )
 
     return api_cache.get_or_set(

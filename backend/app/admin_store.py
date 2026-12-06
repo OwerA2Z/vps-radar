@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import inspect
 import ipaddress
 import json
@@ -18,11 +18,12 @@ import threading
 import time
 from typing import Any, Iterator, Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.engine import Connection, URL, make_url
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from app.cache import api_cache
 from app.crypto import (
@@ -33,6 +34,7 @@ from app.crypto import (
     is_forbidden_plaintext_secret,
 )
 from app.config import (
+    DEFAULT_DISPLAY_TIMEZONE,
     DEFAULT_FX_RATES,
     VENDORS_PATH,
     get_database_url_obj,
@@ -40,7 +42,10 @@ from app.config import (
     get_display_timezone_name,
     get_fx_rates,
     get_llm_config,
+    get_median_window_days,
     get_notify_allow_private_urls,
+    get_rss_url,
+    get_session_ttl_hours,
     get_sync_interval_seconds,
     is_scheduler_enabled,
 )
@@ -67,6 +72,14 @@ DIGEST_REVISION_KEY = "digest_revision"
 RSS_SYNC_SETTINGS_KEY = "rss_sync_settings"
 RSS_SYNC_MIN_INTERVAL_SECONDS = 30
 RSS_SYNC_MAX_INTERVAL_SECONDS = 86400
+RUNTIME_SETTINGS_KEY = "runtime_settings"
+RUNTIME_MEDIAN_WINDOW_MIN_DAYS = 7
+RUNTIME_MEDIAN_WINDOW_MAX_DAYS = 365
+RUNTIME_SESSION_TTL_MIN_HOURS = 1
+RUNTIME_SESSION_TTL_MAX_HOURS = 2160
+RUNTIME_RSS_URL_MAX_LEN = 2048
+RUNTIME_TIMEZONE_MAX_LEN = 64
+DEFAULT_RSS_URL = "https://rss.nodeseek.com/"
 _NOTIFY_SECRET_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("telegram", "bot_token", "clear_bot_token"),
     ("bark", "device_key", "clear_device_key"),
@@ -1638,11 +1651,11 @@ def test_ai_connection(payload: dict[str, Any] | None = None, db_path: Path | No
 # ==================== LLM 每日配额与调用统计 ====================
 
 
-def _current_usage_day(now_dt: datetime | None = None) -> str:
+def _current_usage_day(now_dt: datetime | None = None, db_path: Path | None = None) -> str:
     ref = now_dt if now_dt is not None else datetime.now(timezone.utc)
     if ref.tzinfo is None:
         ref = ref.replace(tzinfo=timezone.utc)
-    return ref.astimezone(get_display_timezone()).strftime("%Y-%m-%d")
+    return ref.astimezone(get_effective_display_timezone(db_path=db_path)).strftime("%Y-%m-%d")
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -1667,9 +1680,9 @@ def try_reserve_llm_daily_quota(
     - status="unlimited_storage_error": 当 max_calls_per_day <= 0（不限）且写库异常时允许放行，但不结算结果（防 success_calls > calls）；
     - status="no_db": 仅当 max_calls_per_day <= 0（不限）且本地 SQLite 文件尚未创建时放行且不结算结果。
     """
-    day = _current_usage_day()
-    limit = max(0, int(max_calls_per_day))
     resolved = resolve_db_path(db_path)
+    day = _current_usage_day(db_path=resolved)
+    limit = max(0, int(max_calls_per_day))
     _, missing = _db_target_key_and_missing(resolved)
     if missing:
         if limit > 0:
@@ -1761,7 +1774,7 @@ def record_llm_usage_result(
     if missing:
         return
 
-    day_clean = (day or _current_usage_day())[:10]
+    day_clean = (day or _current_usage_day(db_path=resolved))[:10]
     ok_inc = 1 if success else 0
     fail_inc = 0 if success else 1
     fb_inc = 1 if json_fallback else 0
@@ -1813,7 +1826,7 @@ def record_llm_quota_skipped(db_path: Path | None = None, day: str | None = None
     if missing:
         return
 
-    day_clean = (day or _current_usage_day())[:10]
+    day_clean = (day or _current_usage_day(db_path=resolved))[:10]
     now_iso = _now_iso()
     try:
         with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_LLM_USAGE) as conn:
@@ -1871,8 +1884,8 @@ def _format_usage_metrics(row: dict[str, Any]) -> dict[str, Any]:
 def get_llm_usage_summary(days: int = 7, db_path: Path | None = None) -> dict[str, Any]:
     """返回今日与近 N 日的 LLM 调用统计明细及汇总（含成功率、平均耗时与当日剩余配额）。"""
     eff_days = max(1, min(int(days), 90))
-    display_tz = get_display_timezone()
-    tz_name = get_display_timezone_name(display_tz)
+    display_tz = get_effective_display_timezone(db_path=db_path)
+    tz_name = get_effective_display_timezone_name(display_tz, db_path=db_path)
     now_local = datetime.now(timezone.utc).astimezone(display_tz)
     today_str = now_local.strftime("%Y-%m-%d")
     start_str = (now_local - timedelta(days=eff_days - 1)).strftime("%Y-%m-%d")
@@ -3008,6 +3021,7 @@ def validate_notify_url(
     allow_query: bool = True,
     verify_dns: bool = False,
     field_name: str = "url",
+    max_len: int = 1000,
 ) -> str:
     """
     独立推送目标 URL 安全校验：
@@ -3017,7 +3031,7 @@ def validate_notify_url(
     - 复用 _is_private_or_local_host 与可选 DNS 解析复验拦截私网/环回/链路本地/CGNAT/DNS 重绑定，
       allow_private=True 时放行内网自建服务。
     """
-    cleaned = _validate_text(raw if raw is not None else "", field_name, required=False, max_len=1000)
+    cleaned = _validate_text(raw if raw is not None else "", field_name, required=False, max_len=max_len)
     if not cleaned:
         return ""
     if any(ch.isspace() for ch in cleaned):
@@ -4658,6 +4672,74 @@ def save_rss_sync_settings(payload: dict[str, Any], db_path: Path | None = None)
     }
 
 
+def set_rss_sync_enabled(enabled: Any, db_path: Path | None = None) -> dict[str, Any]:
+    """
+    原子切换 RSS 定时采集启停开关（绝不覆盖并发修改后的 interval_seconds）：
+    - 在 ADVISORY_LOCK_ADMIN 写锁事务内读取当前 app_settings['rss_sync_settings']：
+      - 若存在合法记录：保留其最新 interval_seconds，仅更新 enabled；
+      - 若无记录：沿用环境变量默认 interval_seconds，写入新 enabled；
+      - 若记录损坏（非法 JSON 或字段非法）：抛出 AdminStorageError（映射 503），绝不静默覆盖。
+    """
+    if not isinstance(enabled, bool):
+        raise AdminValidationError("enabled 必须是布尔值")
+
+    resolved = resolve_db_path(db_path)
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == RSS_SYNC_SETTINGS_KEY
+                )
+            ).mappings().first()
+
+            prev_updated_at: str | None = None
+            if row is not None:
+                status, parsed = _parse_rss_sync_settings_json(row["value_json"])
+                if status != "ok" or parsed is None:
+                    raise AdminStorageError("数据库中现有 RSS 采集配置已损坏，拒绝覆盖，请先排查或恢复默认配置")
+                target_interval = int(parsed["interval_seconds"])
+                prev_updated_at = str(row["updated_at"]) if row["updated_at"] is not None else None
+            else:
+                target_interval = get_sync_interval_seconds()
+
+            now_iso = _next_monotonic_iso(prev_updated_at)
+            new_payload = {
+                "enabled": enabled,
+                "interval_seconds": target_interval,
+            }
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RSS_SYNC_SETTINGS_KEY,
+                value_json=json.dumps(new_payload, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except (AdminValidationError, AdminStorageError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("切换 RSS 采集开关写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("切换 RSS 采集开关失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("切换 RSS 采集开关发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("切换 RSS 采集开关失败，请检查数据库连接后重试") from None
+
+    api_cache.clear()
+    return {
+        "enabled": bool(enabled),
+        "interval_seconds": int(target_interval),
+        "source": "db",
+        "env_default_interval_seconds": get_sync_interval_seconds(),
+        "scheduler_enabled": is_scheduler_enabled(),
+        "updated_at": now_iso,
+    }
+
+
 def reset_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
     resolved = resolve_db_path(db_path)
     try:
@@ -4672,3 +4754,365 @@ def reset_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
 
     api_cache.clear()
     return _build_default_rss_sync_settings()
+
+
+# ==================== 系统运行参数热配置 ====================
+
+
+def _has_env_runtime_override() -> bool:
+    return any(
+        bool(os.getenv(k, "").strip())
+        for k in ("MEDIAN_WINDOW_DAYS", "NODESEEK_RSS_URL", "DISPLAY_TIMEZONE", "SESSION_TTL_HOURS")
+    )
+
+
+def _get_env_runtime_defaults() -> dict[str, Any]:
+    return {
+        "median_window_days": get_median_window_days(),
+        "rss_url": get_rss_url() or DEFAULT_RSS_URL,
+        "display_timezone": get_display_timezone_name(get_display_timezone()),
+        "session_ttl_hours": get_session_ttl_hours(),
+    }
+
+
+def _build_default_runtime_settings() -> dict[str, Any]:
+    env_defaults = _get_env_runtime_defaults()
+    return {
+        "median_window_days": int(env_defaults["median_window_days"]),
+        "rss_url": str(env_defaults["rss_url"]),
+        "display_timezone": str(env_defaults["display_timezone"]),
+        "session_ttl_hours": int(env_defaults["session_ttl_hours"]),
+        "source": "env" if _has_env_runtime_override() else "default",
+        "env_defaults": env_defaults,
+        "updated_at": None,
+    }
+
+
+def _validate_runtime_rss_url(raw: Any) -> str:
+    cleaned = _validate_text(raw, "rss_url", required=True, max_len=RUNTIME_RSS_URL_MAX_LEN)
+    validate_notify_url(
+        cleaned,
+        allow_private=get_notify_allow_private_urls(),
+        allow_query=True,
+        verify_dns=False,
+        field_name="rss_url",
+        max_len=RUNTIME_RSS_URL_MAX_LEN,
+    )
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{parsed.netloc}{parsed.path}{query_part}"
+
+
+def _validate_runtime_timezone(raw: Any) -> str:
+    cleaned = _validate_text(raw, "display_timezone", required=True, max_len=RUNTIME_TIMEZONE_MAX_LEN)
+    if (
+        any(ch.isspace() for ch in cleaned)
+        or ".." in cleaned
+        or "\\" in cleaned
+        or cleaned.startswith("/")
+    ):
+        raise AdminValidationError("display_timezone 包含非法字符或路径片段")
+    try:
+        tz_obj = ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, KeyError, OSError) as exc:
+        raise AdminValidationError(f"display_timezone 无效或不受支持: {cleaned}") from exc
+    return tz_obj.key or cleaned
+
+
+def validate_runtime_settings_payload(payload: Any) -> dict[str, Any]:
+    """严格校验系统运行参数（4 字段全部必填）。"""
+    if not isinstance(payload, dict):
+        raise AdminValidationError("系统运行参数请求体必须是 JSON 对象")
+
+    required_fields = ("median_window_days", "rss_url", "display_timezone", "session_ttl_hours")
+    for field in required_fields:
+        if field not in payload or payload.get(field) is None:
+            raise AdminValidationError(f"{field} 为必填字段")
+
+    median_window_days = payload.get("median_window_days")
+    if isinstance(median_window_days, bool) or not isinstance(median_window_days, int):
+        raise AdminValidationError("median_window_days 必须是整数")
+    if (
+        median_window_days < RUNTIME_MEDIAN_WINDOW_MIN_DAYS
+        or median_window_days > RUNTIME_MEDIAN_WINDOW_MAX_DAYS
+    ):
+        raise AdminValidationError(
+            f"median_window_days 必须在 {RUNTIME_MEDIAN_WINDOW_MIN_DAYS}~{RUNTIME_MEDIAN_WINDOW_MAX_DAYS} 天之间"
+        )
+
+    rss_url = _validate_runtime_rss_url(payload.get("rss_url"))
+    display_timezone = _validate_runtime_timezone(payload.get("display_timezone"))
+
+    session_ttl_hours = payload.get("session_ttl_hours")
+    if isinstance(session_ttl_hours, bool) or not isinstance(session_ttl_hours, int):
+        raise AdminValidationError("session_ttl_hours 必须是整数")
+    if (
+        session_ttl_hours < RUNTIME_SESSION_TTL_MIN_HOURS
+        or session_ttl_hours > RUNTIME_SESSION_TTL_MAX_HOURS
+    ):
+        raise AdminValidationError(
+            f"session_ttl_hours 必须在 {RUNTIME_SESSION_TTL_MIN_HOURS}~{RUNTIME_SESSION_TTL_MAX_HOURS} 小时之间"
+        )
+
+    return {
+        "median_window_days": int(median_window_days),
+        "rss_url": rss_url,
+        "display_timezone": display_timezone,
+        "session_ttl_hours": int(session_ttl_hours),
+    }
+
+
+def _parse_runtime_settings_json(raw_json: str | None) -> tuple[str, dict[str, Any] | None]:
+    """三态解析 app_settings['runtime_settings']，返回 ('ok'|'not_found'|'error', cfg|None)。"""
+    if raw_json is None:
+        return "not_found", None
+    try:
+        parsed = json.loads(str(raw_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        logger.warning("解析 app_settings[%s] JSON 失败，安全回退默认运行参数", RUNTIME_SETTINGS_KEY)
+        return "error", None
+    if not isinstance(parsed, dict):
+        logger.warning("app_settings[%s] 内容非 JSON 对象，安全回退默认运行参数", RUNTIME_SETTINGS_KEY)
+        return "error", None
+    try:
+        validated = validate_runtime_settings_payload(parsed)
+    except AdminValidationError as exc:
+        logger.warning("app_settings[%s] 字段校验失败（%s），安全回退默认运行参数", RUNTIME_SETTINGS_KEY, exc)
+        return "error", None
+    return "ok", validated
+
+
+def _read_db_runtime_setting(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+    resolved = resolve_db_path(db_path)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            logger.warning(
+                "读取 app_settings[%s] 目标 SQLite 文件不可达，返回 error 状态",
+                RUNTIME_SETTINGS_KEY,
+            )
+            return "error", None, None
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == RUNTIME_SETTINGS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        status, parsed = _parse_runtime_settings_json(row["value_json"])
+        if status != "ok" or parsed is None:
+            return "error", None, None
+        updated_at = str(row["updated_at"]) if row["updated_at"] is not None else None
+        return "ok", parsed, updated_at
+    except SQLAlchemyError as exc:
+        logger.warning(
+            "读取 app_settings[%s] 发生数据库异常（含缺表/连接失败）: %s",
+            RUNTIME_SETTINGS_KEY,
+            type(exc).__name__,
+        )
+        return "error", None, None
+    except Exception as exc:
+        logger.warning(
+            "读取 app_settings[%s] 发生未知异常: %s",
+            RUNTIME_SETTINGS_KEY,
+            type(exc).__name__,
+        )
+        return "error", None, None
+
+
+def read_runtime_settings_state(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+    """
+    三态读取系统运行参数：
+    - ('ok', cfg): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
+    - ('error', None): DB 不可达、缺表、连接异常或 JSON/字段损坏。
+    """
+    status, db_cfg, updated_at = _read_db_runtime_setting(db_path=db_path)
+    if status == "error":
+        return "error", None
+    if status == "ok" and db_cfg is not None:
+        return (
+            "ok",
+            {
+                "median_window_days": int(db_cfg["median_window_days"]),
+                "rss_url": str(db_cfg["rss_url"]),
+                "display_timezone": str(db_cfg["display_timezone"]),
+                "session_ttl_hours": int(db_cfg["session_ttl_hours"]),
+                "source": "db",
+                "env_defaults": _get_env_runtime_defaults(),
+                "updated_at": updated_at,
+            },
+        )
+    return "not_found", _build_default_runtime_settings()
+
+
+def save_runtime_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    validated = validate_runtime_settings_payload(payload)
+    resolved = resolve_db_path(db_path)
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.updated_at).where(app_settings.c.key == RUNTIME_SETTINGS_KEY)
+            ).first()
+            prev_updated_at = str(row[0]) if row and row[0] is not None else None
+            now_iso = _next_monotonic_iso(prev_updated_at)
+
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RUNTIME_SETTINGS_KEY,
+                value_json=json.dumps(validated, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except AdminValidationError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存系统运行参数写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存系统运行参数失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存系统运行参数发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存系统运行参数失败，请检查数据库连接后重试") from None
+
+    api_cache.clear()
+    return {
+        "median_window_days": int(validated["median_window_days"]),
+        "rss_url": str(validated["rss_url"]),
+        "display_timezone": str(validated["display_timezone"]),
+        "session_ttl_hours": int(validated["session_ttl_hours"]),
+        "source": "db",
+        "env_defaults": _get_env_runtime_defaults(),
+        "updated_at": now_iso,
+    }
+
+
+def reset_runtime_settings(db_path: Path | None = None) -> dict[str, Any]:
+    resolved = resolve_db_path(db_path)
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            conn.execute(delete(app_settings).where(app_settings.c.key == RUNTIME_SETTINGS_KEY))
+    except SQLAlchemyError as exc:
+        logger.warning("重置系统运行参数写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("重置系统运行参数失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("重置系统运行参数发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("重置系统运行参数失败，请检查数据库连接后重试") from None
+
+    api_cache.clear()
+    return _build_default_runtime_settings()
+
+
+def _resolve_tz_from_name(tz_name: str | None) -> tzinfo:
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError, OSError):
+            logger.warning("热配置时区 %r 不可用，回退默认展示时区", tz_name)
+    return get_display_timezone()
+
+
+def _build_effective_runtime_bundle(db_cfg: dict[str, Any] | None) -> dict[str, Any]:
+    if db_cfg is not None:
+        tz_obj = _resolve_tz_from_name(str(db_cfg["display_timezone"]))
+        return {
+            "median_window_days": int(db_cfg["median_window_days"]),
+            "rss_url": str(db_cfg["rss_url"]),
+            "display_timezone": get_display_timezone_name(tz_obj),
+            "display_tz": tz_obj,
+            "session_ttl_hours": int(db_cfg["session_ttl_hours"]),
+            "source": "db",
+        }
+    tz_obj = get_display_timezone()
+    return {
+        "median_window_days": get_median_window_days(),
+        "rss_url": get_rss_url() or DEFAULT_RSS_URL,
+        "display_timezone": get_display_timezone_name(tz_obj),
+        "display_tz": tz_obj,
+        "session_ttl_hours": get_session_ttl_hours(),
+        "source": "env" if _has_env_runtime_override() else "default",
+    }
+
+
+def get_effective_runtime_settings(db_path: Path | None = None) -> dict[str, Any]:
+    """一次查库读取生效的 4 项运行参数及已构造的 display_tz 对象（异常/无记录安全回退 config.py）。"""
+    state, cfg = read_runtime_settings_state(db_path=db_path)
+    if state == "ok" and cfg is not None:
+        return _build_effective_runtime_bundle(cfg)
+    return _build_effective_runtime_bundle(None)
+
+
+def get_effective_runtime_settings_from_conn(conn: Connection) -> dict[str, Any]:
+    """
+    在已有数据库连接上直接读取生效的 4 项运行参数（免新建连接且精准命中独立测试库）：
+    - 若 conn 已失效则直接抛出 OperationalError，不吞断连异常；
+    - 若当前处于事务中（conn.in_transaction()），通过 begin_nested() Savepoint 隔离查询，
+      避免 PostgreSQL 在 app_settings 缺表等 SQL 错误时把整个外层事务标记为 aborted。
+    """
+    if getattr(conn, "invalidated", False):
+        raise OperationalError("SELECT app_settings", {}, RuntimeError("database connection invalidated"))
+    try:
+        stmt = select(app_settings.c.value_json).where(app_settings.c.key == RUNTIME_SETTINGS_KEY)
+        if conn.in_transaction():
+            with conn.begin_nested():
+                row = conn.execute(stmt).mappings().first()
+        else:
+            row = conn.execute(stmt).mappings().first()
+        if row:
+            status, parsed = _parse_runtime_settings_json(row["value_json"])
+            if status == "ok" and parsed is not None:
+                return _build_effective_runtime_bundle(parsed)
+    except SQLAlchemyError as exc:
+        if getattr(conn, "invalidated", False) or getattr(exc, "connection_invalidated", False):
+            raise
+        if _is_missing_table_error(exc):
+            logger.warning("从连接读取 app_settings[%s] 缺表，已回滚 Savepoint 并回退默认配置", RUNTIME_SETTINGS_KEY)
+        else:
+            logger.warning(
+                "从连接读取 app_settings[%s] 异常，回退默认配置: %s",
+                RUNTIME_SETTINGS_KEY,
+                type(exc).__name__,
+            )
+    except Exception as exc:
+        if getattr(conn, "invalidated", False):
+            raise
+        logger.warning(
+            "从连接读取 app_settings[%s] 未知异常，回退默认配置: %s",
+            RUNTIME_SETTINGS_KEY,
+            type(exc).__name__,
+        )
+    return _build_effective_runtime_bundle(None)
+
+
+def get_effective_median_window_days(db_path: Path | None = None) -> int:
+    return int(get_effective_runtime_settings(db_path=db_path)["median_window_days"])
+
+
+def get_effective_rss_url(db_path: Path | None = None) -> str:
+    return str(get_effective_runtime_settings(db_path=db_path)["rss_url"])
+
+
+def get_effective_display_timezone(db_path: Path | None = None) -> tzinfo:
+    return get_effective_runtime_settings(db_path=db_path)["display_tz"]
+
+
+def get_effective_display_timezone_name(tz: tzinfo | None = None, db_path: Path | None = None) -> str:
+    if tz is not None:
+        return get_display_timezone_name(tz)
+    return str(get_effective_runtime_settings(db_path=db_path)["display_timezone"])
+
+
+def get_effective_session_ttl_hours(db_path: Path | None = None) -> int:
+    return int(get_effective_runtime_settings(db_path=db_path)["session_ttl_hours"])

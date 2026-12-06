@@ -14,12 +14,12 @@ from typing import Any
 from fastapi import Request
 from sqlalchemy import and_, delete, select, update
 
+from app.admin_store import get_effective_session_ttl_hours
 from app.config import (
     get_admin_bootstrap_password,
     get_admin_bootstrap_username,
     get_admin_token,
     get_session_cookie_secure_mode,
-    get_session_ttl_hours,
     is_admin_auto_bootstrap_enabled,
     is_public_mode,
     is_rate_limit_enabled,
@@ -450,7 +450,7 @@ def create_initial_admin_with_session(
     pwd_hash = hash_password(clean_pass)
     now = _utc_now()
     now_iso = _format_utc_iso(now)
-    effective_ttl = ttl_hours if ttl_hours is not None else get_session_ttl_hours()
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours(db_path=db_path)
 
     with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_AUTH) as conn:
         existing = conn.execute(
@@ -593,7 +593,7 @@ def authenticate_and_create_admin_session(
     if not (user_ok and pwd_ok):
         return None
 
-    effective_ttl = ttl_hours if ttl_hours is not None else get_session_ttl_hours()
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours(db_path=db_path)
     now = _utc_now()
 
     with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_AUTH) as conn:
@@ -654,7 +654,7 @@ def create_admin_session(
     db_path: Path | None = None,
 ) -> tuple[str, str]:
     """生成随机 session token，仅存 SHA-256 摘要，惰性清理过期会话，返回 (raw_token, expires_at)。"""
-    effective_ttl = ttl_hours if ttl_hours is not None else get_session_ttl_hours()
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours(db_path=db_path)
     now = _utc_now()
     with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_AUTH) as conn:
         return _insert_session_in_conn(conn, username, effective_ttl, now)
@@ -793,7 +793,7 @@ def change_admin_password(
         raise AdminAuthValidationError("新密码不能与初始密码相同，请设置新的密码")
 
     new_hash = hash_password(clean_new_pass)
-    effective_ttl = ttl_hours if ttl_hours is not None else get_session_ttl_hours()
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours(db_path=db_path)
 
     with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_AUTH) as conn:
         now = _utc_now()
@@ -873,7 +873,7 @@ def reset_admin_password(
     new_hash = hash_password(clean_new_pass)
     now = _utc_now()
     now_iso = _format_utc_iso(now)
-    effective_ttl = ttl_hours if ttl_hours is not None else get_session_ttl_hours()
+    effective_ttl = ttl_hours if ttl_hours is not None else get_effective_session_ttl_hours(db_path=db_path)
     must_change_int = 1 if must_change_password else 0
 
     with get_write_conn(db_path=db_path, lock_id=ADVISORY_LOCK_AUTH) as conn:

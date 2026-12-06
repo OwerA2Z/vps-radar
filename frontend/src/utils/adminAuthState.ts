@@ -304,3 +304,12 @@ export function getEffectiveRssSyncOp(
   }
   return state.activeOp;
 }
+
+/** 通用后台设置异步操作状态机别名（与 RssSyncOpState 共用同一代次/序号隔离语义）。 */
+export type AdminSettingsOpKind = RssSyncOpKind;
+export type AdminSettingsOpState = RssSyncOpState;
+export const createIdleAdminSettingsOpState = createIdleRssSyncOpState;
+export const beginAdminSettingsOp = beginRssSyncOp;
+export const isAdminSettingsOpCurrent = isRssSyncOpCurrent;
+export const finishAdminSettingsOp = finishRssSyncOp;
+export const getEffectiveAdminSettingsOp = getEffectiveRssSyncOp;

@@ -5,6 +5,8 @@ import type {
   AdminFxSettingsResponse,
   AdminNonVpsKeywordsResponse,
   AdminOpsStatusResponse,
+  AdminRuntimeSettingsResponse,
+  AdminRuntimeSettingsUpdatePayload,
   AdminVendorConfig,
   AdminVendorCreatePayload,
   AdminVendorUpdatePayload,
@@ -938,8 +940,34 @@ export const api = {
     });
   },
 
+  toggleAdminRssSyncEnabled(enabled: boolean): Promise<RssSyncSettingsResponse> {
+    return requestJson("/api/admin/settings/rss-sync/enabled", {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
   resetAdminRssSyncSettings(): Promise<RssSyncSettingsResponse> {
     return requestJson("/api/admin/settings/rss-sync", {
+      method: "DELETE",
+    });
+  },
+
+  getAdminRuntimeSettings(signal?: AbortSignal): Promise<AdminRuntimeSettingsResponse> {
+    return requestJson("/api/admin/settings/runtime", { signal });
+  },
+
+  updateAdminRuntimeSettings(
+    payload: AdminRuntimeSettingsUpdatePayload
+  ): Promise<AdminRuntimeSettingsResponse> {
+    return requestJson("/api/admin/settings/runtime", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetAdminRuntimeSettings(): Promise<AdminRuntimeSettingsResponse> {
+    return requestJson("/api/admin/settings/runtime", {
       method: "DELETE",
     });
   },

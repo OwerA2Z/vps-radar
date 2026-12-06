@@ -20,12 +20,13 @@ from app.admin_store import (
     AdminValidationError,
     NotifyOutboundError,
     VALID_NOTIFY_CHANNELS,
+    get_effective_display_timezone,
     get_effective_notify_config,
     merge_notify_channel_config,
     resolve_and_verify_notify_host,
     validate_notify_url,
 )
-from app.config import get_display_timezone, get_notify_allow_private_urls
+from app.config import get_notify_allow_private_urls
 from app.db import (
     ADVISORY_LOCK_ANALYTICS_REAL,
     ADVISORY_LOCK_NOTIFY,
@@ -131,7 +132,11 @@ def _parse_hhmm_minutes(hhmm: str) -> int | None:
     return None
 
 
-def is_in_quiet_hours(rules: dict[str, Any], now_dt: datetime | None = None) -> bool:
+def is_in_quiet_hours(
+    rules: dict[str, Any],
+    now_dt: datetime | None = None,
+    db_path: Path | None = None,
+) -> bool:
     if not rules.get("quiet_hours_enabled"):
         return False
     start_min = _parse_hhmm_minutes(str(rules.get("quiet_hours_start") or "23:00"))
@@ -139,7 +144,7 @@ def is_in_quiet_hours(rules: dict[str, Any], now_dt: datetime | None = None) -> 
     if start_min is None or end_min is None or start_min == end_min:
         return False
 
-    tz = get_display_timezone()
+    tz = get_effective_display_timezone(db_path=db_path)
     local_dt = _now_utc(now_dt).astimezone(tz)
     cur_min = local_dt.hour * 60 + local_dt.minute
 
@@ -1619,7 +1624,7 @@ def dispatch_notifications(
 
         ref_dt = _now_utc(now_dt)
         rules = cfg.get("rules") or {}
-        if is_in_quiet_hours(rules, now_dt=ref_dt):
+        if is_in_quiet_hours(rules, now_dt=ref_dt, db_path=db_path):
             return {"skipped": True, "reason": "quiet_hours", "sent": 0, "failed": 0, "deduped": 0}
 
         allowed_types = {
@@ -1826,7 +1831,7 @@ def retry_due_notifications(
 
         ref_dt = _now_utc(now_dt)
         rules = cfg.get("rules") or {}
-        if is_in_quiet_hours(rules, now_dt=ref_dt):
+        if is_in_quiet_hours(rules, now_dt=ref_dt, db_path=db_path):
             return {"skipped": True, "reason": "quiet_hours", "retried": 0, "sent": 0, "failed": 0}
 
         max_per_round = max(1, min(50, int(rules.get("max_per_round", 10))))
@@ -2058,7 +2063,7 @@ def push_market_digest(
 
     ref_dt = _now_utc(now_dt)
     rules = cfg.get("rules") or {}
-    if respect_quiet_hours and is_in_quiet_hours(rules, now_dt=ref_dt):
+    if respect_quiet_hours and is_in_quiet_hours(rules, now_dt=ref_dt, db_path=db_path):
         return {
             "ok": False,
             "skipped": True,

@@ -1838,12 +1838,150 @@ table.data-table tbody tr:hover {
   min-width: 0;
 }
 
-/* ==================== Admin Subnav & Notify Panel ==================== */
+/* ==================== Admin Status Strip & Subnav & Notify Panel ==================== */
+.admin-status-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.admin-status-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.12s ease;
+  min-width: 0;
+}
+
+.admin-status-card-btn {
+  appearance: none;
+  width: 100%;
+}
+
+.admin-status-card-split {
+  cursor: default;
+}
+
+.admin-status-card-trigger {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.admin-status-card-body-trigger {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.admin-status-card-trigger:focus-visible,
+.admin-status-card-body-trigger:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.admin-status-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-2);
+}
+
+.admin-status-card.active {
+  border-color: var(--accent-cyan);
+  background: var(--bg-surface-2);
+}
+
+.admin-status-card:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+.admin-status-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.admin-status-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.admin-status-card-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.admin-status-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.status-text-ok {
+  color: var(--status-ok-text);
+}
+
+.status-text-warn {
+  color: var(--status-warn-text);
+}
+
+.status-text-danger {
+  color: var(--status-danger-text);
+}
+
 .admin-subnav {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   flex-wrap: wrap;
+}
+
+.admin-subnav-tabs {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.admin-stack-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .notify-admin-wrap {
@@ -1949,6 +2087,18 @@ table.data-table tbody tr:hover {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
+}
+
+@media (max-width: 1100px) {
+  .admin-status-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .admin-status-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 1024px) {

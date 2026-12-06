@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import inspect
+import io
 import logging
 import re
+import threading
 import time
+import zlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
@@ -16,16 +21,20 @@ from sqlalchemy.engine import Connection
 
 from app.admin_store import (
     AdminValidationError,
+    RUNTIME_RSS_URL_MAX_LEN,
     active_db_path,
     get_effective_ai_config,
+    get_effective_rss_url,
     get_vendor_catalog_revision_from_conn,
     is_op_owner,
     pinned_vendor_catalog,
     read_vendor_catalog_with_revision_from_conn,
+    resolve_and_verify_notify_host,
+    validate_notify_url,
 )
 from app.analyzer import _is_within_window, classify_trade_sku, recompute_analytics
 from app.cache import api_cache
-from app.config import get_rss_url
+from app.config import get_notify_allow_private_urls, get_rss_use_system_proxy
 from app.db import (
     ADVISORY_LOCK_ADMIN,
     alerts,
@@ -51,6 +60,13 @@ logger = logging.getLogger(__name__)
 POST_ID_RE = re.compile(r"/post-(\d+)(?:-\d+)?")
 # 瞬时网络超时或 5xx 响应的重试退避间隔（最多重试 2 次）
 _RSS_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.0)
+_RSS_MAX_REDIRECTS = 3
+_RSS_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+RSS_FETCH_TOTAL_TIMEOUT_SECONDS = 30.0
+RSS_FETCH_STEP_TIMEOUT_SECONDS = 20.0
+RSS_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+RSS_MAX_PINNED_IP_ATTEMPTS = 2
+_RSS_IO_SEMAPHORE = threading.BoundedSemaphore(8)
 VALID_FEED_VERSION_PREFIXES = ("rss", "atom", "rdf")
 
 
@@ -356,42 +372,544 @@ def _upsert_trade_record(conn: Connection, record: dict[str, Any]) -> None:
     conn.execute(tr_stmt)
 
 
+@dataclass
+class _BoundedRssResponse:
+    """流式有界读取后的轻量 RSS 响应对象（兼容 status_code / headers / content / text / raise_for_status）。"""
+
+    status_code: int
+    headers: httpx.Headers
+    content: bytes
+    request: httpx.Request | None = None
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            req = self.request or httpx.Request("GET", "https://rss.invalid/")
+            resp = httpx.Response(self.status_code, headers=self.headers, content=self.content, request=req)
+            resp.raise_for_status()
+
+
+def _format_rss_host_header(hostname: str, explicit_port: int | None) -> str:
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    if explicit_port is None:
+        return host_fmt
+    return f"{host_fmt}:{explicit_port}"
+
+
+def _encode_rss_sni_hostname(hostname: str) -> str:
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return hostname
+
+
+def _run_rss_with_deadline(
+    fn: Callable[[threading.Event], Any],
+    *,
+    deadline: float,
+    timeout_message: str,
+    on_timeout: Callable[[], None] | None = None,
+) -> Any:
+    """
+    在有界守护线程中执行可能阻塞的 RSS DNS 解析或 HTTP 流读步骤：
+    - 受共享硬 deadline 约束；
+    - 一旦总截止到达，立即设置 aborted、执行 on_timeout 强制关闭底层响应/客户端连接，
+      并准时抛出 httpx.ReadTimeout，绝不无限阻塞等待。
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise httpx.ReadTimeout(timeout_message)
+
+    if not _RSS_IO_SEMAPHORE.acquire(timeout=remaining):
+        raise httpx.ReadTimeout(timeout_message)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _RSS_IO_SEMAPHORE.release()
+        raise httpx.ReadTimeout(timeout_message)
+
+    done = threading.Event()
+    aborted = threading.Event()
+    result_box: list[Any] = []
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            result_box.append(fn(aborted))
+        except BaseException as exc:  # noqa: BLE001
+            exc_box.append(exc)
+        finally:
+            done.set()
+            _RSS_IO_SEMAPHORE.release()
+
+    th = threading.Thread(target=_worker, name="rss-io-guard", daemon=True)
+    th.start()
+
+    finished = done.wait(timeout=max(0.0, deadline - time.monotonic()))
+    if not finished:
+        aborted.set()
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                pass
+        raise httpx.ReadTimeout(timeout_message)
+
+    if exc_box:
+        raise exc_box[0]
+    return result_box[0] if result_box else None
+
+
+def _validate_and_verify_rss_target(
+    raw_url: str,
+    *,
+    deadline: float | None = None,
+    resolve_dns: bool = True,
+) -> tuple[str, str, str, int | None, str, str, list[str]]:
+    """
+    对 RSS 出站目标执行 SSRF 校验与可选 DNS 解析复验，返回：
+    (normalized_url, scheme, hostname, explicit_port, path_part, query_part, verified_ips)
+    - 始终执行 validate_notify_url（拦截非法 scheme、嵌入凭据与字面私网/环回/保留/链路本地 IP）；
+    - 当 resolve_dns=True（严格直连模式）时，执行受硬总截止约束的 DNS 解析校验并返回 verified_ips；
+    - 当 resolve_dns=False（本地系统代理转发模式）时，跳过本地 DNS 校验（兼容 Clash/Surge TUN Fake-IP），
+      交由系统代理完成域名解析与转发。
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise AdminValidationError("rss_url 不能为空")
+    allow_private = get_notify_allow_private_urls()
+    validate_notify_url(
+        cleaned,
+        allow_private=allow_private,
+        allow_query=True,
+        verify_dns=False,
+        field_name="rss_url",
+        max_len=RUNTIME_RSS_URL_MAX_LEN,
+    )
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").strip()
+    explicit_port = parsed.port
+    effective_port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
+    if not resolve_dns:
+        verified_ips: list[str] = []
+    elif deadline is not None:
+        verified_ips = _run_rss_with_deadline(
+            lambda _aborted: resolve_and_verify_notify_host(
+                hostname,
+                effective_port,
+                allow_private=allow_private,
+            ),
+            deadline=deadline,
+            timeout_message="RSS DNS 解析超过总耗时上限",
+        )
+    else:
+        verified_ips = resolve_and_verify_notify_host(
+            hostname,
+            effective_port,
+            allow_private=allow_private,
+        )
+    path_part = parsed.path or "/"
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    normalized_url = f"{scheme}://{parsed.netloc}{parsed.path}{query_part}"
+    return (
+        normalized_url,
+        scheme,
+        hostname,
+        explicit_port,
+        path_part,
+        query_part,
+        verified_ips,
+    )
+
+
+def _url_origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _iter_raw_chunks(resp: httpx.Response):
+    """兼容真实流式响应（resp.iter_raw）与 MockTransport 预载内存响应（_content）。"""
+    if resp.is_stream_consumed and hasattr(resp, "_content"):
+        raw = getattr(resp, "_content", b"")
+        if raw:
+            yield raw
+        return
+    yield from resp.iter_raw()
+
+
+def _parse_content_encodings(raw_header: str | None) -> list[str]:
+    return [tok.strip().lower() for tok in (raw_header or "").split(",") if tok.strip()]
+
+
+def _read_bounded_rss_body(
+    resp: httpx.Response,
+    *,
+    max_bytes: int,
+    deadline: float,
+    aborted: threading.Event | None = None,
+) -> bytes:
+    """
+    流式读取最终 RSS 响应体，严格执行：
+    - 编码白名单：仅允许无编码 / identity / 单一 gzip / x-gzip / deflate，
+      拒绝多重组合编码（如 gzip, gzip）与未知编码（如 br / zstd），绝不回退调用 resp.iter_bytes()；
+    - 全链路剩余总耗时预算（deadline）与外部 aborted 信号；
+    - 原始传输字节数 <= max_bytes（含 Content-Length 预检与分块累计）；
+    - 解压后字节数 <= max_bytes（对单一 gzip/deflate 执行有界单步解压，免疫压缩炸弹）。
+    """
+    if (aborted is not None and aborted.is_set()) or time.monotonic() > deadline:
+        raise httpx.ReadTimeout("RSS 请求超过总耗时上限", request=resp.request)
+
+    raw_encoding_header = (resp.headers.get("content-encoding") or "").strip()
+    encodings = _parse_content_encodings(raw_encoding_header)
+    if encodings and encodings not in (["identity"], ["gzip"], ["x-gzip"], ["deflate"]):
+        raise ValueError(f"不支持的 RSS 响应编码: {raw_encoding_header}")
+
+    cl_raw = (resp.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise ValueError(f"RSS 响应体超过大小限制 ({max_bytes} 字节)")
+        except ValueError as exc:
+            if "超过大小限制" in str(exc):
+                raise
+
+    if not encodings or encodings == ["identity"]:
+        raw_chunks: list[bytes] = []
+        raw_total = 0
+        for chunk in _iter_raw_chunks(resp):
+            if (aborted is not None and aborted.is_set()) or time.monotonic() > deadline:
+                raise httpx.ReadTimeout("RSS 响应读取超过总耗时上限", request=resp.request)
+            if not chunk:
+                continue
+            raw_total += len(chunk)
+            if raw_total > max_bytes:
+                raise ValueError(f"RSS 响应体超过大小限制 ({max_bytes} 字节)")
+            raw_chunks.append(chunk)
+        return b"".join(raw_chunks)
+
+    encoding = encodings[0]
+    wbits = 16 + zlib.MAX_WBITS if encoding in {"gzip", "x-gzip"} else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    raw_total = 0
+    decoded_total = 0
+    out_chunks: list[bytes] = []
+    raw_deflate_fallback = encoding == "deflate"
+
+    for chunk in _iter_raw_chunks(resp):
+        if (aborted is not None and aborted.is_set()) or time.monotonic() > deadline:
+            raise httpx.ReadTimeout("RSS 响应读取超过总耗时上限", request=resp.request)
+        if not chunk:
+            continue
+        raw_total += len(chunk)
+        if raw_total > max_bytes:
+            raise ValueError(f"RSS 响应体原始大小超过限制 ({max_bytes} 字节)")
+        remaining = max_bytes - decoded_total
+        try:
+            piece = decompressor.decompress(chunk, remaining + 1)
+        except zlib.error:
+            if raw_deflate_fallback and decoded_total == 0:
+                # 兼容部分服务器返回裸 deflate 流（无 zlib 头）
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                raw_deflate_fallback = False
+                piece = decompressor.decompress(chunk, remaining + 1)
+            else:
+                raise
+        raw_deflate_fallback = False
+        decoded_total += len(piece)
+        if decoded_total > max_bytes or decompressor.unconsumed_tail:
+            raise ValueError(f"RSS 响应体解压后超过大小限制 ({max_bytes} 字节)")
+        if piece:
+            out_chunks.append(piece)
+
+    if (aborted is not None and aborted.is_set()) or time.monotonic() > deadline:
+        raise httpx.ReadTimeout("RSS 响应读取超过总耗时上限", request=resp.request)
+    remaining = max_bytes - decoded_total
+    tail = decompressor.flush(remaining + 1)
+    decoded_total += len(tail)
+    if decoded_total > max_bytes:
+        raise ValueError(f"RSS 响应体解压后超过大小限制 ({max_bytes} 字节)")
+    if tail:
+        out_chunks.append(tail)
+    return b"".join(out_chunks)
+
+
 def _fetch_rss_response(
     target_url: str,
     headers: dict[str, str],
-) -> httpx.Response:
-    """发起 RSS HTTP 请求，对瞬时网络错误或 5xx 增加最多 2 次短退避重试。"""
+) -> _BoundedRssResponse:
+    """
+    发起受控安全 RSS HTTP GET：
+    - 每跳（含初始请求与最多 3 跳重定向）均执行 URL + 受硬总截止约束的 DNS SSRF 校验，
+      直接向已验 IP 拨号，保留原始 Host 头与 HTTPS TLS sni_hostname（彻底消除 DNS 重绑定 TOCTOU）；
+    - 显式设置 trust_env=False、follow_redirects=False、verify=True、Accept-Encoding: gzip, deflate，
+      不跨请求复用 Cookie；
+    - 全链路受硬总截止 RSS_FETCH_TOTAL_TIMEOUT_SECONDS 约束（覆盖 DNS、建连、读头、读流与重试退避），
+      超时即刻中断并关闭底层响应/客户端连接；
+    - 流式读取严格遵循编码白名单（绝不回退 iter_bytes），重定向、无 Location 的 3xx 与待重试 5xx 仅读响应头立即关闭流；
+    - 对瞬时网络错误或 5xx 保留最多 2 次短退避重试。
+    """
     max_attempts = 1 + len(_RSS_RETRY_DELAYS)
-    with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-        for attempt in range(max_attempts):
-            try:
-                resp = client.get(target_url, headers=headers)
-                if resp.status_code >= 500 and attempt < len(_RSS_RETRY_DELAYS):
-                    delay = _RSS_RETRY_DELAYS[attempt]
-                    logger.warning(
-                        "RSS 响应 %s，将在 %.1fs 后重试 (%s/%s)",
-                        resp.status_code,
-                        delay,
-                        attempt + 1,
-                        len(_RSS_RETRY_DELAYS),
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
+    deadline = time.monotonic() + float(RSS_FETCH_TOTAL_TIMEOUT_SECONDS)
+    use_system_proxy = get_rss_use_system_proxy()
+
+    for attempt in range(max_attempts):
+        if time.monotonic() > deadline:
+            raise httpx.ReadTimeout("RSS 请求超过总耗时上限")
+        try:
+            current_url = target_url
+            current_headers = dict(headers)
+            if not any(k.lower() == "accept-encoding" for k in current_headers):
+                current_headers["Accept-Encoding"] = "gzip, deflate"
+
+            final_resp: _BoundedRssResponse | None = None
+            should_retry_5xx = False
+            retry_status_code = 0
+
+            for hop in range(_RSS_MAX_REDIRECTS + 1):
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("RSS 请求超过总耗时上限")
+
+                (
+                    normalized_url,
+                    scheme,
+                    hostname,
+                    explicit_port,
+                    path_part,
+                    query_part,
+                    verified_ips,
+                ) = _validate_and_verify_rss_target(
+                    current_url,
+                    deadline=deadline,
+                    resolve_dns=not use_system_proxy,
+                )
+                current_url = normalized_url
+
+                if use_system_proxy:
+                    proxy_headers = {k: v for k, v in current_headers.items() if k.lower() != "host"}
+                    dial_targets: list[tuple[str, dict[str, str], dict[str, Any]]] = [
+                        (current_url, proxy_headers, {})
+                    ]
+                    client_trust_env = True
+                else:
+                    port_part = f":{explicit_port}" if explicit_port is not None else ""
+                    host_header = _format_rss_host_header(hostname, explicit_port)
+                    req_headers: dict[str, str] = {"Host": host_header}
+                    for k, v in current_headers.items():
+                        if k.lower() != "host":
+                            req_headers[k] = v
+
+                    extensions: dict[str, Any] = {}
+                    if scheme == "https":
+                        extensions["sni_hostname"] = _encode_rss_sni_hostname(hostname)
+
+                    dial_targets = []
+                    for target_ip in verified_ips[:RSS_MAX_PINNED_IP_ATTEMPTS]:
+                        ip_host = f"[{target_ip}]" if ":" in target_ip else target_ip
+                        pinned_url = f"{scheme}://{ip_host}{port_part}{path_part}{query_part}"
+                        dial_targets.append((pinned_url, req_headers, extensions))
+                    client_trust_env = False
+
+                hop_redirect_next: str | None = None
+                last_connect_exc: Exception | None = None
+
+                for idx, (dial_url, dial_headers, dial_extensions) in enumerate(dial_targets):
+                    remaining_sec = deadline - time.monotonic()
+                    if remaining_sec <= 0:
+                        raise httpx.ReadTimeout("RSS 请求超过总耗时上限")
+                    step_timeout = min(float(RSS_FETCH_STEP_TIMEOUT_SECONDS), remaining_sec)
+
+                    active_client: list[httpx.Client] = []
+                    active_resp: list[httpx.Response] = []
+                    close_lock = threading.Lock()
+
+                    def _cleanup_on_timeout() -> None:
+                        with close_lock:
+                            resp_ref = active_resp[0] if active_resp else None
+                            client_ref = active_client[0] if active_client else None
+                        if resp_ref is not None:
+                            try:
+                                resp_ref.close()
+                            except Exception:
+                                pass
+                        if client_ref is not None:
+                            try:
+                                client_ref.close()
+                            except Exception:
+                                pass
+
+                    def _do_ip_hop(
+                        aborted: threading.Event,
+                    ) -> tuple[str, Any]:
+                        client = httpx.Client(
+                            timeout=httpx.Timeout(
+                                step_timeout,
+                                connect=step_timeout,
+                                read=step_timeout,
+                                write=step_timeout,
+                                pool=step_timeout,
+                            ),
+                            follow_redirects=False,
+                            trust_env=client_trust_env,
+                            verify=True,
+                        )
+                        with close_lock:
+                            active_client.append(client)
+                        try:
+                            with client.stream(
+                                "GET",
+                                dial_url,
+                                headers=dial_headers,
+                                extensions=dial_extensions,
+                            ) as resp:
+                                with close_lock:
+                                    active_resp.append(resp)
+                                if aborted.is_set() or time.monotonic() > deadline:
+                                    raise httpx.ReadTimeout(
+                                        "RSS 响应超过总耗时上限", request=resp.request
+                                    )
+
+                                status_code = int(resp.status_code)
+                                resp_headers = httpx.Headers(resp.headers)
+
+                                # 1. 重定向：仅读响应头立即退出并关闭流，绝不消费响应体
+                                if status_code in _RSS_REDIRECT_STATUSES:
+                                    location = (resp_headers.get("location") or "").strip()
+                                    if location:
+                                        if hop >= _RSS_MAX_REDIRECTS:
+                                            raise RuntimeError(
+                                                f"RSS 重定向次数超过上限 ({_RSS_MAX_REDIRECTS})"
+                                            )
+                                        return ("redirect", urljoin(current_url, location))
+                                    # 无 Location 的 3xx：拒绝进入解析，仅读头立即关闭流
+                                    return (
+                                        "final",
+                                        _BoundedRssResponse(
+                                            status_code=status_code,
+                                            headers=resp_headers,
+                                            content=b"",
+                                            request=resp.request,
+                                        ),
+                                    )
+
+                                # 2. 待重试 5xx：仅读响应头立即退出并关闭流，绝不消费响应体
+                                if status_code >= 500 and attempt < len(_RSS_RETRY_DELAYS):
+                                    return ("retry_5xx", status_code)
+
+                                # 3. 304 Not Modified 或非 2xx 响应：不读取正文直接关闭流
+                                if status_code == 304 or not (200 <= status_code < 300):
+                                    return (
+                                        "final",
+                                        _BoundedRssResponse(
+                                            status_code=status_code,
+                                            headers=resp_headers,
+                                            content=b"",
+                                            request=resp.request,
+                                        ),
+                                    )
+
+                                # 4. 最终 2xx 响应：严格编码白名单 + 流式有界读取
+                                body_bytes = _read_bounded_rss_body(
+                                    resp,
+                                    max_bytes=int(RSS_MAX_RESPONSE_BYTES),
+                                    deadline=deadline,
+                                    aborted=aborted,
+                                )
+                                return (
+                                    "final",
+                                    _BoundedRssResponse(
+                                        status_code=status_code,
+                                        headers=resp_headers,
+                                        content=body_bytes,
+                                        request=resp.request,
+                                    ),
+                                )
+                        finally:
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+
+                    try:
+                        outcome_kind, outcome_val = _run_rss_with_deadline(
+                            _do_ip_hop,
+                            deadline=deadline,
+                            timeout_message="RSS 请求超过总耗时上限",
+                            on_timeout=_cleanup_on_timeout,
+                        )
+                        if outcome_kind == "redirect":
+                            hop_redirect_next = str(outcome_val)
+                        elif outcome_kind == "retry_5xx":
+                            should_retry_5xx = True
+                            retry_status_code = int(outcome_val)
+                        else:
+                            final_resp = outcome_val
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        last_connect_exc = exc
+                        if idx + 1 < len(dial_targets) and time.monotonic() < deadline:
+                            continue
+                        raise
+                else:
+                    if last_connect_exc is not None:
+                        raise last_connect_exc
+
+                if should_retry_5xx or final_resp is not None:
+                    break
+
+                if hop_redirect_next is not None:
+                    if _url_origin_tuple(hop_redirect_next) != _url_origin_tuple(current_url):
+                        current_headers = {
+                            k: v
+                            for k, v in current_headers.items()
+                            if k.lower() not in {"if-none-match", "if-modified-since", "authorization", "cookie"}
+                        }
+                    current_url = hop_redirect_next
                     continue
-                return resp
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                if attempt >= len(_RSS_RETRY_DELAYS):
-                    raise
+
+                break
+
+            if should_retry_5xx:
                 delay = _RSS_RETRY_DELAYS[attempt]
                 logger.warning(
-                    "RSS 请求网络异常 (%s)，将在 %.1fs 后重试 (%s/%s)",
-                    exc,
+                    "RSS 响应 %s，将在 %.1fs 后重试 (%s/%s)",
+                    retry_status_code,
                     delay,
                     attempt + 1,
                     len(_RSS_RETRY_DELAYS),
                 )
                 if delay > 0:
-                    time.sleep(delay)
+                    remaining_sec = deadline - time.monotonic()
+                    if remaining_sec <= 0:
+                        raise httpx.ReadTimeout("RSS 请求超过总耗时上限")
+                    time.sleep(min(delay, remaining_sec))
+                continue
+
+            if final_resp is not None:
+                return final_resp
+            raise RuntimeError("RSS 请求未返回有效响应")
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if attempt >= len(_RSS_RETRY_DELAYS) or time.monotonic() >= deadline:
+                raise
+            delay = _RSS_RETRY_DELAYS[attempt]
+            logger.warning(
+                "RSS 请求网络异常 (%s)，将在 %.1fs 后重试 (%s/%s)",
+                exc,
+                delay,
+                attempt + 1,
+                len(_RSS_RETRY_DELAYS),
+            )
+            if delay > 0:
+                remaining_sec = deadline - time.monotonic()
+                if remaining_sec <= 0:
+                    raise
+                time.sleep(min(delay, remaining_sec))
     raise RuntimeError("RSS 请求重试耗尽")
 
 
@@ -958,7 +1476,7 @@ def sync_rss_once(
     - 仅在写事务提交完成后清理 api_cache；
     - 异常分支写 sync_meta 时独立兜底且遵循水位保护，绝不二次抛异常杀死调度器。
     """
-    target_url = rss_url or get_rss_url()
+    target_url = rss_url or get_effective_rss_url(db_path=db_path)
     fetch_started_at = _now_iso()
     headers = {
         "User-Agent": "NodeSeek-Radar-MVP/0.2 (+https://rss.nodeseek.com/)",
@@ -1094,7 +1612,10 @@ def sync_rss_once(
             }
 
         resp.raise_for_status()
-        feed = feedparser.parse(resp.text)
+        if not (200 <= int(resp.status_code) < 300):
+            raise ValueError(f"RSS 返回非预期 HTTP 状态码: {resp.status_code}")
+        raw_content = resp.content if isinstance(resp.content, (bytes, bytearray)) else b""
+        feed = feedparser.parse(io.BytesIO(bytes(raw_content)))
         if not _is_valid_rss_feed(feed):
             raise ValueError("RSS 响应内容无效或解析失败（非有效 RSS/Atom/RDF 格式）")
 

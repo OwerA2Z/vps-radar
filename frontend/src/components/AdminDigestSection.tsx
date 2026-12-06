@@ -18,6 +18,7 @@ import type {
 interface AdminDigestSectionProps {
   onNotify: (msg: string, isError?: boolean) => void;
   onDataChanged: () => void;
+  onSettingsChange?: (cfg: DigestSettingsResponse | null) => void;
 }
 
 const WEEKDAY_OPTIONS = [
@@ -43,6 +44,7 @@ const DEFAULT_FORM: DigestSettingsUpdatePayload = {
 export const AdminDigestSection: React.FC<AdminDigestSectionProps> = ({
   onNotify,
   onDataChanged,
+  onSettingsChange,
 }) => {
   const [settings, setSettings] = useState<DigestSettingsResponse | null>(null);
   const [form, setForm] = useState<DigestSettingsUpdatePayload>(DEFAULT_FORM);
@@ -71,6 +73,7 @@ export const AdminDigestSection: React.FC<AdminDigestSectionProps> = ({
         // 丢弃在保存期间发起或早于最新请求代次的过期 GET 响应，防止覆盖草稿或解开读回锁
         if (reqSeq !== loadSeqRef.current || savingRef.current) return;
         setSettings(res);
+        onSettingsChange?.(res);
         if (res.source === "error") {
           setSettingsLoaded(false);
           setReadLocked(true);
@@ -92,6 +95,7 @@ export const AdminDigestSection: React.FC<AdminDigestSectionProps> = ({
         if (reqSeq !== loadSeqRef.current || savingRef.current) return;
         setSettingsLoaded(false);
         setReadLocked(true);
+        onSettingsChange?.(null);
         onNotify(err instanceof Error ? err.message : "加载行情简报配置失败", true);
       } finally {
         if (!signal?.aborted && reqSeq === loadSeqRef.current) {
@@ -99,7 +103,7 @@ export const AdminDigestSection: React.FC<AdminDigestSectionProps> = ({
         }
       }
     },
-    [onNotify]
+    [onNotify, onSettingsChange]
   );
 
   const loadDigests = useCallback(
@@ -133,6 +137,7 @@ export const AdminDigestSection: React.FC<AdminDigestSectionProps> = ({
     try {
       const res = await api.saveAdminDigestSettings(form);
       setSettings(res);
+      onSettingsChange?.(res);
       if (res.source === "error") {
         setSettingsLoaded(false);
         setReadLocked(true);

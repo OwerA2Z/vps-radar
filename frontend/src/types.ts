@@ -981,3 +981,27 @@ export interface RssSyncSettingsUpdatePayload {
   enabled: boolean;
   interval_seconds: number;
 }
+
+export interface AdminRuntimeSettingsDefaults {
+  median_window_days: number;
+  rss_url: string;
+  display_timezone: string;
+  session_ttl_hours: number;
+}
+
+export interface AdminRuntimeSettingsResponse {
+  median_window_days: number;
+  rss_url: string;
+  display_timezone: string;
+  session_ttl_hours: number;
+  source: "db" | "env" | "default";
+  env_defaults: AdminRuntimeSettingsDefaults;
+  updated_at: string | null;
+}
+
+export interface AdminRuntimeSettingsUpdatePayload {
+  median_window_days: number;
+  rss_url: string;
+  display_timezone: string;
+  session_ttl_hours: number;
+}

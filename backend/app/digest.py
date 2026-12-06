@@ -20,6 +20,7 @@ from app.admin_store import (
     bump_digest_revision_in_conn,
     get_digest_settings,
     get_effective_ai_config,
+    get_effective_display_timezone,
     get_effective_notify_config,
     get_sku_catalog_from_conn,
     post_ai_chat_completion,
@@ -34,7 +35,6 @@ from app.analyzer import (
     _try_parse_utc_datetime,
 )
 from app.cache import api_cache
-from app.config import get_display_timezone
 from app.db import (
     ADVISORY_LOCK_DIGEST,
     alerts,
@@ -85,17 +85,22 @@ def _now_utc(now_dt: datetime | None = None) -> datetime:
     return ref.astimezone(timezone.utc)
 
 
-def _to_display_dt(dt_utc: datetime) -> datetime:
-    tz = get_display_timezone()
+def _to_display_dt(dt_utc: datetime, db_path: Path | None = None) -> datetime:
+    tz = get_effective_display_timezone(db_path=db_path)
     try:
         return dt_utc.astimezone(tz)
     except (OverflowError, OSError, ValueError):
         return dt_utc
 
 
-def compute_digest_key(period_type: Literal["daily", "weekly"], is_demo: int, ref_dt: datetime) -> tuple[str, str]:
+def compute_digest_key(
+    period_type: Literal["daily", "weekly"],
+    is_demo: int,
+    ref_dt: datetime,
+    db_path: Path | None = None,
+) -> tuple[str, str]:
     """按展示时区生成幂等 digest_key 及可读期次标签。"""
-    local_dt = _to_display_dt(ref_dt)
+    local_dt = _to_display_dt(ref_dt, db_path=db_path)
     demo_flag = 1 if int(is_demo) == 1 else 0
     if period_type == "weekly":
         iso_year, iso_week, _ = local_dt.isocalendar()
@@ -587,7 +592,7 @@ def generate_market_digest(
         for fp in window_flips[:3]
     ]
 
-    digest_key, period_label = compute_digest_key(period_type, demo_flag, ref_dt)
+    digest_key, period_label = compute_digest_key(period_type, demo_flag, ref_dt, db_path=db_path)
     period_cn = _PERIOD_LABELS[period_type]
     demo_prefix = "[演示] " if demo_flag == 1 else ""
     title = f"{demo_prefix}VPS 行情{period_cn} · {period_label}"
@@ -1051,7 +1056,7 @@ def _advance_scheduled_digest_pushes(
     if notify_cfg.get("source") == "error" or not notify_cfg.get("enabled"):
         return []
     start_now = _tick_now()
-    if is_in_quiet_hours(notify_cfg.get("rules") or {}, now_dt=start_now):
+    if is_in_quiet_hours(notify_cfg.get("rules") or {}, now_dt=start_now, db_path=db_path):
         return []
 
     start_now_iso = start_now.isoformat()
@@ -1261,7 +1266,7 @@ def maybe_run_scheduled_digests(
             return {"skipped": True, "reason": "disabled", "generated": [], "pushed": []}
 
         ref_dt = _now_utc(now_dt)
-        local_dt = _to_display_dt(ref_dt)
+        local_dt = _to_display_dt(ref_dt, db_path=db_path)
         generated: list[str] = []
 
         due_periods: list[Literal["daily", "weekly"]] = []
@@ -1276,7 +1281,7 @@ def maybe_run_scheduled_digests(
 
         # 阶段 1：原子认领期次后在事务外执行聚合与 AI 润色
         for period in due_periods:
-            dkey, _ = compute_digest_key(period, 0, ref_dt)
+            dkey, _ = compute_digest_key(period, 0, ref_dt, db_path=db_path)
             claimed, claim_ts = _try_claim_scheduled_digest_generation(
                 dkey,
                 period,

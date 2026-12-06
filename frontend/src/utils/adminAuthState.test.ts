@@ -2,16 +2,21 @@ import { describe, expect, it } from "vitest";
 import type { AdminAuthStatus } from "../types";
 import {
   advanceAuthEpoch,
+  beginAdminSettingsOp,
   beginAuthAction,
   beginAuthProbe,
   beginRssSyncOp,
   canApplyAuthProbeResult,
   canClearAuthLoading,
   createAuthCoordinatorState,
+  createIdleAdminSettingsOpState,
   createIdleRssSyncOpState,
+  finishAdminSettingsOp,
   finishAuthAction,
   finishRssSyncOp,
+  getEffectiveAdminSettingsOp,
   getEffectiveRssSyncOp,
+  isAdminSettingsOpCurrent,
   isAuthActionStillCurrent,
   isRssSyncOpCurrent,
   markAuthCoordinatorMounted,
@@ -297,5 +302,36 @@ describe("adminAuthState coordinator & concurrency guards", () => {
     // 会话 3 GET 完成后表单完全可操作
     opState = finishRssSyncOp(opState, freshGetSeq3, session3Epoch);
     expect(getEffectiveRssSyncOp(opState, session3Epoch)).toBeNull();
+  });
+
+  it("isolates runtime settings saving/resetting across logout and re-login", () => {
+    const coord = createAuthCoordinatorState();
+    let latestSeq = 0;
+    let rtState = createIdleAdminSettingsOpState();
+
+    const s1Epoch = coord.authEpoch;
+    const putSeq = ++latestSeq;
+    rtState = beginAdminSettingsOp("saving", putSeq, s1Epoch);
+    expect(getEffectiveAdminSettingsOp(rtState, s1Epoch)).toBe("saving");
+    expect(isAdminSettingsOpCurrent(coord, latestSeq, putSeq, s1Epoch)).toBe(true);
+
+    // 登出并重新登录推进认证代次
+    beginAuthAction(coord, "logout");
+    finishAuthAction(coord, "logout");
+    beginAuthAction(coord, "login");
+    const s2Epoch = finishAuthAction(coord, "login")!;
+
+    expect(getEffectiveAdminSettingsOp(rtState, s2Epoch)).toBeNull();
+    expect(isAdminSettingsOpCurrent(coord, latestSeq, putSeq, s1Epoch)).toBe(false);
+
+    // 新会话发起加载，旧会话 PUT 迟到 finally 绝不清除新会话的 loading
+    const getSeq = ++latestSeq;
+    rtState = beginAdminSettingsOp("loading", getSeq, s2Epoch);
+    rtState = finishAdminSettingsOp(rtState, putSeq, s1Epoch);
+    expect(getEffectiveAdminSettingsOp(rtState, s2Epoch)).toBe("loading");
+
+    // 新会话加载完成，释放操作态
+    rtState = finishAdminSettingsOp(rtState, getSeq, s2Epoch);
+    expect(getEffectiveAdminSettingsOp(rtState, s2Epoch)).toBeNull();
   });
 });

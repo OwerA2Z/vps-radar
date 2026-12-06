@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Beaker,
   Bell,
@@ -8,6 +9,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Newspaper,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -15,6 +17,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wrench,
@@ -45,31 +48,39 @@ import {
 import type {
   AdminAuthStatus,
   AdminOpState,
+  AdminRuntimeSettingsResponse,
   AdminSkuConfig,
   AdminVendorConfig,
   AIJsonMode,
   AISettingsResponse,
   AITestResponse,
   AIUsageResponse,
+  DigestSettingsResponse,
   OverviewResponse,
   ParserIssueScope,
   ReparseResponse,
   RssSyncSettingsResponse,
 } from "../types";
 import {
+  type AdminSettingsOpState,
   advanceAuthEpoch,
   type AuthActionKind,
   type AuthCoordinatorState,
+  beginAdminSettingsOp,
   beginAuthAction,
   beginAuthProbe,
   beginRssSyncOp,
   canApplyAuthProbeResult,
   canClearAuthLoading,
   createAuthCoordinatorState,
+  createIdleAdminSettingsOpState,
   createIdleRssSyncOpState,
+  finishAdminSettingsOp,
   finishAuthAction,
   finishRssSyncOp,
+  getEffectiveAdminSettingsOp,
   getEffectiveRssSyncOp,
+  isAdminSettingsOpCurrent,
   isAuthActionStillCurrent,
   isRssSyncOpCurrent,
   markAuthCoordinatorMounted,
@@ -198,6 +209,52 @@ const RSS_SYNC_INTERVAL_PRESETS = [
   { label: "1 小时 (3600s)", seconds: 3600 },
 ] as const;
 
+const RUNTIME_MEDIAN_WINDOW_PRESETS = [
+  { label: "7 天", days: 7 },
+  { label: "14 天", days: 14 },
+  { label: "30 天", days: 30 },
+  { label: "60 天", days: 60 },
+  { label: "90 天", days: 90 },
+] as const;
+
+const RUNTIME_TIMEZONE_PRESETS = [
+  "Asia/Shanghai",
+  "UTC",
+  "Asia/Tokyo",
+  "Asia/Singapore",
+  "America/New_York",
+  "America/Los_Angeles",
+  "Europe/London",
+] as const;
+
+const RUNTIME_SESSION_TTL_PRESETS = [
+  { label: "24h (1天)", hours: 24 },
+  { label: "72h (3天)", hours: 72 },
+  { label: "168h (7天)", hours: 168 },
+  { label: "720h (30天)", hours: 720 },
+] as const;
+
+type AdminSectionKey =
+  | "ops"
+  | "system"
+  | "digest"
+  | "notify"
+  | "vendors"
+  | "parser"
+  | "security";
+
+function formatSessionTtlHint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "请输入 1 ~ 2160 之间的整数小时";
+  const num = Number(trimmed);
+  if (!Number.isInteger(num)) return "请输入整数小时（1 ~ 2160）";
+  if (num < 1 || num > 2160) return "合法范围为 1 ~ 2160 小时（1 小时 ~ 90 天）";
+  if (num < 24) return `约 ${num} 小时`;
+  const days = Math.floor(num / 24);
+  const remHours = num % 24;
+  return remHours === 0 ? `约 ${days} 天` : `约 ${days} 天 ${remHours} 小时`;
+}
+
 function formatRssSyncIntervalHint(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "请输入 30 ~ 86400 之间的整数秒";
@@ -249,7 +306,9 @@ export function AdminTab({
   const setupBusy = authAction === "setup";
   const changePwdBusy = authAction === "change-password";
   const [loginError, setLoginError] = useState("");
-  const [adminSection, setAdminSection] = useState<"general" | "notify" | "vendors" | "parser">("general");
+  const [adminSection, setAdminSection] = useState<AdminSectionKey>("ops");
+  const [digestSettingsSummary, setDigestSettingsSummary] =
+    useState<DigestSettingsResponse | null>(null);
 
   // 账号与安全状态（初始化管理员 / 修改密码与用户名）
   const [setupUsername, setSetupUsername] = useState("admin");
@@ -316,18 +375,69 @@ export function AdminTab({
   const [reparseFinishSeq, setReparseFinishSeq] = useState(0);
   const [demoBusy, setDemoBusy] = useState(false);
 
-  // RSS 定时自动采集配置状态（单归属操作态绑定 reqSeq + authEpoch，避免跨登出/重登锁死表单）
+  // RSS 定时自动采集配置状态（单归属操作态绑定 reqSeq + authEpoch，同步 ref 锁防快速连点竞态）
   const [rssSyncSettings, setRssSyncSettings] = useState<RssSyncSettingsResponse | null>(null);
   const [rssSyncLoaded, setRssSyncLoaded] = useState(false);
   const [rssSyncLoadError, setRssSyncLoadError] = useState<string | null>(null);
   const [rssSyncEnabled, setRssSyncEnabled] = useState(true);
   const [rssSyncInterval, setRssSyncInterval] = useState("120");
   const [rssSyncOp, setRssSyncOp] = useState<RssSyncOpState>(() => createIdleRssSyncOpState());
+  const rssSyncOpRef = useRef<RssSyncOpState>(createIdleRssSyncOpState());
   const rssSyncReqSeqRef = useRef(0);
   const rssSyncEffectiveOp = getEffectiveRssSyncOp(rssSyncOp, authEpoch);
   const rssSyncLoading = rssSyncEffectiveOp === "loading";
   const rssSyncSaving = rssSyncEffectiveOp === "saving";
   const rssSyncResetting = rssSyncEffectiveOp === "resetting";
+
+  // 系统运行参数热配置状态（独立代次/序号隔离状态机 + 同步 ref 锁）
+  const [runtimeSettings, setRuntimeSettings] = useState<AdminRuntimeSettingsResponse | null>(null);
+  const [runtimeLoaded, setRuntimeLoaded] = useState(false);
+  const [runtimeLoadError, setRuntimeLoadError] = useState<string | null>(null);
+  const [runtimeMedianWindow, setRuntimeMedianWindow] = useState("30");
+  const [runtimeRssUrl, setRuntimeRssUrl] = useState("https://rss.nodeseek.com/");
+  const [runtimeTimezone, setRuntimeTimezone] = useState("Asia/Shanghai");
+  const [runtimeSessionTtl, setRuntimeSessionTtl] = useState("168");
+  const [runtimeOp, setRuntimeOp] = useState<AdminSettingsOpState>(() =>
+    createIdleAdminSettingsOpState()
+  );
+  const runtimeOpRef = useRef<AdminSettingsOpState>(createIdleAdminSettingsOpState());
+  const runtimeReqSeqRef = useRef(0);
+  const runtimeEffectiveOp = getEffectiveAdminSettingsOp(runtimeOp, authEpoch);
+  const runtimeLoading = runtimeEffectiveOp === "loading";
+  const runtimeSaving = runtimeEffectiveOp === "saving";
+  const runtimeResetting = runtimeEffectiveOp === "resetting";
+
+  const updateRssSyncOp = useCallback(
+    (next: RssSyncOpState | ((cur: RssSyncOpState) => RssSyncOpState)) => {
+      if (typeof next === "function") {
+        setRssSyncOp((cur) => {
+          const resolved = next(cur);
+          rssSyncOpRef.current = resolved;
+          return resolved;
+        });
+      } else {
+        rssSyncOpRef.current = next;
+        setRssSyncOp(next);
+      }
+    },
+    []
+  );
+
+  const updateRuntimeOp = useCallback(
+    (next: AdminSettingsOpState | ((cur: AdminSettingsOpState) => AdminSettingsOpState)) => {
+      if (typeof next === "function") {
+        setRuntimeOp((cur) => {
+          const resolved = next(cur);
+          runtimeOpRef.current = resolved;
+          return resolved;
+        });
+      } else {
+        runtimeOpRef.current = next;
+        setRuntimeOp(next);
+      }
+    },
+    []
+  );
 
   const reparsePendingOpIdRef = useRef<string | null>(reparsePendingOpId);
   reparsePendingOpIdRef.current = reparsePendingOpId;
@@ -504,7 +614,7 @@ export function AdminTab({
     async (signal?: AbortSignal) => {
       const reqEpoch = authCoordRef.current!.authEpoch;
       const reqSeq = ++rssSyncReqSeqRef.current;
-      setRssSyncOp(beginRssSyncOp("loading", reqSeq, reqEpoch));
+      updateRssSyncOp(beginRssSyncOp("loading", reqSeq, reqEpoch));
       setRssSyncLoadError(null);
       try {
         const cfg = await api.getAdminRssSyncSettings(signal);
@@ -521,16 +631,66 @@ export function AdminTab({
         const msg = err instanceof Error ? err.message : "加载定时采集设置失败";
         setRssSyncLoaded(false);
         setRssSyncLoadError(
-          `加载定时采集设置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」。`
+          `加载定时采集设置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
         );
         handleBackgroundAuthError(err, "加载定时采集设置失败", reqEpoch);
       } finally {
         if (!signal?.aborted && authCoordRef.current!.mounted) {
-          setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+          updateRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
         }
       }
     },
-    [applyRssSyncSettings, handleBackgroundAuthError, isRssSyncReqStillCurrent]
+    [applyRssSyncSettings, handleBackgroundAuthError, isRssSyncReqStillCurrent, updateRssSyncOp]
+  );
+
+  const applyRuntimeSettings = useCallback((cfg: AdminRuntimeSettingsResponse) => {
+    setRuntimeSettings(cfg);
+    setRuntimeMedianWindow(String(cfg.median_window_days));
+    setRuntimeRssUrl(cfg.rss_url);
+    setRuntimeTimezone(cfg.display_timezone);
+    setRuntimeSessionTtl(String(cfg.session_ttl_hours));
+  }, []);
+
+  const isRuntimeReqStillCurrent = useCallback((reqSeq: number, reqEpoch: number): boolean => {
+    return isAdminSettingsOpCurrent(
+      authCoordRef.current!,
+      runtimeReqSeqRef.current,
+      reqSeq,
+      reqEpoch
+    );
+  }, []);
+
+  const loadRuntimeSettings = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqEpoch = authCoordRef.current!.authEpoch;
+      const reqSeq = ++runtimeReqSeqRef.current;
+      updateRuntimeOp(beginAdminSettingsOp("loading", reqSeq, reqEpoch));
+      setRuntimeLoadError(null);
+      try {
+        const cfg = await api.getAdminRuntimeSettings(signal);
+        if (signal?.aborted || !isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+          return;
+        }
+        applyRuntimeSettings(cfg);
+        setRuntimeLoaded(true);
+        setRuntimeLoadError(null);
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted || !isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : "加载系统运行参数失败";
+        setRuntimeLoaded(false);
+        setRuntimeLoadError(
+          `加载系统运行参数失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」或在确认后「恢复默认配置」。`
+        );
+        handleBackgroundAuthError(err, "加载系统运行参数失败", reqEpoch);
+      } finally {
+        if (!signal?.aborted && authCoordRef.current!.mounted) {
+          updateRuntimeOp((cur) => finishAdminSettingsOp(cur, reqSeq, reqEpoch));
+        }
+      }
+    },
+    [applyRuntimeSettings, handleBackgroundAuthError, isRuntimeReqStillCurrent, updateRuntimeOp]
   );
 
   const loadAdminData = useCallback(async (signal?: AbortSignal) => {
@@ -538,6 +698,7 @@ export function AdminTab({
     void loadAiUsage(signal);
     const aiPromise = loadAiSettings(signal);
     const rssSyncPromise = loadRssSyncSettings(signal);
+    const runtimePromise = loadRuntimeSettings(signal);
     try {
       const [vendorsRes, opsRes] = await Promise.all([
         api.getAdminVendors(signal),
@@ -569,12 +730,13 @@ export function AdminTab({
       if (isAbortError(err)) return;
       handleBackgroundAuthError(err, "加载管理后台数据失败", reqEpoch);
     }
-    await Promise.all([aiPromise, rssSyncPromise]);
+    await Promise.all([aiPromise, rssSyncPromise, runtimePromise]);
   }, [
     handleBackgroundAuthError,
     loadAiSettings,
     loadAiUsage,
     loadRssSyncSettings,
+    loadRuntimeSettings,
     onSyncOpStateObserved,
   ]);
 
@@ -773,9 +935,14 @@ export function AdminTab({
       setAuthStatus(status);
       setAiTestResult(null);
       rssSyncReqSeqRef.current += 1;
-      setRssSyncOp(createIdleRssSyncOpState());
+      updateRssSyncOp(createIdleRssSyncOpState());
       setRssSyncLoaded(false);
       setRssSyncLoadError(null);
+      runtimeReqSeqRef.current += 1;
+      updateRuntimeOp(createIdleAdminSettingsOpState());
+      setRuntimeLoaded(false);
+      setRuntimeLoadError(null);
+      setDigestSettingsSummary(null);
       setPasswordInput("");
       setTokenInput("");
       setCurrentPassword("");
@@ -1381,16 +1548,24 @@ export function AdminTab({
 
   const handleSaveRssSyncSettings = async (e: FormEvent) => {
     e.preventDefault();
-    if (!rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting) return;
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    if (
+      !rssSyncLoaded ||
+      rssSyncLoading ||
+      rssSyncSaving ||
+      rssSyncResetting ||
+      getEffectiveRssSyncOp(rssSyncOpRef.current, reqEpoch) !== null
+    ) {
+      return;
+    }
     const trimmed = rssSyncInterval.trim();
     const parsed = Number(trimmed);
     if (!trimmed || !Number.isInteger(parsed) || parsed < 30 || parsed > 86400) {
       onNotify("采集间隔必须是 30 ~ 86400 之间的整数秒", true);
       return;
     }
-    const reqEpoch = authCoordRef.current!.authEpoch;
     const reqSeq = ++rssSyncReqSeqRef.current;
-    setRssSyncOp(beginRssSyncOp("saving", reqSeq, reqEpoch));
+    updateRssSyncOp(beginRssSyncOp("saving", reqSeq, reqEpoch));
     try {
       const saved = await api.updateAdminRssSyncSettings({
         enabled: rssSyncEnabled,
@@ -1415,16 +1590,31 @@ export function AdminTab({
       handleBackgroundAuthError(err, "保存定时采集设置失败", reqEpoch);
     } finally {
       if (authCoordRef.current!.mounted) {
-        setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+        updateRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
       }
     }
   };
 
-  const handleResetRssSyncSettings = async () => {
-    if (!rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting) return;
+  const handleResetRssSyncSettings = async (opts?: { forceFromError?: boolean }) => {
     const reqEpoch = authCoordRef.current!.authEpoch;
+    const allowFromError = Boolean(opts?.forceFromError && rssSyncLoadError);
+    if (
+      (!rssSyncLoaded && !allowFromError) ||
+      rssSyncLoading ||
+      rssSyncSaving ||
+      rssSyncResetting ||
+      getEffectiveRssSyncOp(rssSyncOpRef.current, reqEpoch) !== null
+    ) {
+      return;
+    }
+    if (
+      allowFromError &&
+      !window.confirm("确认清空数据库中的异常 RSS 采集配置并恢复环境变量/系统默认值吗？")
+    ) {
+      return;
+    }
     const reqSeq = ++rssSyncReqSeqRef.current;
-    setRssSyncOp(beginRssSyncOp("resetting", reqSeq, reqEpoch));
+    updateRssSyncOp(beginRssSyncOp("resetting", reqSeq, reqEpoch));
     try {
       const reset = await api.resetAdminRssSyncSettings();
       if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
@@ -1442,7 +1632,163 @@ export function AdminTab({
       handleBackgroundAuthError(err, "恢复默认采集设置失败", reqEpoch);
     } finally {
       if (authCoordRef.current!.mounted) {
-        setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+        updateRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+      }
+    }
+  };
+
+  const handleQuickToggleRssSync = async (nextEnabled: boolean) => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    if (
+      !rssSyncLoaded ||
+      !rssSyncSettings ||
+      rssSyncLoading ||
+      rssSyncSaving ||
+      rssSyncResetting ||
+      getEffectiveRssSyncOp(rssSyncOpRef.current, reqEpoch) !== null
+    ) {
+      return;
+    }
+    const prevSavedInterval = String(rssSyncSettings.interval_seconds);
+    const reqSeq = ++rssSyncReqSeqRef.current;
+    updateRssSyncOp(beginRssSyncOp("saving", reqSeq, reqEpoch));
+    try {
+      const saved = await api.toggleAdminRssSyncEnabled(nextEnabled);
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      // 仅更新已保存配置与启停开关，绝不覆盖用户下方表单中尚未保存的自定义采集间隔草稿
+      setRssSyncSettings(saved);
+      setRssSyncEnabled(Boolean(saved.enabled));
+      setRssSyncInterval((cur) =>
+        cur.trim() === prevSavedInterval ? String(saved.interval_seconds) : cur
+      );
+      setRssSyncLoaded(true);
+      setRssSyncLoadError(null);
+      onDataChanged();
+      if (saved.enabled) {
+        onNotify(`已开启定时自动采集（每 ${saved.interval_seconds} 秒），调度器将热生效`);
+      } else {
+        onNotify("已暂停定时自动采集");
+      }
+    } catch (err) {
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      handleBackgroundAuthError(err, "切换定时采集开关失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted) {
+        updateRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+      }
+    }
+  };
+
+  const handleSaveRuntimeSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    if (
+      !runtimeLoaded ||
+      runtimeLoading ||
+      runtimeSaving ||
+      runtimeResetting ||
+      getEffectiveAdminSettingsOp(runtimeOpRef.current, reqEpoch) !== null
+    ) {
+      return;
+    }
+
+    const windowTrimmed = runtimeMedianWindow.trim();
+    const windowNum = Number(windowTrimmed);
+    if (!windowTrimmed || !Number.isInteger(windowNum) || windowNum < 7 || windowNum > 365) {
+      onNotify("行情中位数窗口天数须为 7 ~ 365 之间的整数", true);
+      return;
+    }
+
+    const urlTrimmed = runtimeRssUrl.trim();
+    if (!urlTrimmed || (!urlTrimmed.startsWith("http://") && !urlTrimmed.startsWith("https://"))) {
+      onNotify("RSS 采集源地址须以 http:// 或 https:// 开头", true);
+      return;
+    }
+
+    const tzTrimmed = runtimeTimezone.trim();
+    if (!tzTrimmed) {
+      onNotify("展示与日聚合时区不能为空", true);
+      return;
+    }
+
+    const ttlTrimmed = runtimeSessionTtl.trim();
+    const ttlNum = Number(ttlTrimmed);
+    if (!ttlTrimmed || !Number.isInteger(ttlNum) || ttlNum < 1 || ttlNum > 2160) {
+      onNotify("管理员登录有效期须为 1 ~ 2160 之间的整数小时", true);
+      return;
+    }
+
+    const reqSeq = ++runtimeReqSeqRef.current;
+    updateRuntimeOp(beginAdminSettingsOp("saving", reqSeq, reqEpoch));
+    try {
+      const saved = await api.updateAdminRuntimeSettings({
+        median_window_days: windowNum,
+        rss_url: urlTrimmed,
+        display_timezone: tzTrimmed,
+        session_ttl_hours: ttlNum,
+      });
+      if (!isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      applyRuntimeSettings(saved);
+      setRuntimeLoaded(true);
+      setRuntimeLoadError(null);
+      onDataChanged();
+      onNotify("系统运行参数已保存并实时热生效");
+    } catch (err) {
+      if (!isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      handleBackgroundAuthError(err, "保存系统运行参数失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted) {
+        updateRuntimeOp((cur) => finishAdminSettingsOp(cur, reqSeq, reqEpoch));
+      }
+    }
+  };
+
+  const handleResetRuntimeSettings = async (opts?: { forceFromError?: boolean }) => {
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    const allowFromError = Boolean(opts?.forceFromError && runtimeLoadError);
+    if (
+      (!runtimeLoaded && !allowFromError) ||
+      runtimeLoading ||
+      runtimeSaving ||
+      runtimeResetting ||
+      getEffectiveAdminSettingsOp(runtimeOpRef.current, reqEpoch) !== null
+    ) {
+      return;
+    }
+    if (
+      allowFromError &&
+      !window.confirm("确认清空数据库中的异常系统运行参数并恢复环境变量/系统默认值吗？")
+    ) {
+      return;
+    }
+    const reqSeq = ++runtimeReqSeqRef.current;
+    updateRuntimeOp(beginAdminSettingsOp("resetting", reqSeq, reqEpoch));
+    try {
+      const reset = await api.resetAdminRuntimeSettings();
+      if (!isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      applyRuntimeSettings(reset);
+      setRuntimeLoaded(true);
+      setRuntimeLoadError(null);
+      onDataChanged();
+      onNotify("系统运行参数已恢复默认并实时生效");
+    } catch (err) {
+      if (!isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      handleBackgroundAuthError(err, "恢复默认运行参数失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted) {
+        updateRuntimeOp((cur) => finishAdminSettingsOp(cur, reqSeq, reqEpoch));
       }
     }
   };
@@ -1947,6 +2293,50 @@ export function AdminTab({
             ? "读取异常（已安全降级禁用）"
             : "未配置";
 
+  const rssSyncControlsDisabled =
+    !rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting;
+  const runtimeControlsDisabled =
+    !runtimeLoaded || runtimeLoading || runtimeSaving || runtimeResetting;
+  const runtimeSourceLabel = runtimeLoadError
+    ? "读取失败"
+    : runtimeLoading && !runtimeLoaded
+      ? "加载中..."
+      : runtimeSettings?.source === "db"
+        ? "数据库热配置"
+        : runtimeSettings?.source === "env"
+          ? "环境变量默认"
+          : "系统默认";
+
+  const digestOverviewText = (() => {
+    if (!digestSettingsSummary) return "读取中...";
+    if (digestSettingsSummary.source === "error") return "配置异常";
+    const daily = digestSettingsSummary.auto_daily_enabled;
+    const weekly = digestSettingsSummary.auto_weekly_enabled;
+    if (daily && weekly) {
+      return `日报 ${digestSettingsSummary.daily_hour}:00 · 周报开启`;
+    }
+    if (daily) return `自动日报开启（${digestSettingsSummary.daily_hour}:00）`;
+    if (weekly) return "自动周报开启";
+    return "自动简报未开启";
+  })();
+
+  const aiOverviewText = aiSourceError
+    ? "读取异常（已降级）"
+    : aiSettingsLoadError && !aiSettingsLoaded
+      ? "加载失败"
+      : !aiSettingsLoaded && aiSettingsLoading
+        ? "读取中..."
+        : aiSettings?.enabled
+          ? `已启用 · ${aiSettings.model || "未指定模型"}`
+          : "纯规则模式";
+
+  const securityOverviewText =
+    authMethod === "session"
+      ? `账号密码 · ${authStatus.username || "admin"}`
+      : authMethod === "token"
+        ? "管理员令牌"
+        : "本地免登录";
+
   return (
     <div className="admin-page">
       {/* 顶部模式状态栏 */}
@@ -1972,16 +2362,231 @@ export function AdminTab({
         )}
       </div>
 
-      {/* 管理后台轻量分段子导航 */}
-      <div className="admin-subnav">
-        <div className="segmented">
+      {/* 顶部运行状态总览条（4 格速览卡） */}
+      <div className="admin-status-grid">
+        {/* 卡片 1：RSS 自动采集（标题跳转按钮与 Toggle 开关平级兄弟布局，避免 Space 键冲突） */}
+        <div
+          className={`admin-status-card admin-status-card-split ${
+            adminSection === "ops" ? "active" : ""
+          }`}
+        >
+          <div className="admin-status-card-head">
+            <button
+              type="button"
+              className="admin-status-card-label admin-status-card-trigger"
+              onClick={() => setAdminSection("ops")}
+            >
+              <Activity size={13} color="var(--accent-emerald)" />
+              RSS 自动采集
+            </button>
+            <label
+              className="toggle-switch"
+              title={
+                rssSyncControlsDisabled
+                  ? "加载完成且无进行中操作时可一键切换"
+                  : rssSyncEnabled
+                    ? "点击立即暂停定时自动采集"
+                    : "点击立即开启定时自动采集"
+              }
+            >
+              <input
+                type="checkbox"
+                aria-label="一键切换 RSS 定时自动采集"
+                checked={rssSyncLoaded ? rssSyncEnabled : false}
+                disabled={rssSyncControlsDisabled}
+                onChange={(e) => void handleQuickToggleRssSync(e.target.checked)}
+              />
+              <span className="toggle-slider" />
+            </label>
+          </div>
           <button
             type="button"
-            className={adminSection === "general" ? "active" : ""}
-            onClick={() => setAdminSection("general")}
+            className="admin-status-card-body-trigger"
+            onClick={() => setAdminSection("ops")}
+          >
+            <div className="admin-status-card-value mono">
+              {rssSyncLoading && !rssSyncLoaded ? (
+                "读取中..."
+              ) : rssSyncLoadError ? (
+                <span className="status-text-danger">读取异常</span>
+              ) : rssSyncLoaded && rssSyncSettings ? (
+                rssSyncSettings.enabled ? (
+                  <span className="status-text-ok">
+                    定时运行中 · 每 {rssSyncSettings.interval_seconds} 秒
+                  </span>
+                ) : (
+                  <span className="status-text-warn">定时已暂停</span>
+                )
+              ) : (
+                "读取中..."
+              )}
+            </div>
+            <div className="admin-status-card-meta">
+              <span className="mono">
+                上次同步：
+                {overview?.sync_meta?.last_sync_at
+                  ? formatDateTime(overview.sync_meta.last_sync_at)
+                  : "暂无"}
+              </span>
+              <span>
+                {rssSyncSettings?.scheduler_enabled === false
+                  ? "当前为独立 Worker 调度模式（约 5 秒内热生效）"
+                  : "内置调度器实时生效"}
+              </span>
+            </div>
+          </button>
+        </div>
+
+        {/* 卡片 2：AI 辅助解析 */}
+        <button
+          type="button"
+          className={`admin-status-card admin-status-card-btn ${
+            adminSection === "system" ? "active" : ""
+          }`}
+          onClick={() => setAdminSection("system")}
+        >
+          <div className="admin-status-card-head">
+            <span className="admin-status-card-label">
+              <Sparkles size={13} color="var(--accent-cyan)" />
+              AI 辅助解析
+            </span>
+            <span
+              className={`badge ${
+                aiSourceError || (aiSettingsLoadError && !aiSettingsLoaded)
+                  ? "badge-high"
+                  : aiSettings?.enabled
+                    ? "badge-low"
+                    : "badge-neutral"
+              }`}
+            >
+              {aiSettings?.enabled ? "已开启" : "规则模式"}
+            </span>
+          </div>
+          <div className="admin-status-card-value mono" title={aiOverviewText}>
+            {aiOverviewText}
+          </div>
+          <div className="admin-status-card-meta">
+            <span className="mono">
+              今日调用：
+              {aiUsage
+                ? `${aiUsage.today.calls}${
+                    aiUsage.limits.max_calls_per_day > 0
+                      ? ` / ${aiUsage.limits.max_calls_per_day}`
+                      : " / 不限"
+                  }`
+                : aiUsageLoading
+                  ? "读取中..."
+                  : "0"}
+            </span>
+            <span>前往「AI 与运行参数」配置</span>
+          </div>
+        </button>
+
+        {/* 卡片 3：行情简报 */}
+        <button
+          type="button"
+          className={`admin-status-card admin-status-card-btn ${
+            adminSection === "digest" ? "active" : ""
+          }`}
+          onClick={() => setAdminSection("digest")}
+        >
+          <div className="admin-status-card-head">
+            <span className="admin-status-card-label">
+              <Newspaper size={13} color="var(--accent-violet)" />
+              行情简报
+            </span>
+            <span
+              className={`badge ${
+                digestSettingsSummary?.source === "error"
+                  ? "badge-high"
+                  : digestSettingsSummary?.auto_daily_enabled ||
+                      digestSettingsSummary?.auto_weekly_enabled
+                    ? "badge-low"
+                    : "badge-neutral"
+              }`}
+            >
+              {digestSettingsSummary?.auto_daily_enabled ||
+              digestSettingsSummary?.auto_weekly_enabled
+                ? "自动运行"
+                : "手动模式"}
+            </span>
+          </div>
+          <div className="admin-status-card-value">{digestOverviewText}</div>
+          <div className="admin-status-card-meta">
+            <span>
+              {digestSettingsSummary?.auto_push
+                ? "已开启自动推送"
+                : "支持手动一键生成与推送"}
+            </span>
+            <span>前往「行情简报」管理</span>
+          </div>
+        </button>
+
+        {/* 卡片 4：账号与安全 */}
+        <button
+          type="button"
+          className={`admin-status-card admin-status-card-btn ${
+            adminSection === "security" ? "active" : ""
+          }`}
+          onClick={() => setAdminSection("security")}
+        >
+          <div className="admin-status-card-head">
+            <span className="admin-status-card-label">
+              <ShieldCheck size={13} color="var(--accent-cyan)" />
+              账号与安全
+            </span>
+            <span
+              className={`badge ${
+                authStatus.admin_account_configured ? "badge-low" : "badge-neutral"
+              }`}
+            >
+              {authStatus.admin_account_configured ? "密码保护" : "未设密码"}
+            </span>
+          </div>
+          <div className="admin-status-card-value mono" title={securityOverviewText}>
+            {securityOverviewText}
+          </div>
+          <div className="admin-status-card-meta">
+            <span>
+              {runtimeLoaded && runtimeSettings
+                ? `登录有效期 ${runtimeSettings.session_ttl_hours} 小时`
+                : "HttpOnly 会话安全保护"}
+            </span>
+            <span>
+              {authStatus.can_setup_account
+                ? "前往初始化管理员账号"
+                : "前往修改密码 / 用户名"}
+            </span>
+          </div>
+        </button>
+      </div>
+
+      {/* 管理后台 7 个聚焦子导航 Tab */}
+      <div className="admin-subnav">
+        <div className="segmented admin-subnav-tabs">
+          <button
+            type="button"
+            className={adminSection === "ops" ? "active" : ""}
+            onClick={() => setAdminSection("ops")}
           >
             <Wrench size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            基础配置与运维
+            采集与运维
+          </button>
+          <button
+            type="button"
+            className={adminSection === "system" ? "active" : ""}
+            onClick={() => setAdminSection("system")}
+          >
+            <SlidersHorizontal size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            AI 与运行参数
+          </button>
+          <button
+            type="button"
+            className={adminSection === "digest" ? "active" : ""}
+            onClick={() => setAdminSection("digest")}
+          >
+            <Newspaper size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            行情简报
           </button>
           <button
             type="button"
@@ -2007,39 +2612,656 @@ export function AdminTab({
             <Beaker size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
             解析质量与调试
           </button>
+          <button
+            type="button"
+            className={adminSection === "security" ? "active" : ""}
+            onClick={() => setAdminSection("security")}
+          >
+            <ShieldCheck size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            账号与安全
+          </button>
         </div>
       </div>
 
-      <div style={{ display: adminSection === "notify" ? undefined : "none" }}>
-        <AdminNotifySection
-          vendors={vendors}
-          onAuthError={childAuthErrorHandler}
-          onNotify={onNotify}
-        />
-      </div>
-
-      <div style={{ display: adminSection === "parser" ? undefined : "none" }}>
-        <AdminParserSection
-          vendors={vendors}
-          reparseBusy={reparseBusy}
-          reparsePending={reparsePending}
-          reparsePendingNotice={reparsePendingNotice}
-          reparseChecking={reparseChecking}
-          lastReparse={lastReparse}
-          reparseFinishSeq={reparseFinishSeq}
-          onTriggerReparse={executeReparse}
-          onCheckReparseStatus={handleCheckReparseStatus}
-          onAuthError={childAuthErrorHandler}
-          onNotify={onNotify}
-        />
-      </div>
-
-      {/* 分区 1 & 分区 3：AI 配置 + 数据采集与运维 */}
+      {/* 子页 1（默认首屏）：采集与运维 */}
       <div
         className="admin-grid-top"
-        style={{ display: adminSection === "general" ? undefined : "none" }}
+        style={{ display: adminSection === "ops" ? undefined : "none" }}
       >
-        {/* 分区 1：AI API 配置 */}
+        {/* 左侧：定时自动采集控制卡 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Activity size={16} color="var(--accent-emerald)" />
+              定时自动采集控制
+            </div>
+            <div className="rss-sync-badges">
+              {rssSyncLoading && !rssSyncLoaded ? (
+                <span className="badge badge-neutral">加载中...</span>
+              ) : rssSyncLoadError ? (
+                <span className="badge badge-high">读取失败</span>
+              ) : rssSyncLoaded && rssSyncSettings ? (
+                <>
+                  <span
+                    className={`badge ${
+                      rssSyncSettings.enabled ? "badge-low" : "badge-medium"
+                    } mono`}
+                  >
+                    {rssSyncSettings.enabled
+                      ? `定时运行中 · 每 ${rssSyncSettings.interval_seconds} 秒`
+                      : "定时已暂停"}
+                  </span>
+                  <span className="badge badge-info">
+                    {rssSyncSettings.source === "db" ? "数据库热配置" : "环境变量默认"}
+                  </span>
+                </>
+              ) : (
+                <span className="badge badge-neutral">待加载</span>
+              )}
+            </div>
+          </div>
+
+          {rssSyncLoadError && (
+            <div className="test-result-box error" style={{ marginBottom: 12 }}>
+              <XCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              <div className="test-result-body">
+                <div className="test-result-msg">{rssSyncLoadError}</div>
+                <div className="tag-row" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void loadRssSyncSettings()}
+                    disabled={rssSyncLoading || rssSyncResetting}
+                  >
+                    <RefreshCw size={12} className={rssSyncLoading ? "spin" : ""} />
+                    {rssSyncLoading ? "加载中..." : "重试加载"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleResetRssSyncSettings({ forceFromError: true })}
+                    disabled={rssSyncLoading || rssSyncSaving || rssSyncResetting}
+                  >
+                    <RotateCcw size={12} className={rssSyncResetting ? "spin" : ""} />
+                    {rssSyncResetting ? "恢复中..." : "恢复默认配置"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <form className="admin-form" onSubmit={handleSaveRssSyncSettings}>
+            <div className="admin-toggle-row">
+              <div>
+                <div className="admin-toggle-label">启用定时自动采集</div>
+                <div className="admin-field-hint">
+                  在线控制后台 RSS 自动拉取启停与频次；保存后无需重启{" "}
+                  {rssSyncSettings?.scheduler_enabled === false
+                    ? "独立 Worker（约 5 秒内热生效）"
+                    : "Web 内置调度器与独立 Worker（立即热生效）"}
+                  ，也可直接在顶部总览卡一键切换开关。
+                </div>
+              </div>
+              <label className="toggle-switch">
+                <input
+                  type="checkbox"
+                  checked={rssSyncEnabled}
+                  onChange={(e) => setRssSyncEnabled(e.target.checked)}
+                  disabled={rssSyncControlsDisabled}
+                />
+                <span className="toggle-slider" />
+              </label>
+            </div>
+
+            {rssSyncLoaded && !rssSyncEnabled && (
+              <div className="test-result-box warn">
+                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div className="test-result-body">
+                  <div className="test-result-msg">
+                    暂停后将停止后台自动拉取，但仍可随时点击右侧「立即同步 RSS」，且不会影响容器健康检查与定时简报。
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="admin-field">
+              <label>快捷频次选择</label>
+              <div className="rss-sync-preset-row">
+                {RSS_SYNC_INTERVAL_PRESETS.map((preset) => {
+                  const active =
+                    rssSyncLoaded && Number(rssSyncInterval.trim()) === preset.seconds;
+                  return (
+                    <button
+                      key={preset.seconds}
+                      type="button"
+                      className={`btn btn-sm rss-sync-preset-btn ${active ? "active" : ""}`}
+                      onClick={() => setRssSyncInterval(String(preset.seconds))}
+                      disabled={rssSyncControlsDisabled}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="admin-field">
+              <label htmlFor="rss-sync-interval-input">自定义采集间隔（秒，30 ~ 86400）</label>
+              <div className="rss-sync-input-row">
+                <input
+                  id="rss-sync-interval-input"
+                  type="number"
+                  className="text-input mono rss-sync-number-input"
+                  min={30}
+                  max={86400}
+                  step={1}
+                  value={rssSyncInterval}
+                  onChange={(e) => setRssSyncInterval(e.target.value)}
+                  disabled={rssSyncControlsDisabled}
+                />
+                <span className="admin-field-hint mono">
+                  {rssSyncLoaded
+                    ? formatRssSyncIntervalHint(rssSyncInterval)
+                    : rssSyncLoading
+                      ? "正在加载服务端采集配置..."
+                      : "加载完成后可编辑"}
+                </span>
+              </div>
+            </div>
+
+            <div className="admin-actions-row">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => void handleResetRssSyncSettings()}
+                disabled={rssSyncControlsDisabled || rssSyncSettings?.source !== "db"}
+              >
+                <RotateCcw size={13} className={rssSyncResetting ? "spin" : ""} />
+                {rssSyncResetting
+                  ? "恢复中..."
+                  : `恢复默认（${rssSyncSettings?.env_default_interval_seconds ?? 120} 秒）`}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={rssSyncControlsDisabled}
+              >
+                <Save size={13} />
+                {rssSyncSaving ? "保存中..." : "保存采集设置"}
+              </button>
+            </div>
+          </form>
+
+          {rssSyncLoaded && rssSyncSettings?.updated_at && (
+            <div className="admin-meta-foot mono" style={{ marginTop: 10 }}>
+              最近配置更新：{formatDateTime(rssSyncSettings.updated_at)} · 运行模式：
+              {rssSyncSettings.scheduler_enabled ? "内置调度器" : "独立 Worker"}
+            </div>
+          )}
+        </section>
+
+        {/* 右侧：手动采集、重解析与演示数据运维 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Wrench size={16} color="var(--accent-emerald)" />
+              手动采集与数据运维
+            </div>
+            <span className="badge badge-neutral mono">
+              真实 {overview?.stats.real_posts ?? 0} 帖 · 演示{" "}
+              {overview?.stats.demo_posts ?? 0} 帖
+            </span>
+          </div>
+
+          <div className="admin-ops-list">
+            {/* RSS 立即同步 */}
+            <div className="admin-op-card">
+              <div className="admin-op-head">
+                <div>
+                  <div className="admin-op-title">手动触发 RSS 采集</div>
+                  <div className="admin-field-hint">
+                    立即拉取当前配置的 RSS 源并按最新词典与 AI 配置增量解析入库。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleSyncRss}
+                  disabled={syncBusy || syncPending}
+                >
+                  <RefreshCw size={13} className={syncBusy ? "spin" : ""} />
+                  {syncBusy ? "同步中..." : syncPending ? "同步待确认" : "立即同步 RSS"}
+                </button>
+              </div>
+              {overview?.sync_meta?.last_sync_at && (
+                <div className="admin-meta-foot mono">
+                  上次同步：{formatDateTime(overview.sync_meta.last_sync_at)} · 状态：
+                  {overview.sync_meta.status}
+                </div>
+              )}
+              {(syncPending || syncPendingNotice) && (
+                <div className="test-result-box warn">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div className="test-result-body">
+                    <div>
+                      <strong>后台仍在执行，结果待确认</strong>
+                    </div>
+                    <div className="test-result-msg">
+                      {syncPendingNotice || "RSS 同步任务状态待确认，请点击刷新状态核对服务端结果。"}
+                    </div>
+                    <div className="tag-row" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={syncChecking}
+                        onClick={handleCheckSyncStatus}
+                      >
+                        <RefreshCw size={12} className={syncChecking ? "spin" : ""} />
+                        {syncChecking ? "查询中..." : "刷新状态"}
+                      </button>
+                      {syncTrackUnmatched && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={onClearSyncPending}
+                        >
+                          清除待确认状态
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 历史帖子重解析 */}
+            <div className="admin-op-card">
+              <div className="admin-op-head">
+                <div>
+                  <div className="admin-op-title">重解析历史真实帖子</div>
+                  <div className="admin-field-hint">
+                    仅作用于真实交易帖子（不含演示数据）。修改厂家/SKU 规则或行情窗口后，可立即回刷历史原帖并重算中位数、闭环配对与预警。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleReparse()}
+                  disabled={reparseBusy || reparsePending}
+                >
+                  <RotateCcw size={13} className={reparseBusy ? "spin" : ""} />
+                  {reparseBusy ? "重解析中..." : reparsePending ? "重解析待确认" : "执行重解析"}
+                </button>
+              </div>
+              <div className="reparse-filter-grid">
+                <div className="admin-field">
+                  <label htmlFor="reparse-scope">范围（scope）</label>
+                  <select
+                    id="reparse-scope"
+                    className="select-input"
+                    value={reparseScope}
+                    onChange={(e) => setReparseScope(e.target.value as ParserIssueScope)}
+                  >
+                    <option value="all">全量真实帖</option>
+                    <option value="unknown">仅未识别 SKU (unknown)</option>
+                    <option value="general">仅通用兜底 (*:general)</option>
+                    <option value="low_confidence">仅低置信度 (&lt;0.78)</option>
+                    <option value="missing_price">仅缺价帖子</option>
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-days">时间窗</label>
+                  <select
+                    id="reparse-days"
+                    className="select-input"
+                    value={reparseDays}
+                    onChange={(e) => setReparseDays(e.target.value)}
+                  >
+                    <option value="0">全部时间</option>
+                    <option value="7">近 7 天</option>
+                    <option value="30">近 30 天</option>
+                    <option value="90">近 90 天</option>
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-vendor">限定商家</label>
+                  <select
+                    id="reparse-vendor"
+                    className="select-input"
+                    value={reparseVendor}
+                    onChange={(e) => setReparseVendor(e.target.value)}
+                  >
+                    <option value="">全部商家</option>
+                    {vendors.map((v) => (
+                      <option key={v.vendor_id} value={v.name}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="admin-field">
+                  <label htmlFor="reparse-limit">条数上限（0 不限）</label>
+                  <input
+                    id="reparse-limit"
+                    type="number"
+                    min={0}
+                    max={5000}
+                    step={10}
+                    className="text-input mono"
+                    value={reparseLimit}
+                    onChange={(e) => setReparseLimit(e.target.value)}
+                  />
+                </div>
+              </div>
+              <label className="admin-checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={reparseAllowLlm}
+                  onChange={(e) => setReparseAllowLlm(e.target.checked)}
+                />
+                <span>重解析时允许调用 AI 提纯（默认关闭，仅使用本地规则高速回刷）</span>
+              </label>
+              {(reparsePending || reparsePendingNotice) && (
+                <div className="test-result-box warn">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div className="test-result-body">
+                    <div>
+                      <strong>后台仍在执行，结果待确认</strong>
+                    </div>
+                    <div className="test-result-msg">
+                      {reparsePendingNotice || "历史重解析任务状态待确认，请点击刷新状态核对服务端结果。"}
+                    </div>
+                    <div className="tag-row" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={reparseChecking}
+                        onClick={() => void handleCheckReparseStatus()}
+                      >
+                        <RefreshCw size={12} className={reparseChecking ? "spin" : ""} />
+                        {reparseChecking ? "查询中..." : "刷新状态"}
+                      </button>
+                      {reparseTrackUnmatched && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={handleClearReparsePending}
+                        >
+                          清除待确认状态
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {lastReparse && (
+                <div className="test-result-box ok">
+                  <CheckCircle2 size={15} />
+                  <div className="test-result-body mono">
+                    扫描 {lastReparse.total} 帖 · 应用 {lastReparse.applied} 帖 · 交易{" "}
+                    {lastReparse.parsed_trades} 条 · 清理 {lastReparse.removed_trades} 条 · 闭环{" "}
+                    {lastReparse.flip_pairs} 组 · 预警 {lastReparse.alerts} 条
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 本地模式演示数据管理 */}
+            {!effectivePublic && (
+              <div className="admin-op-card">
+                <div className="admin-op-head">
+                  <div>
+                    <div className="admin-op-title">演示数据管理（本地模式）</div>
+                    <div className="admin-field-hint">
+                      演示数据与真实 RSS 数据完全隔离存储，可随时导入或一键清理。
+                    </div>
+                  </div>
+                  <div className="tag-row">
+                    {!hasDemo ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={handleLoadDemo}
+                        disabled={demoBusy}
+                      >
+                        <Database size={13} />
+                        导入演示数据
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={handleClearDemo}
+                        disabled={demoBusy}
+                      >
+                        <Trash2 size={13} />
+                        清空演示数据
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* 子页 2：AI 与运行参数 */}
+      <div
+        className="admin-grid-top"
+        style={{ display: adminSection === "system" ? undefined : "none" }}
+      >
+        {/* 左侧：系统运行参数热配置 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <SlidersHorizontal size={16} color="var(--accent-cyan)" />
+              系统运行参数
+            </div>
+            <div className="rss-sync-badges">
+              <span
+                className={`badge ${
+                  runtimeLoadError
+                    ? "badge-high"
+                    : runtimeSettings?.source === "db"
+                      ? "badge-info"
+                      : "badge-neutral"
+                }`}
+              >
+                {runtimeSourceLabel}
+              </span>
+            </div>
+          </div>
+
+          {runtimeLoadError && (
+            <div className="test-result-box error" style={{ marginBottom: 12 }}>
+              <XCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              <div className="test-result-body">
+                <div className="test-result-msg">{runtimeLoadError}</div>
+                <div className="tag-row" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void loadRuntimeSettings()}
+                    disabled={runtimeLoading || runtimeResetting}
+                  >
+                    <RefreshCw size={12} className={runtimeLoading ? "spin" : ""} />
+                    {runtimeLoading ? "加载中..." : "重试加载"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleResetRuntimeSettings({ forceFromError: true })}
+                    disabled={runtimeLoading || runtimeSaving || runtimeResetting}
+                  >
+                    <RotateCcw size={12} className={runtimeResetting ? "spin" : ""} />
+                    {runtimeResetting ? "恢复中..." : "恢复默认配置"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <form className="admin-form" onSubmit={handleSaveRuntimeSettings}>
+            {/* 1. 行情中位数窗口天数 */}
+            <div className="admin-field">
+              <label htmlFor="runtime-median-window">行情中位数窗口天数（7 ~ 365 天）</label>
+              <div className="rss-sync-preset-row">
+                {RUNTIME_MEDIAN_WINDOW_PRESETS.map((preset) => {
+                  const active =
+                    runtimeLoaded && Number(runtimeMedianWindow.trim()) === preset.days;
+                  return (
+                    <button
+                      key={preset.days}
+                      type="button"
+                      className={`btn btn-sm rss-sync-preset-btn ${active ? "active" : ""}`}
+                      onClick={() => setRuntimeMedianWindow(String(preset.days))}
+                      disabled={runtimeControlsDisabled}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="rss-sync-input-row">
+                <input
+                  id="runtime-median-window"
+                  type="number"
+                  min={7}
+                  max={365}
+                  step={1}
+                  className="text-input mono rss-sync-number-input"
+                  value={runtimeMedianWindow}
+                  onChange={(e) => setRuntimeMedianWindow(e.target.value)}
+                  disabled={runtimeControlsDisabled}
+                />
+                <span className="admin-field-hint">
+                  保存后趋势/对比/概览即时生效；如需按新窗口重算历史预警，可在「采集与运维」执行重解析。
+                </span>
+              </div>
+            </div>
+
+            {/* 2. RSS 采集源地址 */}
+            <div className="admin-field">
+              <label htmlFor="runtime-rss-url">RSS 采集源地址</label>
+              <input
+                id="runtime-rss-url"
+                type="url"
+                className="text-input mono"
+                placeholder="https://rss.nodeseek.com/"
+                value={runtimeRssUrl}
+                onChange={(e) => setRuntimeRssUrl(e.target.value)}
+                disabled={runtimeControlsDisabled}
+              />
+              <div className="admin-field-hint">
+                须为 <code>http://</code> / <code>https://</code> 公开地址（最长 2048 字符），默认禁止私网/本机及重定向至内网以防 SSRF。
+              </div>
+            </div>
+
+            {/* 3. 展示与日聚合时区 */}
+            <div className="admin-field">
+              <label htmlFor="runtime-display-timezone">展示与日聚合时区（IANA）</label>
+              <div className="rss-sync-preset-row">
+                {RUNTIME_TIMEZONE_PRESETS.map((tz) => {
+                  const active = runtimeLoaded && runtimeTimezone.trim() === tz;
+                  return (
+                    <button
+                      key={tz}
+                      type="button"
+                      className={`btn btn-sm rss-sync-preset-btn mono ${active ? "active" : ""}`}
+                      onClick={() => setRuntimeTimezone(tz)}
+                      disabled={runtimeControlsDisabled}
+                    >
+                      {tz}
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                id="runtime-display-timezone"
+                type="text"
+                className="text-input mono"
+                placeholder="Asia/Shanghai"
+                value={runtimeTimezone}
+                onChange={(e) => setRuntimeTimezone(e.target.value)}
+                disabled={runtimeControlsDisabled}
+              />
+              <div className="admin-field-hint">
+                控制趋势日线聚合、简报期次归属、推送静默时段与 AI 日配额统计自然日；支持直接输入任意合法 IANA 时区名。
+              </div>
+            </div>
+
+            {/* 4. 管理员登录有效期 */}
+            <div className="admin-field">
+              <label htmlFor="runtime-session-ttl">管理员登录有效期（1 ~ 2160 小时）</label>
+              <div className="rss-sync-preset-row">
+                {RUNTIME_SESSION_TTL_PRESETS.map((preset) => {
+                  const active =
+                    runtimeLoaded && Number(runtimeSessionTtl.trim()) === preset.hours;
+                  return (
+                    <button
+                      key={preset.hours}
+                      type="button"
+                      className={`btn btn-sm rss-sync-preset-btn ${active ? "active" : ""}`}
+                      onClick={() => setRuntimeSessionTtl(String(preset.hours))}
+                      disabled={runtimeControlsDisabled}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="rss-sync-input-row">
+                <input
+                  id="runtime-session-ttl"
+                  type="number"
+                  min={1}
+                  max={2160}
+                  step={1}
+                  className="text-input mono rss-sync-number-input"
+                  value={runtimeSessionTtl}
+                  onChange={(e) => setRuntimeSessionTtl(e.target.value)}
+                  disabled={runtimeControlsDisabled}
+                />
+                <span className="admin-field-hint mono">
+                  {runtimeLoaded
+                    ? `${formatSessionTtlHint(runtimeSessionTtl)}（对新登录与改密后的会话立即生效）`
+                    : runtimeLoading
+                      ? "正在加载服务端运行参数..."
+                      : "加载完成后可编辑"}
+                </span>
+              </div>
+            </div>
+
+            <div className="admin-actions-row">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => void handleResetRuntimeSettings()}
+                disabled={runtimeControlsDisabled || runtimeSettings?.source !== "db"}
+              >
+                <RotateCcw size={13} className={runtimeResetting ? "spin" : ""} />
+                {runtimeResetting ? "恢复中..." : "恢复默认"}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={runtimeControlsDisabled}
+              >
+                <Save size={13} />
+                {runtimeSaving ? "保存中..." : "保存运行参数"}
+              </button>
+            </div>
+          </form>
+
+          {runtimeLoaded && runtimeSettings?.updated_at && (
+            <div className="admin-meta-foot mono" style={{ marginTop: 10 }}>
+              最近配置更新：{formatDateTime(runtimeSettings.updated_at)}
+            </div>
+          )}
+        </section>
+
+        {/* 右侧：AI API 配置 */}
         <section className="panel">
           <div className="panel-header">
             <div className="panel-title">
@@ -2448,418 +3670,32 @@ export function AdminTab({
           </form>
         </section>
 
-        {/* 分区 3：数据采集与维护操作 */}
-        <section className="panel">
-          <div className="panel-header">
-            <div className="panel-title">
-              <Wrench size={16} color="var(--accent-emerald)" />
-              数据采集与维护操作
-            </div>
-            <span className="badge badge-neutral mono">
-              真实 {overview?.stats.real_posts ?? 0} 帖 · 演示{" "}
-              {overview?.stats.demo_posts ?? 0} 帖
-            </span>
-          </div>
+        {/* 子页 2 结束 */}
+      </div>
 
-          <div className="admin-ops-list">
-            {/* RSS 立即同步 */}
-            <div className="admin-op-card">
-              <div className="admin-op-head">
-                <div>
-                  <div className="admin-op-title">手动触发 RSS 采集</div>
-                  <div className="admin-field-hint">
-                    立即拉取 NodeSeek 官方公开 RSS 并按当前最新词典与 AI 配置增量解析入库。
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleSyncRss}
-                  disabled={syncBusy || syncPending}
-                >
-                  <RefreshCw size={13} className={syncBusy ? "spin" : ""} />
-                  {syncBusy ? "同步中..." : syncPending ? "同步待确认" : "立即同步 RSS"}
-                </button>
-              </div>
-              {overview?.sync_meta?.last_sync_at && (
-                <div className="admin-meta-foot mono">
-                  上次同步：{formatDateTime(overview.sync_meta.last_sync_at)} · 状态：
-                  {overview.sync_meta.status}
-                </div>
-              )}
-              {(syncPending || syncPendingNotice) && (
-                <div className="test-result-box warn">
-                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                  <div className="test-result-body">
-                    <div>
-                      <strong>后台仍在执行，结果待确认</strong>
-                    </div>
-                    <div className="test-result-msg">
-                      {syncPendingNotice || "RSS 同步任务状态待确认，请点击刷新状态核对服务端结果。"}
-                    </div>
-                    <div className="tag-row" style={{ marginTop: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={syncChecking}
-                        onClick={handleCheckSyncStatus}
-                      >
-                        <RefreshCw size={12} className={syncChecking ? "spin" : ""} />
-                        {syncChecking ? "查询中..." : "刷新状态"}
-                      </button>
-                      {syncTrackUnmatched && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={onClearSyncPending}
-                        >
-                          清除待确认状态
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+      {/* 子页 3：行情简报 */}
+      <div style={{ display: adminSection === "digest" ? undefined : "none" }}>
+        <AdminDigestSection
+          onNotify={onNotify}
+          onDataChanged={onDataChanged}
+          onSettingsChange={setDigestSettingsSummary}
+        />
+      </div>
 
-            {/* 定时自动采集设置 */}
-            {(() => {
-              const rssSyncControlsDisabled =
-                !rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting;
-              return (
-                <div className="admin-op-card">
-                  <div className="admin-op-head">
-                    <div>
-                      <div className="admin-op-title">定时自动采集设置</div>
-                      <div className="admin-field-hint">
-                        在线调整后台 RSS 自动采集频次与启停状态，保存后无需重启{" "}
-                        {rssSyncSettings?.scheduler_enabled === false
-                          ? "独立 Worker（约 5 秒内热生效）"
-                          : "Web 内置调度器与独立 Worker（立即热生效）"}
-                        。
-                      </div>
-                    </div>
-                    <div className="rss-sync-badges">
-                      {rssSyncLoading && !rssSyncLoaded ? (
-                        <span className="badge badge-neutral">加载中...</span>
-                      ) : rssSyncLoadError ? (
-                        <span className="badge badge-high">读取失败</span>
-                      ) : rssSyncLoaded && rssSyncSettings ? (
-                        <>
-                          <span
-                            className={`badge ${
-                              rssSyncSettings.enabled ? "badge-low" : "badge-medium"
-                            } mono`}
-                          >
-                            {rssSyncSettings.enabled
-                              ? `定时运行中 · 每 ${rssSyncSettings.interval_seconds} 秒`
-                              : "定时已暂停"}
-                          </span>
-                          <span className="badge badge-info">
-                            {rssSyncSettings.source === "db" ? "数据库热配置" : "环境变量默认"}
-                          </span>
-                        </>
-                      ) : (
-                        <span className="badge badge-neutral">待加载</span>
-                      )}
-                    </div>
-                  </div>
+      {/* 子页 4：推送通知与订阅 */}
+      <div style={{ display: adminSection === "notify" ? undefined : "none" }}>
+        <AdminNotifySection
+          vendors={vendors}
+          onAuthError={childAuthErrorHandler}
+          onNotify={onNotify}
+        />
+      </div>
 
-                  {rssSyncLoadError && (
-                    <div className="test-result-box error">
-                      <XCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                      <div className="test-result-body">
-                        <div className="test-result-msg">{rssSyncLoadError}</div>
-                        <div className="tag-row" style={{ marginTop: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => void loadRssSyncSettings()}
-                            disabled={rssSyncLoading}
-                          >
-                            <RefreshCw size={12} className={rssSyncLoading ? "spin" : ""} />
-                            {rssSyncLoading ? "加载中..." : "重试加载"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  <form className="admin-form" onSubmit={handleSaveRssSyncSettings}>
-                    <label className="admin-checkbox-line">
-                      <input
-                        type="checkbox"
-                        checked={rssSyncEnabled}
-                        onChange={(e) => setRssSyncEnabled(e.target.checked)}
-                        disabled={rssSyncControlsDisabled}
-                      />
-                      <span>启用定时自动采集</span>
-                    </label>
-
-                    {rssSyncLoaded && !rssSyncEnabled && (
-                      <div className="test-result-box warn">
-                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                        <div className="test-result-body">
-                          <div className="test-result-msg">
-                            暂停后将停止后台自动拉取，但仍可随时手动点击「立即同步 RSS」，且不会影响容器健康检查与定时简报。
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="admin-field">
-                      <label>快捷频次选择</label>
-                      <div className="rss-sync-preset-row">
-                        {RSS_SYNC_INTERVAL_PRESETS.map((preset) => {
-                          const active =
-                            rssSyncLoaded && Number(rssSyncInterval.trim()) === preset.seconds;
-                          return (
-                            <button
-                              key={preset.seconds}
-                              type="button"
-                              className={`btn btn-sm rss-sync-preset-btn ${active ? "active" : ""}`}
-                              onClick={() => setRssSyncInterval(String(preset.seconds))}
-                              disabled={rssSyncControlsDisabled}
-                            >
-                              {preset.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="admin-field">
-                      <label htmlFor="rss-sync-interval-input">自定义采集间隔（秒，30 ~ 86400）</label>
-                      <div className="rss-sync-input-row">
-                        <input
-                          id="rss-sync-interval-input"
-                          type="number"
-                          className="text-input mono rss-sync-number-input"
-                          min={30}
-                          max={86400}
-                          step={1}
-                          value={rssSyncInterval}
-                          onChange={(e) => setRssSyncInterval(e.target.value)}
-                          disabled={rssSyncControlsDisabled}
-                        />
-                        <span className="admin-field-hint mono">
-                          {rssSyncLoaded
-                            ? formatRssSyncIntervalHint(rssSyncInterval)
-                            : rssSyncLoading
-                            ? "正在加载服务端采集配置..."
-                            : "加载完成后可编辑"}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="admin-actions-row">
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => void handleResetRssSyncSettings()}
-                        disabled={
-                          rssSyncControlsDisabled || rssSyncSettings?.source !== "db"
-                        }
-                      >
-                        <RotateCcw size={13} className={rssSyncResetting ? "spin" : ""} />
-                        {rssSyncResetting
-                          ? "恢复中..."
-                          : `恢复默认（${rssSyncSettings?.env_default_interval_seconds ?? 120} 秒）`}
-                      </button>
-                      <button
-                        type="submit"
-                        className="btn btn-primary"
-                        disabled={rssSyncControlsDisabled}
-                      >
-                        <Save size={13} />
-                        {rssSyncSaving ? "保存中..." : "保存采集设置"}
-                      </button>
-                    </div>
-                  </form>
-
-                  {rssSyncLoaded && rssSyncSettings?.updated_at && (
-                    <div className="admin-meta-foot mono">
-                      最近配置更新：{formatDateTime(rssSyncSettings.updated_at)} · 运行模式：
-                      {rssSyncSettings.scheduler_enabled ? "内置调度器" : "独立 Worker"}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* 历史帖子重解析 */}
-            <div className="admin-op-card">
-              <div className="admin-op-head">
-                <div>
-                  <div className="admin-op-title">重解析历史真实帖子</div>
-                  <div className="admin-field-hint">
-                    仅作用于真实交易帖子（不含演示数据）。新增或修改厂家/SKU 规则后，可立即回刷历史原帖并重算行情中位数、闭环配对与预警。
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleReparse()}
-                  disabled={reparseBusy || reparsePending}
-                >
-                  <RotateCcw size={13} className={reparseBusy ? "spin" : ""} />
-                  {reparseBusy ? "重解析中..." : reparsePending ? "重解析待确认" : "执行重解析"}
-                </button>
-              </div>
-              <div className="reparse-filter-grid">
-                <div className="admin-field">
-                  <label htmlFor="reparse-scope">范围（scope）</label>
-                  <select
-                    id="reparse-scope"
-                    className="select-input"
-                    value={reparseScope}
-                    onChange={(e) => setReparseScope(e.target.value as ParserIssueScope)}
-                  >
-                    <option value="all">全量真实帖</option>
-                    <option value="unknown">仅未识别 SKU (unknown)</option>
-                    <option value="general">仅通用兜底 (*:general)</option>
-                    <option value="low_confidence">仅低置信度 (&lt;0.78)</option>
-                    <option value="missing_price">仅缺价帖子</option>
-                  </select>
-                </div>
-                <div className="admin-field">
-                  <label htmlFor="reparse-days">时间窗</label>
-                  <select
-                    id="reparse-days"
-                    className="select-input"
-                    value={reparseDays}
-                    onChange={(e) => setReparseDays(e.target.value)}
-                  >
-                    <option value="0">全部时间</option>
-                    <option value="7">近 7 天</option>
-                    <option value="30">近 30 天</option>
-                    <option value="90">近 90 天</option>
-                  </select>
-                </div>
-                <div className="admin-field">
-                  <label htmlFor="reparse-vendor">限定商家</label>
-                  <select
-                    id="reparse-vendor"
-                    className="select-input"
-                    value={reparseVendor}
-                    onChange={(e) => setReparseVendor(e.target.value)}
-                  >
-                    <option value="">全部商家</option>
-                    {vendors.map((v) => (
-                      <option key={v.vendor_id} value={v.name}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="admin-field">
-                  <label htmlFor="reparse-limit">条数上限（0 不限）</label>
-                  <input
-                    id="reparse-limit"
-                    type="number"
-                    min={0}
-                    max={5000}
-                    step={10}
-                    className="text-input mono"
-                    value={reparseLimit}
-                    onChange={(e) => setReparseLimit(e.target.value)}
-                  />
-                </div>
-              </div>
-              <label className="admin-checkbox-line">
-                <input
-                  type="checkbox"
-                  checked={reparseAllowLlm}
-                  onChange={(e) => setReparseAllowLlm(e.target.checked)}
-                />
-                <span>重解析时允许调用 AI 提纯（默认关闭，仅使用本地规则高速回刷）</span>
-              </label>
-              {(reparsePending || reparsePendingNotice) && (
-                <div className="test-result-box warn">
-                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                  <div className="test-result-body">
-                    <div>
-                      <strong>后台仍在执行，结果待确认</strong>
-                    </div>
-                    <div className="test-result-msg">
-                      {reparsePendingNotice || "历史重解析任务状态待确认，请点击刷新状态核对服务端结果。"}
-                    </div>
-                    <div className="tag-row" style={{ marginTop: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={reparseChecking}
-                        onClick={() => void handleCheckReparseStatus()}
-                      >
-                        <RefreshCw size={12} className={reparseChecking ? "spin" : ""} />
-                        {reparseChecking ? "查询中..." : "刷新状态"}
-                      </button>
-                      {reparseTrackUnmatched && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={handleClearReparsePending}
-                        >
-                          清除待确认状态
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-              {lastReparse && (
-                <div className="test-result-box ok">
-                  <CheckCircle2 size={15} />
-                  <div className="test-result-body mono">
-                    扫描 {lastReparse.total} 帖 · 应用 {lastReparse.applied} 帖 · 交易{" "}
-                    {lastReparse.parsed_trades} 条 · 清理 {lastReparse.removed_trades} 条 · 闭环{" "}
-                    {lastReparse.flip_pairs} 组 · 预警 {lastReparse.alerts} 条
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 本地模式演示数据管理 */}
-            {!effectivePublic && (
-              <div className="admin-op-card">
-                <div className="admin-op-head">
-                  <div>
-                    <div className="admin-op-title">演示数据管理（本地模式）</div>
-                    <div className="admin-field-hint">
-                      演示数据与真实 RSS 数据完全隔离存储，可随时导入或一键清理。
-                    </div>
-                  </div>
-                  <div className="tag-row">
-                    {!hasDemo ? (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={handleLoadDemo}
-                        disabled={demoBusy}
-                      >
-                        <Database size={13} />
-                        导入演示数据
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={handleClearDemo}
-                        disabled={demoBusy}
-                      >
-                        <Trash2 size={13} />
-                        清空演示数据
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-
-        <AdminDigestSection onNotify={onNotify} onDataChanged={onDataChanged} />
-
+      {/* 子页 7：账号与安全 */}
+      <div
+        className="admin-grid-top"
+        style={{ display: adminSection === "security" ? undefined : "none" }}
+      >
         {/* 账号与安全 */}
         <section className="panel">
           <div className="panel-header">
@@ -3034,6 +3870,55 @@ export function AdminTab({
               </div>
             </form>
           ) : null}
+        </section>
+
+        {/* 认证与会话安全说明 */}
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <KeyRound size={16} color="var(--accent-emerald)" />
+              认证与会话安全说明
+            </div>
+            <span className="badge badge-info">安全基线</span>
+          </div>
+          <div className="admin-ops-list">
+            <div className="admin-op-card">
+              <div className="admin-op-title">当前会话与凭据机制</div>
+              <div className="admin-field-hint">
+                管理员密码采用 <code>scrypt</code> 随机盐哈希存储；登录会话采用 <code>HttpOnly</code> +{" "}
+                <code>SameSite=Lax</code> Cookie，数据库仅保存 SHA-256 摘要，写请求强制校验同源与 CSRF 头。
+              </div>
+              <div className="admin-meta-foot mono">
+                当前认证方式：{authBadgeText}
+                {runtimeLoaded && runtimeSettings
+                  ? ` · 新会话有效期：${runtimeSettings.session_ttl_hours} 小时`
+                  : ""}
+              </div>
+              <div className="tag-row" style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setAdminSection("system")}
+                >
+                  <SlidersHorizontal size={12} />
+                  调整登录有效期
+                </button>
+              </div>
+            </div>
+
+            <div className="admin-op-card">
+              <div className="admin-op-title">服务器运维 CLI 常用命令</div>
+              <div className="admin-field-hint">
+                如忘记密码或需在无浏览器环境下查看账号状态，可在服务端直接执行：
+              </div>
+              <div className="admin-code-box mono">
+                <div># 强制重置密码并吊销全部存量登录会话</div>
+                <div>python -m app.admin_cli reset-password</div>
+                <div style={{ marginTop: 6 }}># 查看初始化状态与活跃会话数量</div>
+                <div>python -m app.admin_cli status</div>
+              </div>
+            </div>
+          </div>
         </section>
       </div>
 
@@ -3519,7 +4404,24 @@ export function AdminTab({
         </div>
       </section>
 
-      <div style={{ display: adminSection === "vendors" ? undefined : "none" }}>
+      {/* 子页 6：解析质量与调试（含动态汇率与非 VPS 过滤词） */}
+      <div
+        className="admin-stack-section"
+        style={{ display: adminSection === "parser" ? undefined : "none" }}
+      >
+        <AdminParserSection
+          vendors={vendors}
+          reparseBusy={reparseBusy}
+          reparsePending={reparsePending}
+          reparsePendingNotice={reparsePendingNotice}
+          reparseChecking={reparseChecking}
+          lastReparse={lastReparse}
+          reparseFinishSeq={reparseFinishSeq}
+          onTriggerReparse={executeReparse}
+          onCheckReparseStatus={handleCheckReparseStatus}
+          onAuthError={childAuthErrorHandler}
+          onNotify={onNotify}
+        />
         <AdminRuntimeRulesSection
           onAuthError={childAuthErrorHandler}
           onDataChanged={onDataChanged}

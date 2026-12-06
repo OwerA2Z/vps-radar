@@ -241,5 +241,51 @@ describe("api auth requests, credentials and CSRF headers", () => {
     expect(delInit.credentials).toBe("same-origin");
     expect((delInit.headers as Headers).get("Authorization")).toBe("Bearer rss-ops-token");
     expect((delInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+
+    await api.toggleAdminRssSyncEnabled(false);
+    const [patchUrl, patchInit] = fetchMock.mock.calls[3] as [string, RequestInit];
+    expect(patchUrl).toBe("/api/admin/settings/rss-sync/enabled");
+    expect(patchInit.method).toBe("PATCH");
+    expect(patchInit.credentials).toBe("same-origin");
+    expect((patchInit.headers as Headers).get("Authorization")).toBe("Bearer rss-ops-token");
+    expect((patchInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect((patchInit.headers as Headers).get("Content-Type")).toBe("application/json");
+    expect(patchInit.body).toBe(JSON.stringify({ enabled: false }));
+  });
+
+  it("calls GET/PUT/DELETE /api/admin/settings/runtime with expected headers and payload", async () => {
+    setAdminToken("runtime-ops-token");
+
+    await api.getAdminRuntimeSettings();
+    const [getUrl, getInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(getUrl).toBe("/api/admin/settings/runtime");
+    expect(getInit.method).toBeUndefined();
+    expect(getInit.credentials).toBe("same-origin");
+    expect((getInit.headers as Headers).get("Authorization")).toBe("Bearer runtime-ops-token");
+    expect((getInit.headers as Headers).get("X-Requested-With")).toBeNull();
+
+    const payload = {
+      median_window_days: 45,
+      rss_url: "https://rss.example.com/feed.xml",
+      display_timezone: "UTC",
+      session_ttl_hours: 72,
+    };
+    await api.updateAdminRuntimeSettings(payload);
+    const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(putUrl).toBe("/api/admin/settings/runtime");
+    expect(putInit.method).toBe("PUT");
+    expect(putInit.credentials).toBe("same-origin");
+    expect((putInit.headers as Headers).get("Authorization")).toBe("Bearer runtime-ops-token");
+    expect((putInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect((putInit.headers as Headers).get("Content-Type")).toBe("application/json");
+    expect(putInit.body).toBe(JSON.stringify(payload));
+
+    await api.resetAdminRuntimeSettings();
+    const [delUrl, delInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(delUrl).toBe("/api/admin/settings/runtime");
+    expect(delInit.method).toBe("DELETE");
+    expect(delInit.credentials).toBe("same-origin");
+    expect((delInit.headers as Headers).get("Authorization")).toBe("Bearer runtime-ops-token");
+    expect((delInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
   });
 });

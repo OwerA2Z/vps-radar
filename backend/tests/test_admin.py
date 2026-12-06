@@ -3889,6 +3889,595 @@ def test_rss_sync_settings_sqlite_literal_file_prefix_and_uri_mode(tmp_path, mon
         dispose_all_engines()
 
 
+def test_admin_runtime_settings_api_validation_and_error_states(tmp_path, monkeypatch):
+    from sqlalchemy import text
+    from app.admin_store import RUNTIME_SETTINGS_KEY
+    from app.db import dialect_insert, get_engine
+
+    # 1. 公开模式无认证 -> 403
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="runtime_sec.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
+    with TestClient(app) as client:
+        assert client.get("/api/admin/settings/runtime").status_code == 403
+        assert (
+            client.put(
+                "/api/admin/settings/runtime",
+                json={
+                    "median_window_days": 30,
+                    "rss_url": "https://rss.nodeseek.com/",
+                    "display_timezone": "Asia/Shanghai",
+                    "session_ttl_hours": 168,
+                },
+            ).status_code
+            == 403
+        )
+        assert client.delete("/api/admin/settings/runtime").status_code == 403
+
+    # 2. 带令牌鉴权：未带 401，带正确令牌 200
+    db_path = _setup_env(
+        tmp_path, monkeypatch, db_name="runtime_api.db", public_mode="1", admin_token="rt-secret-tok"
+    )
+    monkeypatch.delenv("MEDIAN_WINDOW_DAYS", raising=False)
+    monkeypatch.delenv("NODESEEK_RSS_URL", raising=False)
+    monkeypatch.delenv("DISPLAY_TIMEZONE", raising=False)
+    monkeypatch.delenv("SESSION_TTL_HOURS", raising=False)
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    headers = {"Authorization": "Bearer rt-secret-tok"}
+
+    with TestClient(app) as client:
+        assert client.get("/api/admin/settings/runtime").status_code == 401
+        r0 = client.get("/api/admin/settings/runtime", headers=headers)
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["source"] == "default"
+        assert d0["median_window_days"] == 30
+        assert d0["rss_url"] == "https://rss.nodeseek.com/"
+        assert d0["display_timezone"] == "Asia/Shanghai"
+        assert d0["session_ttl_hours"] == 168
+        assert d0["env_defaults"] == {
+            "median_window_days": 30,
+            "rss_url": "https://rss.nodeseek.com/",
+            "display_timezone": "Asia/Shanghai",
+            "session_ttl_hours": 168,
+        }
+
+        base_valid = {
+            "median_window_days": 45,
+            "rss_url": "https://rss.example.com/feed.xml?lang=zh",
+            "display_timezone": "UTC",
+            "session_ttl_hours": 48,
+        }
+
+        # 缺字段 / 越界 / bool 混入 / 非法时区 / 危险 URL 均返回 422
+        invalid_payloads = [
+            {k: v for k, v in base_valid.items() if k != "median_window_days"},
+            {k: v for k, v in base_valid.items() if k != "rss_url"},
+            {k: v for k, v in base_valid.items() if k != "display_timezone"},
+            {k: v for k, v in base_valid.items() if k != "session_ttl_hours"},
+            {**base_valid, "median_window_days": 6},
+            {**base_valid, "median_window_days": 366},
+            {**base_valid, "median_window_days": True},
+            {**base_valid, "session_ttl_hours": 0},
+            {**base_valid, "session_ttl_hours": 2161},
+            {**base_valid, "session_ttl_hours": False},
+            {**base_valid, "display_timezone": "Mars/Invalid_Zone"},
+            {**base_valid, "display_timezone": "../UTC"},
+            {**base_valid, "display_timezone": "   "},
+            {**base_valid, "display_timezone": "Asia/Shan ghai"},
+            {**base_valid, "display_timezone": "Asia/Shanghai\n"},
+            {**base_valid, "rss_url": "http://127.0.0.1:8080/rss"},
+            {**base_valid, "rss_url": "http://10.0.0.5/rss"},
+            {**base_valid, "rss_url": "http://169.254.169.254/latest"},
+            {**base_valid, "rss_url": "https://user:pass@rss.example.com/feed"},
+            {**base_valid, "rss_url": "file:///etc/passwd"},
+            {**base_valid, "rss_url": "   "},
+        ]
+        for bad in invalid_payloads:
+            resp = client.put("/api/admin/settings/runtime", headers=headers, json=bad)
+            assert resp.status_code == 422, f"expected 422 for {bad}, got {resp.status_code}: {resp.text}"
+
+        # 合法保存
+        r_save = client.put("/api/admin/settings/runtime", headers=headers, json=base_valid)
+        assert r_save.status_code == 200
+        saved = r_save.json()
+        assert saved["source"] == "db"
+        assert saved["median_window_days"] == 45
+        assert saved["rss_url"] == "https://rss.example.com/feed.xml?lang=zh"
+        assert saved["display_timezone"] == "UTC"
+        assert saved["session_ttl_hours"] == 48
+        assert saved["updated_at"] is not None
+
+        # DB 中坏 JSON -> GET 严格返回 503（不降级伪造默认值）
+        engine = get_engine(db_path=db_path)
+        with engine.begin() as conn:
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RUNTIME_SETTINGS_KEY,
+                value_json="{corrupted-json",
+                updated_at="2026-04-01T00:00:00+00:00",
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+            )
+            conn.execute(stmt)
+        r_bad_json = client.get("/api/admin/settings/runtime", headers=headers)
+        assert r_bad_json.status_code == 503
+
+        # 缺表 -> GET 严格返回 503
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE app_settings RENAME TO app_settings_bak"))
+            conn.commit()
+        try:
+            r_missing = client.get("/api/admin/settings/runtime", headers=headers)
+            assert r_missing.status_code == 503
+        finally:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE app_settings_bak RENAME TO app_settings"))
+                conn.commit()
+
+        # 恢复默认
+        r_del = client.delete("/api/admin/settings/runtime", headers=headers)
+        assert r_del.status_code == 200
+        d_del = r_del.json()
+        assert d_del["source"] == "default"
+        assert d_del["median_window_days"] == 30
+        assert d_del["display_timezone"] == "Asia/Shanghai"
+        assert d_del["session_ttl_hours"] == 168
+
+
+def test_admin_runtime_settings_hot_reload_end_to_end(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from app import admin_auth as admin_auth_mod
+    from app import digest as digest_mod
+    from app import notifier as notifier_mod
+    from app.db import admin_sessions
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="runtime_e2e.db", public_mode="0", admin_token="")
+    monkeypatch.delenv("MEDIAN_WINDOW_DAYS", raising=False)
+    monkeypatch.delenv("DISPLAY_TIMEZONE", raising=False)
+    monkeypatch.delenv("SESSION_TTL_HOURS", raising=False)
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "0")
+
+    # 写入跨 20 天的交易样本（3 条近 10 天溢价 100，3 条 20 天前溢价 300）与跨零点时间点
+    posts = [
+        {
+            "post_id": "rt-old-1",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "s1",
+            "link": "https://www.nodeseek.com/post-9101-1",
+            "pub_date": "2026-03-01T18:00:00+00:00",
+        },
+        {
+            "post_id": "rt-old-2",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "s2",
+            "link": "https://www.nodeseek.com/post-9102-1",
+            "pub_date": "2026-03-02T18:00:00+00:00",
+        },
+        {
+            "post_id": "rt-old-3",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "s3",
+            "link": "https://www.nodeseek.com/post-9103-1",
+            "pub_date": "2026-03-03T18:00:00+00:00",
+        },
+        {
+            "post_id": "rt-new-1",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "s4",
+            "link": "https://www.nodeseek.com/post-9104-1",
+            "pub_date": "2026-03-25T18:00:00+00:00",
+        },
+        {
+            "post_id": "rt-new-2",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "s5",
+            "link": "https://www.nodeseek.com/post-9105-1",
+            "pub_date": "2026-03-26T18:00:00+00:00",
+        },
+        {
+            "post_id": "rt-new-3",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "s6",
+            "link": "https://www.nodeseek.com/post-9106-1",
+            "pub_date": "2026-03-27T18:00:00+00:00",
+        },
+    ]
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(conn, posts, is_demo=0, allow_llm=False)
+
+    # 先创建管理员账号供登录有效期热生效验证
+    admin_auth_mod.create_initial_admin("rtadmin", "StrongPass#2026", db_path=db_path)
+
+    with TestClient(app) as client:
+        # 1. 登录（默认 168h）
+        r_login1 = client.post(
+            "/api/admin/auth/login",
+            json={"username": "rtadmin", "password": "StrongPass#2026"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert r_login1.status_code == 200
+        set_cookie1 = r_login1.headers.get("set-cookie", "")
+        assert "Max-Age=604800" in set_cookie1
+
+        csrf_headers = {"X-Requested-With": "XMLHttpRequest", "Origin": "http://testserver"}
+
+        # 默认 30 天窗口（含全部 6 条：100,100,100,300,300,300 -> 中位数 200）& Asia/Shanghai
+        tr0 = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=real&days=90").json()
+        assert tr0["timezone"] == "Asia/Shanghai"
+        assert tr0["sku"]["baseline_window_days"] == 30
+        assert tr0["sku"]["baseline_median_cny"] == 200.0
+
+        # 2. 热更新：窗口改为 7 天、时区改为 UTC、登录有效期改为 12 小时
+        r_put = client.put(
+            "/api/admin/settings/runtime",
+            headers=csrf_headers,
+            json={
+                "median_window_days": 7,
+                "rss_url": "https://rss.nodeseek.com/",
+                "display_timezone": "UTC",
+                "session_ttl_hours": 12,
+            },
+        )
+        assert r_put.status_code == 200
+
+        # 趋势接口立即反映新时区 UTC 与 7 天窗口（仅含近 7 天 3 条 100 -> 中位数 100）
+        tr1 = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=real&days=90").json()
+        assert tr1["timezone"] == "UTC"
+        assert tr1["sku"]["baseline_window_days"] == 7
+        assert tr1["sku"]["baseline_median_cny"] == 100.0
+
+        # 概览接口立即反映 7 天窗口（DMIT 卡片中位数变为 100）
+        ov1 = client.get("/api/overview?mode=real").json()
+        dmit_card = next(c for c in ov1["featured_vendors"] if c["vendor"] == "DMIT")
+        assert dmit_card["median_premium_cny"] == 100.0
+
+        # 简报自然日与推送静默时段立即按新时区 UTC 生效
+        # 2026-03-27T18:00:00Z 在 UTC 是 2026-03-27 18:00，在 Asia/Shanghai 是 2026-03-28 02:00
+        utc_dt = datetime(2026, 3, 27, 18, 0, 0, tzinfo=timezone.utc)
+        dkey_utc, label_utc = digest_mod.compute_digest_key("daily", 0, utc_dt, db_path=db_path)
+        assert dkey_utc == "daily:0:2026-03-27"
+        assert label_utc == "2026-03-27"
+        quiet_rules = {
+            "quiet_hours_enabled": True,
+            "quiet_hours_start": "01:00",
+            "quiet_hours_end": "03:00",
+        }
+        # UTC 18:00 不在 01:00~03:00 静默窗口内
+        assert notifier_mod.is_in_quiet_hours(quiet_rules, now_dt=utc_dt, db_path=db_path) is False
+
+        # 重新登录：Cookie Max-Age 与 DB expires_at 均按 12 小时 (43200s) 生效
+        r_login2 = client.post(
+            "/api/admin/auth/login",
+            json={"username": "rtadmin", "password": "StrongPass#2026"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert r_login2.status_code == 200
+        set_cookie2 = r_login2.headers.get("set-cookie", "")
+        assert "Max-Age=43200" in set_cookie2
+        with get_conn(db_path) as conn:
+            sess_rows = conn.execute(
+                select(admin_sessions.c.created_at, admin_sessions.c.expires_at).order_by(
+                    admin_sessions.c.created_at.desc()
+                )
+            ).mappings().all()
+        latest_created = datetime.fromisoformat(sess_rows[0]["created_at"])
+        latest_expires = datetime.fromisoformat(sess_rows[0]["expires_at"])
+        assert int((latest_expires - latest_created).total_seconds()) == 12 * 3600
+
+        # 恢复默认后时区回到 Asia/Shanghai（UTC 18:00 = 上海次日 02:00，落入 01:00~03:00 静默窗）
+        r_reset = client.delete("/api/admin/settings/runtime", headers=csrf_headers)
+        assert r_reset.status_code == 200
+        dkey_sh, _ = digest_mod.compute_digest_key("daily", 0, utc_dt, db_path=db_path)
+        assert dkey_sh == "daily:0:2026-03-28"
+        assert notifier_mod.is_in_quiet_hours(quiet_rules, now_dt=utc_dt, db_path=db_path) is True
+
+
+def test_admin_db_unreachable_returns_503_and_conn_savepoint_isolates_missing_table(tmp_path, monkeypatch):
+    """P1-4 回归：全库不可达时管理鉴权返回脱敏 503；已有事务内 app_settings 缺表经 Savepoint 回滚不污染外层事务。"""
+    from sqlalchemy import text
+    from app.db import get_engine
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="db_down_503.db", public_mode="1", admin_token="tok-503")
+    headers = {"Authorization": "Bearer tok-503"}
+
+    # 1. 模拟全库不可达：get_admin_account 抛 OperationalError -> GET/PUT/DELETE 与 auth/status 均返回 503
+    def broken_get_admin_account(*args, **kwargs):
+        raise OperationalError("SELECT admin_accounts", {}, RuntimeError("connection refused: secret_dsn"))
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(main_mod, "get_admin_account", broken_get_admin_account)
+        for method, path, body in (
+            ("GET", "/api/admin/settings/runtime", None),
+            (
+                "PUT",
+                "/api/admin/settings/runtime",
+                {
+                    "median_window_days": 30,
+                    "rss_url": "https://rss.nodeseek.com/",
+                    "display_timezone": "Asia/Shanghai",
+                    "session_ttl_hours": 168,
+                },
+            ),
+            ("DELETE", "/api/admin/settings/runtime", None),
+            ("GET", "/api/admin/auth/status", None),
+        ):
+            resp = client.request(method, path, headers=headers, json=body)
+            assert resp.status_code == 503, f"{method} {path} expected 503, got {resp.status_code}: {resp.text}"
+            assert "secret_dsn" not in resp.text
+            assert "OperationalError" not in resp.text
+
+    # 2. 已有事务内 app_settings 缺表：Savepoint 回滚后外层事务保持健康，后续查询/提交不中断
+    engine = get_engine(db_path=db_path)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE app_settings RENAME TO app_settings_tmp_bak"))
+    try:
+        with engine.begin() as conn:
+            assert conn.in_transaction()
+            cfg = admin_store.get_effective_runtime_settings_from_conn(conn)
+            assert cfg["median_window_days"] == 30
+            # 外层事务必须仍可执行后续 SQL
+            assert conn.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE app_settings_tmp_bak RENAME TO app_settings"))
+
+
+def test_runtime_settings_multi_worker_cache_key_isolation_without_cache_clear(tmp_path, monkeypatch):
+    """P1-5 回归：修改运行参数但模拟另一 Worker 未清空本地 api_cache，4 个核心读接口仍立刻命中新缓存键返回新窗口与新时区结果。"""
+    from app.admin_store import RUNTIME_SETTINGS_KEY
+    from app.db import dialect_insert, get_engine
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="multi_worker_cache.db", public_mode="0", admin_token="")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "60")
+    monkeypatch.delenv("MEDIAN_WINDOW_DAYS", raising=False)
+    monkeypatch.delenv("DISPLAY_TIMEZONE", raising=False)
+
+    posts = [
+        # DMIT LAX.EB.WEE：3 条旧（溢价 300）+ 3 条近 7 天（溢价 100）
+        {
+            "post_id": "mw-d-old1",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "u1",
+            "link": "https://www.nodeseek.com/post-9201-1",
+            "pub_date": "2026-03-01T18:00:00+00:00",
+        },
+        {
+            "post_id": "mw-d-old2",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "u2",
+            "link": "https://www.nodeseek.com/post-9202-1",
+            "pub_date": "2026-03-02T18:00:00+00:00",
+        },
+        {
+            "post_id": "mw-d-old3",
+            "title": "【出】DMIT LAX.EB.WEE 溢价300",
+            "description": "",
+            "category": "trade",
+            "creator": "u3",
+            "link": "https://www.nodeseek.com/post-9203-1",
+            "pub_date": "2026-03-03T18:00:00+00:00",
+        },
+        {
+            "post_id": "mw-d-new1",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "u4",
+            "link": "https://www.nodeseek.com/post-9204-1",
+            "pub_date": "2026-03-25T18:00:00+00:00",
+        },
+        {
+            "post_id": "mw-d-new2",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "u5",
+            "link": "https://www.nodeseek.com/post-9205-1",
+            "pub_date": "2026-03-26T18:00:00+00:00",
+        },
+        {
+            "post_id": "mw-d-new3",
+            "title": "【出】DMIT LAX.EB.WEE 溢价100",
+            "description": "",
+            "category": "trade",
+            "creator": "u6",
+            "link": "https://www.nodeseek.com/post-9206-1",
+            "pub_date": "2026-03-27T18:00:00+00:00",
+        },
+        # 第二个 SKU 供 compare 接口对比
+        {
+            "post_id": "mw-b-new1",
+            "title": "【出】搬瓦工 MEGA BOX PRO 溢价50",
+            "description": "",
+            "category": "trade",
+            "creator": "u7",
+            "link": "https://www.nodeseek.com/post-9207-1",
+            "pub_date": "2026-03-26T18:00:00+00:00",
+        },
+    ]
+    with get_conn(db_path) as conn:
+        upsert_posts_and_analyze(conn, posts, is_demo=0, allow_llm=False)
+
+    api_cache.clear()
+    with TestClient(app) as client:
+        # 1. 在默认 30 天 + Asia/Shanghai 下热身 4 个接口写入内存缓存
+        ov0 = client.get("/api/overview?mode=real").json()
+        assert next(c for c in ov0["featured_vendors"] if c["vendor"] == "DMIT")["median_premium_cny"] == 200.0
+
+        skus0 = client.get("/api/skus?mode=real").json()["items"]
+        dmit0 = next(i for i in skus0 if i["sku_key"] == "dmit:lax-eb-wee")
+        assert dmit0["baseline_window_days"] == 30
+        assert dmit0["median_ask_premium_cny"] == 200.0
+
+        cmp0 = client.get("/api/skus/compare?skus=dmit:lax-eb-wee,bandwagonhost:megabox-pro&mode=real&days=90").json()
+        assert cmp0["timezone"] == "Asia/Shanghai"
+        cmp0_dmit = next(s for s in cmp0["series"] if s["sku_key"] == "dmit:lax-eb-wee")
+        assert cmp0_dmit["baseline_window_days"] == 30
+        assert cmp0_dmit["baseline_median_cny"] == 200.0
+
+        tr0 = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=real&days=90").json()
+        assert tr0["timezone"] == "Asia/Shanghai"
+        assert tr0["sku"]["baseline_window_days"] == 30
+        assert tr0["sku"]["baseline_median_cny"] == 200.0
+
+        # 2. 直接写数据库模拟另一个 Worker 更新了 runtime_settings（故意不调用 api_cache.clear()！）
+        engine = get_engine(db_path=db_path)
+        with engine.begin() as conn:
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RUNTIME_SETTINGS_KEY,
+                value_json=json.dumps(
+                    {
+                        "median_window_days": 7,
+                        "rss_url": "https://rss.nodeseek.com/",
+                        "display_timezone": "UTC",
+                        "session_ttl_hours": 168,
+                    }
+                ),
+                updated_at="2026-04-01T00:00:00+00:00",
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+            )
+            conn.execute(stmt)
+
+        # 3. 同一进程未清缓存，4 个接口均立刻命中新缓存键并返回 7 天 / UTC 新结果
+        ov1 = client.get("/api/overview?mode=real").json()
+        assert next(c for c in ov1["featured_vendors"] if c["vendor"] == "DMIT")["median_premium_cny"] == 100.0
+
+        skus1 = client.get("/api/skus?mode=real").json()["items"]
+        dmit1 = next(i for i in skus1 if i["sku_key"] == "dmit:lax-eb-wee")
+        assert dmit1["baseline_window_days"] == 7
+        assert dmit1["median_ask_premium_cny"] == 100.0
+
+        cmp1 = client.get("/api/skus/compare?skus=dmit:lax-eb-wee,bandwagonhost:megabox-pro&mode=real&days=90").json()
+        assert cmp1["timezone"] == "UTC"
+        cmp1_dmit = next(s for s in cmp1["series"] if s["sku_key"] == "dmit:lax-eb-wee")
+        assert cmp1_dmit["baseline_window_days"] == 7
+        assert cmp1_dmit["baseline_median_cny"] == 100.0
+
+        tr1 = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=real&days=90").json()
+        assert tr1["timezone"] == "UTC"
+        assert tr1["sku"]["baseline_window_days"] == 7
+        assert tr1["sku"]["baseline_median_cny"] == 100.0
+
+
+def test_patch_rss_sync_enabled_preserves_interval_csrf_and_rejects_corrupted_db(tmp_path, monkeypatch):
+    """P1-C 回归：PATCH /api/admin/settings/rss-sync/enabled 仅原子切换 enabled、保留最新 interval_seconds、强制 CSRF 校验且不静默覆盖损坏配置。"""
+    from app import admin_auth as admin_auth_mod
+    from app.admin_store import RSS_SYNC_SETTINGS_KEY
+    from app.db import dialect_insert, get_engine
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="patch_rss_enabled.db", public_mode="1", admin_token="")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "0")
+    admin_auth_mod.create_initial_admin("patchadmin", "StrongPass#2026", db_path=db_path)
+
+    with TestClient(app) as client:
+        # 1. 未认证返回 401
+        assert client.patch("/api/admin/settings/rss-sync/enabled", json={"enabled": False}).status_code == 401
+
+        # 2. 登录获取 Session Cookie
+        r_login = client.post(
+            "/api/admin/auth/login",
+            json={"username": "patchadmin", "password": "StrongPass#2026"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert r_login.status_code == 200
+
+        csrf_headers = {"X-Requested-With": "XMLHttpRequest", "Origin": "http://testserver"}
+
+        # 3. 缺 CSRF 头调用 PATCH 必须返回 403
+        assert (
+            client.patch("/api/admin/settings/rss-sync/enabled", json={"enabled": False}).status_code
+            == 403
+        )
+
+        # 4. 先通过 PUT 将间隔设置为 600s、enabled=True
+        r_put = client.put(
+            "/api/admin/settings/rss-sync",
+            headers=csrf_headers,
+            json={"enabled": True, "interval_seconds": 600},
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["interval_seconds"] == 600
+
+        # 5. 缺 enabled 或传非布尔值必须返回 422
+        for bad in ({}, {"enabled": "false"}, {"enabled": 0}, {"enabled": 1}):
+            assert (
+                client.patch("/api/admin/settings/rss-sync/enabled", headers=csrf_headers, json=bad).status_code
+                == 422
+            )
+
+        # 6. 仅调用 PATCH 切换 enabled=False：必须完整保留 600s 间隔
+        r_patch_off = client.patch(
+            "/api/admin/settings/rss-sync/enabled",
+            headers=csrf_headers,
+            json={"enabled": False},
+        )
+        assert r_patch_off.status_code == 200
+        d_off = r_patch_off.json()
+        assert d_off["enabled"] is False
+        assert d_off["interval_seconds"] == 600
+        assert d_off["source"] == "db"
+
+        # 再次开启也保留 600s
+        r_patch_on = client.patch(
+            "/api/admin/settings/rss-sync/enabled",
+            headers=csrf_headers,
+            json={"enabled": True},
+        )
+        assert r_patch_on.status_code == 200
+        assert r_patch_on.json()["enabled"] is True
+        assert r_patch_on.json()["interval_seconds"] == 600
+
+        # 7. 数据库记录损坏时，PATCH 必须返回 503 且绝不静默覆盖损坏记录
+        engine = get_engine(db_path=db_path)
+        with engine.begin() as conn:
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RSS_SYNC_SETTINGS_KEY,
+                value_json="{broken-json",
+                updated_at="2026-04-01T00:00:00+00:00",
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+            )
+            conn.execute(stmt)
+
+        r_corrupt = client.patch(
+            "/api/admin/settings/rss-sync/enabled",
+            headers=csrf_headers,
+            json={"enabled": False},
+        )
+        assert r_corrupt.status_code == 503
+        # 确认原损坏记录未被静默覆盖
+        with get_conn(db_path) as conn:
+            raw_val = conn.execute(
+                select(app_settings.c.value_json).where(app_settings.c.key == RSS_SYNC_SETTINGS_KEY)
+            ).scalar_one()
+            assert raw_val == "{broken-json"
+
+
+
+
+
 
 
 

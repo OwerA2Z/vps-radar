@@ -37,6 +37,13 @@ def _isolate_test_environment(tmp_path, monkeypatch):
         "ADMIN_AUTO_BOOTSTRAP",
         "SESSION_TTL_HOURS",
         "SESSION_COOKIE_SECURE",
+        "RSS_USE_SYSTEM_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
     ):
         monkeypatch.delenv(env_key, raising=False)
 

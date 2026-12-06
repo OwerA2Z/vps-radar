@@ -146,6 +146,16 @@ def test_sync_rss_retries_transient_5xx_and_timeout(tmp_path, monkeypatch):
     init_db(db_path)
 
     monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", (0.0, 0.0))
+    import socket as _socket
+    from app import admin_store as _admin_store
+
+    monkeypatch.setattr(
+        _admin_store.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
     attempts = {"count": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1936,6 +1946,510 @@ def test_worker_deadline_slow_config_read_defers_sync_without_extra_round(
     assert state["slow_done"] is True
     # 仅执行启动后的第 1 轮，第 31s 慢查询返回 86400s 或暂停后绝不多跑第 2 轮！
     assert state["syncs"] == 1
+
+
+def test_runtime_rss_url_hot_reload_and_fetch_ssrf_redirect_protection(tmp_path, monkeypatch):
+    import socket as _socket
+    from app import admin_store as _admin_store
+    from app.admin_store import AdminValidationError, save_runtime_settings
+
+    db_path = tmp_path / "runtime_rss_ssrf.db"
+    monkeypatch.setenv("RADAR_DB_PATH", str(db_path))
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 1. 热更新 runtime_settings.rss_url 后，sync_rss_once() 立即抓取新地址
+    save_runtime_settings(
+        {
+            "median_window_days": 30,
+            "rss_url": "https://custom-rss.example.com/feed.xml",
+            "display_timezone": "Asia/Shanghai",
+            "session_ttl_hours": 168,
+        },
+        db_path=db_path,
+    )
+
+    fetched_urls: list[str] = []
+
+    def fake_fetch(url: str, _headers: dict[str, str]) -> httpx.Response:
+        fetched_urls.append(url)
+        return httpx.Response(200, text=SAMPLE_RSS, request=httpx.Request("GET", url))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(collector, "_fetch_rss_response", fake_fetch)
+        res = collector.sync_rss_once(db_path=db_path)
+    assert res["status"] == "ok"
+    assert fetched_urls == ["https://custom-rss.example.com/feed.xml"]
+
+    # 保持 conftest 环境隔离，使用真实 _fetch_rss_response 测试严格 SSRF 与重定向拦截
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", (0.0, 0.0))
+
+    # 2. 直连私网/环回/元数据 IP 必须被直接拦截（不触发真实网络）
+    for blocked in (
+        "http://127.0.0.1/rss",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/feed.xml",
+        "http://localhost:8000/rss",
+    ):
+        with pytest.raises(AdminValidationError):
+            collector._fetch_rss_response(blocked, {"User-Agent": "test"})
+
+    # 3. 公网 URL 返回 302 重定向到私网/环回地址必须被拦截 + IP 绑定直连 + 流式有界读取
+    import gzip as _gzip
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host in {"pub.example.com", "pub2.example.com", "loop.example.com", "big.example.com", "slow.example.com"}:
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+        if host == "rebind.example.com":
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port or 443)))]
+        raise OSError("unexpected dns lookup")
+
+    monkeypatch.setattr(_admin_store.socket, "getaddrinfo", fake_getaddrinfo)
+
+    redirect_body_consumed = {"flag": False}
+
+    class _NoReadRedirectStream(httpx.SyncByteStream):
+        def __iter__(self):
+            redirect_body_consumed["flag"] = True
+            yield b"should-never-be-read"
+
+    visited: list[tuple[str, str, str, str | None]] = []
+
+    def redirect_and_limits_handler(request: httpx.Request) -> httpx.Response:
+        host_hdr = request.headers.get("host", "")
+        sni = request.extensions.get("sni_hostname")
+        visited.append((str(request.url.host), host_hdr, str(request.url.path), sni))
+
+        # 强断言：实际拨号目标为已验 IP，非原始域名
+        assert request.url.host == "93.184.216.34"
+        if request.url.scheme == "https":
+            assert sni == host_hdr
+
+        if host_hdr == "pub.example.com" and request.url.path == "/rss":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+                stream=_NoReadRedirectStream(),
+                request=request,
+            )
+        if host_hdr == "pub.example.com" and request.url.path == "/to-rebind":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://rebind.example.com/secret"},
+                stream=_NoReadRedirectStream(),
+                request=request,
+            )
+        if host_hdr == "pub.example.com" and request.url.path == "/ok-redirect":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://pub2.example.com/final.xml"},
+                stream=_NoReadRedirectStream(),
+                request=request,
+            )
+        if host_hdr == "pub2.example.com" and request.url.path == "/final.xml":
+            return httpx.Response(200, text=SAMPLE_RSS, request=request)
+        if host_hdr == "loop.example.com":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://loop.example.com/next"},
+                stream=_NoReadRedirectStream(),
+                request=request,
+            )
+        if host_hdr == "big.example.com" and request.url.path == "/raw":
+            return httpx.Response(200, stream=httpx.ByteStream(b"A" * 2048), request=request)
+        if host_hdr == "big.example.com" and request.url.path == "/gzip-bomb":
+            bomb = _gzip.compress(b"B" * 4096)
+            assert len(bomb) < 1024
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(bomb),
+                headers={"Content-Encoding": "gzip"},
+                request=request,
+            )
+        if host_hdr == "slow.example.com" and request.url.path == "/slow":
+            class _SlowStream(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield b"<rss>"
+                    time.sleep(0.08)
+                    yield b"</rss>"
+
+            return httpx.Response(200, stream=_SlowStream(), request=request)
+        return httpx.Response(404, request=request)
+
+    transport = httpx.MockTransport(redirect_and_limits_handler)
+    orig_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        assert kwargs.get("follow_redirects") is False
+        assert kwargs.get("trust_env") is False
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr(collector.httpx, "Client", mock_client)
+
+    with pytest.raises(AdminValidationError):
+        collector._fetch_rss_response("https://pub.example.com/rss", {"User-Agent": "test"})
+    assert visited == [("93.184.216.34", "pub.example.com", "/rss", "pub.example.com")]
+    assert redirect_body_consumed["flag"] is False
+
+    # 公网 302 跳转到 DNS 解析为 127.0.0.1 的域名也必须被拦截
+    visited.clear()
+    with pytest.raises(AdminValidationError):
+        collector._fetch_rss_response("https://pub.example.com/to-rebind", {"User-Agent": "test"})
+    assert visited == [("93.184.216.34", "pub.example.com", "/to-rebind", "pub.example.com")]
+    assert redirect_body_consumed["flag"] is False
+
+    # 合法公网 302 跳转可正常跟随并返回 200，且重定向响应体未被消费
+    visited.clear()
+    resp_ok = collector._fetch_rss_response("https://pub.example.com/ok-redirect", {"User-Agent": "test"})
+    assert resp_ok.status_code == 200
+    assert visited == [
+        ("93.184.216.34", "pub.example.com", "/ok-redirect", "pub.example.com"),
+        ("93.184.216.34", "pub2.example.com", "/final.xml", "pub2.example.com"),
+    ]
+    assert redirect_body_consumed["flag"] is False
+
+    # 超过 3 跳重定向循环必须拒绝
+    visited.clear()
+    with pytest.raises(RuntimeError, match="重定向次数超过上限"):
+        collector._fetch_rss_response("https://loop.example.com/start", {"User-Agent": "test"})
+    assert len(visited) == 4
+    assert redirect_body_consumed["flag"] is False
+
+    # 超限响应体（原始字节数 & gzip 解压炸弹）均拦截报错
+    monkeypatch.setattr(collector, "RSS_MAX_RESPONSE_BYTES", 1024)
+    with pytest.raises(ValueError, match="超过大小限制"):
+        collector._fetch_rss_response("https://big.example.com/raw", {"User-Agent": "test"})
+    with pytest.raises(ValueError, match="解压后超过大小限制"):
+        collector._fetch_rss_response("https://big.example.com/gzip-bomb", {"User-Agent": "test"})
+
+    # 超过全链路总耗时预算必须报错
+    monkeypatch.setattr(collector, "RSS_FETCH_TOTAL_TIMEOUT_SECONDS", 0.03)
+    with pytest.raises(httpx.ReadTimeout, match="超过总耗时上限"):
+        collector._fetch_rss_response("https://slow.example.com/slow", {"User-Agent": "test"})
+
+
+def test_sync_rss_feedparser_never_reads_local_file_or_secondary_url(tmp_path, monkeypatch):
+    """P1-2 回归：使用 io.BytesIO(resp.content) 传入 feedparser，绝不把响应体当作本地文件路径或二次 URL 抓取。"""
+    import urllib.request as _urllib_request
+
+    db_path = tmp_path / "feedparser_bytesio.db"
+    dispose_all_engines()
+    init_db(db_path)
+
+    # 在本地创建一个真实包含有效条目的 XML 文件，若 feedparser 被传入 str 路径则会直接读取入库
+    local_xml = tmp_path / "secret_local.xml"
+    local_xml.write_text(SAMPLE_RSS, encoding="utf-8")
+
+    # 禁止 urllib 与 feedparser.http.get 发生任何二次外网/本地请求并显式计数
+    secondary_calls = {"urlopen": 0, "feedparser_http_get": 0}
+
+    def forbid_urlopen(*args, **kwargs):
+        secondary_calls["urlopen"] += 1
+        raise AssertionError(f"feedparser 不应发起二次 URL 请求: {args!r}")
+
+    def forbid_fp_http_get(*args, **kwargs):
+        secondary_calls["feedparser_http_get"] += 1
+        raise AssertionError(f"feedparser.http.get 不应被调用: {args!r}")
+
+    monkeypatch.setattr(_urllib_request, "urlopen", forbid_urlopen)
+    if hasattr(collector.feedparser, "http") and hasattr(collector.feedparser.http, "get"):
+        monkeypatch.setattr(collector.feedparser.http, "get", forbid_fp_http_get)
+
+    # 1. 上游返回本地文件路径作为响应体
+    monkeypatch.setattr(
+        collector,
+        "_fetch_rss_response",
+        lambda url, _headers: httpx.Response(
+            200,
+            content=str(local_xml).encode("utf-8"),
+            request=httpx.Request("GET", url),
+        ),
+    )
+    res_file = collector.sync_rss_once(db_path=db_path, rss_url="https://rss.example.com/")
+    assert res_file["status"] == "error"
+
+    # 2. 上游返回内网 URL 字符串作为响应体
+    monkeypatch.setattr(
+        collector,
+        "_fetch_rss_response",
+        lambda url, _headers: httpx.Response(
+            200,
+            content=b"http://127.0.0.1:9999/ssrf.xml",
+            request=httpx.Request("GET", url),
+        ),
+    )
+    res_url = collector.sync_rss_once(db_path=db_path, rss_url="https://rss.example.com/")
+    assert res_url["status"] == "error"
+
+    # 数据库必须保持 0 条帖子入库，且二次抓取调用次数均为 0
+    with get_conn(db_path) as conn:
+        assert len(conn.execute(select(raw_posts.c.post_id)).all()) == 0
+    assert secondary_calls["urlopen"] == 0
+    assert secondary_calls["feedparser_http_get"] == 0
+
+
+def test_fetch_rss_hard_total_deadline_interrupts_blocking_dns_and_stream(monkeypatch):
+    """P1-A 回归：硬总截止覆盖阻塞 DNS 与阻塞流读，均在 0.6s 内准时超时并关闭底层流与客户端。"""
+    import socket as _socket
+    import threading as _threading
+    import time as _time
+    from app import admin_store as _admin_store
+
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", ())
+    monkeypatch.setattr(collector, "RSS_FETCH_TOTAL_TIMEOUT_SECONDS", 0.15)
+
+    # 1. 阻塞 5 秒的 DNS 解析必须在 0.6s 内被硬总截止中断
+    dns_release = _threading.Event()
+
+    def slow_dns(host, port, *args, **kwargs):
+        dns_release.wait(5.0)
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+
+    monkeypatch.setattr(_admin_store.socket, "getaddrinfo", slow_dns)
+    t0 = _time.monotonic()
+    try:
+        with pytest.raises(httpx.ReadTimeout, match="DNS 解析超过总耗时上限"):
+            collector._fetch_rss_response("https://slow-dns.example.com/rss", {"User-Agent": "test"})
+        elapsed_dns = _time.monotonic() - t0
+        assert elapsed_dns < 0.6, f"DNS 超时耗时过长: {elapsed_dns:.3f}s"
+    finally:
+        dns_release.set()
+
+    # 2. 阻塞 5 秒不吐字节的 HTTP 流必须在 0.6s 内中断，且底层 stream.close() 与 client.close() 均被调用
+    monkeypatch.setattr(
+        _admin_store.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
+    stream_release = _threading.Event()
+    cleanup_state = {"stream_closed": False, "client_closed": False}
+
+    class _HangingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            stream_release.wait(5.0)
+            yield b"<rss/>"
+
+        def close(self) -> None:
+            cleanup_state["stream_closed"] = True
+            stream_release.set()
+
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, stream=_HangingStream(), request=req)
+    )
+    orig_client = httpx.Client
+
+    class _TrackedClient(orig_client):
+        def close(self) -> None:
+            cleanup_state["client_closed"] = True
+            super().close()
+
+    monkeypatch.setattr(
+        collector.httpx,
+        "Client",
+        lambda *args, **kwargs: _TrackedClient(*args, transport=transport, **kwargs),
+    )
+
+    t1 = _time.monotonic()
+    try:
+        with pytest.raises(httpx.ReadTimeout, match="超过总耗时上限"):
+            collector._fetch_rss_response("https://slow-stream.example.com/rss", {"User-Agent": "test"})
+        elapsed_stream = _time.monotonic() - t1
+        assert elapsed_stream < 0.6, f"流式读取超时耗时过长: {elapsed_stream:.3f}s"
+        assert cleanup_state["stream_closed"] is True
+        assert cleanup_state["client_closed"] is True
+    finally:
+        stream_release.set()
+
+
+def test_fetch_rss_rejects_disallowed_content_encoding_and_locationless_3xx(tmp_path, monkeypatch):
+    """P1-B 回归：严格编码白名单拒绝多重编码/未知编码且不读体，无 Location 的 302 不进入解析。"""
+    import socket as _socket
+    from app import admin_store as _admin_store
+
+    db_path = tmp_path / "rss_encoding_3xx.db"
+    dispose_all_engines()
+    init_db(db_path)
+
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", ())
+    monkeypatch.setattr(
+        _admin_store.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
+
+    body_read_count = {"n": 0}
+    seen_accept_encodings: list[str] = []
+
+    class _StrictUnreadStream(httpx.SyncByteStream):
+        def __iter__(self):
+            body_read_count["n"] += 1
+            yield b"must-not-be-read"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_encodings.append(request.headers.get("accept-encoding", ""))
+        if request.url.path == "/double-gzip":
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip, gzip"},
+                stream=_StrictUnreadStream(),
+                request=request,
+            )
+        if request.url.path == "/brotli":
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "br"},
+                stream=_StrictUnreadStream(),
+                request=request,
+            )
+        if request.url.path == "/302-no-loc":
+            return httpx.Response(
+                302,
+                headers={},
+                stream=_StrictUnreadStream(),
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        collector.httpx,
+        "Client",
+        lambda *args, **kwargs: orig_client(*args, transport=transport, **kwargs),
+    )
+
+    with pytest.raises(ValueError, match="不支持的 RSS 响应编码"):
+        collector._fetch_rss_response("https://enc.example.com/double-gzip", {"User-Agent": "test"})
+    with pytest.raises(ValueError, match="不支持的 RSS 响应编码"):
+        collector._fetch_rss_response("https://enc.example.com/brotli", {"User-Agent": "test"})
+
+    assert seen_accept_encodings == ["gzip, deflate", "gzip, deflate"]
+    assert body_read_count["n"] == 0
+
+    # 无 Location 的 302 不得消费响应体，也不得进入 feedparser 解析，sync_rss_once 必须报 error
+    res_302 = collector.sync_rss_once(db_path=db_path, rss_url="https://enc.example.com/302-no-loc")
+    assert res_302["status"] == "error"
+    assert body_read_count["n"] == 0
+
+
+def test_rss_system_proxy_mode_matrix_and_ssrf_guards(monkeypatch):
+    """验证 RSS_USE_SYSTEM_PROXY 策略矩阵：公网模式严格直连；本地代理模式兼容 Fake-IP 但仍拦截字面私网与私网重定向。"""
+    import socket as _socket
+    from app import admin_store as _admin_store
+    from app.admin_store import AdminValidationError
+    from app.config import get_rss_use_system_proxy
+
+    monkeypatch.setenv("NOTIFY_ALLOW_PRIVATE_URLS", "0")
+    monkeypatch.setattr(collector, "_RSS_RETRY_DELAYS", ())
+
+    # 1. 配置策略矩阵断言
+    monkeypatch.setenv("PUBLIC_MODE", "1")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+    assert get_rss_use_system_proxy() is False  # 公网模式 auto 默认严格关闭
+
+    monkeypatch.setenv("RSS_USE_SYSTEM_PROXY", "1")
+    assert get_rss_use_system_proxy() is True  # 显式开启放行
+
+    monkeypatch.setenv("RSS_USE_SYSTEM_PROXY", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    assert get_rss_use_system_proxy() is False  # 显式关闭即使本地有代理也不走代理
+
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    assert get_rss_use_system_proxy() is True  # 本地模式检测到 ALL_PROXY 自动开启
+
+    # 2. PUBLIC_MODE=1 即使存在 ALL_PROXY，仍走 trust_env=False + 直连已验公网 IP
+    monkeypatch.setenv("PUBLIC_MODE", "1")
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+    monkeypatch.setattr(
+        _admin_store.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
+    observed_public: list[tuple[bool, str, str]] = []
+    orig_client = httpx.Client
+
+    def make_client_spy(records, handler):
+        transport = httpx.MockTransport(handler)
+
+        def _factory(*args, **kwargs):
+            records.append(bool(kwargs.get("trust_env")))
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        return _factory
+
+    trust_envs_pub: list[bool] = []
+
+    def pub_handler(request: httpx.Request) -> httpx.Response:
+        observed_public.append((True, str(request.url.host), request.headers.get("host", "")))
+        return httpx.Response(200, text=SAMPLE_RSS, request=request)
+
+    monkeypatch.setattr(collector.httpx, "Client", make_client_spy(trust_envs_pub, pub_handler))
+    resp_pub = collector._fetch_rss_response("https://rss.nodeseek.com/", {"User-Agent": "test"})
+    assert resp_pub.status_code == 200
+    assert trust_envs_pub == [False]
+    assert observed_public == [(True, "93.184.216.34", "rss.nodeseek.com")]
+
+    # 3. PUBLIC_MODE=0 + ALL_PROXY（即使本地 DNS 将域名解析为 Clash Fake-IP 198.18.14.91），
+    #    自动走 trust_env=True 代理路径，跳过本地 DNS 校验并保留字面私网与私网重定向拦截
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+    monkeypatch.delenv("RSS_USE_SYSTEM_PROXY", raising=False)
+
+    def fake_clash_dns(*args, **kwargs):
+        raise AssertionError("本地代理模式下不应执行本地 DNS 校验")
+
+    monkeypatch.setattr(_admin_store.socket, "getaddrinfo", fake_clash_dns)
+
+    trust_envs_proxy: list[bool] = []
+    proxy_visited: list[str] = []
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        proxy_visited.append(str(request.url))
+        if str(request.url) == "https://rss.nodeseek.com/":
+            return httpx.Response(200, text=SAMPLE_RSS, request=request)
+        if str(request.url) == "https://rss.nodeseek.com/redir-private":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    monkeypatch.setattr(collector.httpx, "Client", make_client_spy(trust_envs_proxy, proxy_handler))
+    resp_proxy = collector._fetch_rss_response("https://rss.nodeseek.com/", {"User-Agent": "test"})
+    assert resp_proxy.status_code == 200
+    assert trust_envs_proxy == [True]
+    assert proxy_visited == ["https://rss.nodeseek.com/"]
+
+    # 代理模式下依然严格拦截字面私网/环回 IP 与凭据/非法 scheme
+    for blocked in (
+        "http://127.0.0.1:8080/rss",
+        "http://169.254.169.254/latest",
+        "http://10.0.0.1/feed",
+        "https://user:pass@rss.nodeseek.com/",
+    ):
+        with pytest.raises(AdminValidationError):
+            collector._fetch_rss_response(blocked, {"User-Agent": "test"})
+
+    # 代理模式下重定向至字面私网 IP 也依然被拦截
+    proxy_visited.clear()
+    with pytest.raises(AdminValidationError):
+        collector._fetch_rss_response("https://rss.nodeseek.com/redir-private", {"User-Agent": "test"})
+    assert proxy_visited == ["https://rss.nodeseek.com/redir-private"]
 
 
 

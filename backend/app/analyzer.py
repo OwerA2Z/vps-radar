@@ -11,8 +11,12 @@ from typing import Any
 from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.engine import Connection
 
-from app.admin_store import get_catalog_from_conn, get_sku_catalog_from_conn
-from app.config import get_display_timezone, get_display_timezone_name, get_median_window_days
+from app.admin_store import (
+    get_catalog_from_conn,
+    get_effective_median_window_days,
+    get_effective_runtime_settings_from_conn,
+    get_sku_catalog_from_conn,
+)
 from app.db import (
     alerts,
     analytics_lock_id,
@@ -307,7 +311,7 @@ def _compute_sku_sell_baseline_stats_from_rows(
     ref_dt: datetime | None = None,
     window_days: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    eff_window = get_median_window_days() if window_days is None else int(window_days)
+    eff_window = get_effective_median_window_days() if window_days is None else int(window_days)
     buckets: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
     latest_row_dt: datetime | None = None
 
@@ -361,8 +365,13 @@ def _compute_sku_sell_baseline_stats(
             )
         )
     ).mappings().all()
+    eff_window = (
+        int(window_days)
+        if window_days is not None
+        else int(get_effective_runtime_settings_from_conn(conn)["median_window_days"])
+    )
     return _compute_sku_sell_baseline_stats_from_rows(
-        rows, sku_catalog=sku_catalog, ref_dt=effective_ref, window_days=window_days
+        rows, sku_catalog=sku_catalog, ref_dt=effective_ref, window_days=eff_window
     )
 
 
@@ -709,10 +718,12 @@ def recompute_analytics(
         post_links = {str(r["post_id"]): str(r["link"] or "") for r in all_vps_rows}
 
         # 一次性计算具体 SKU 挂单净溢价滑动窗口 + IQR 去极值基准（排除 unknown 与 *:general）
+        rt_window_days = int(get_effective_runtime_settings_from_conn(conn)["median_window_days"])
         sku_baseline_stats = _compute_sku_sell_baseline_stats_from_rows(
             all_vps_rows,
             sku_catalog=sku_catalog,
             ref_dt=baseline_ref_dt,
+            window_days=rt_window_days,
         )
         sku_medians = {
             k: (float(s["median"]), int(s["sample_count"]))
@@ -1227,6 +1238,8 @@ def list_skus(
     mode: str = "all",
     vendor: str | None = None,
     public_mode: bool = False,
+    *,
+    runtime_settings: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     conditions = [
         mode_condition(mode, trade_records.c.is_demo),
@@ -1273,7 +1286,12 @@ def list_skus(
 
     domain_cond = mode_condition(mode, trade_records.c.is_demo)
     ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
-    window_days = get_median_window_days()
+    rt_cfg = (
+        runtime_settings
+        if runtime_settings is not None
+        else get_effective_runtime_settings_from_conn(conn)
+    )
+    window_days = int(rt_cfg["median_window_days"])
     sku_catalog = get_sku_catalog_from_conn(conn)
 
     epoch_min = datetime.min.replace(tzinfo=timezone.utc)
@@ -1379,9 +1397,17 @@ def get_sku_trend(
     days: int = 90,
     limit: int = 500,
     public_mode: bool = False,
+    *,
+    runtime_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    display_tz = get_display_timezone()
-    tz_name = get_display_timezone_name(display_tz)
+    rt_cfg = (
+        runtime_settings
+        if runtime_settings is not None
+        else get_effective_runtime_settings_from_conn(conn)
+    )
+    display_tz = rt_cfg["display_tz"]
+    tz_name = str(rt_cfg["display_timezone"])
+    rt_window_days = int(rt_cfg["median_window_days"])
     domain_cond = mode_condition(mode, trade_records.c.is_demo)
     base_conds = [
         domain_cond,
@@ -1570,7 +1596,7 @@ def get_sku_trend(
     ]
     is_sku_eligible = _is_concrete_sku(sku_key, last["vendor"], sku_catalog=sku_catalog) or bool(eligible_baseline_dated)
     if is_sku_eligible:
-        baseline_info = _compute_windowed_baseline(eligible_baseline_dated, domain_ref_dt, get_median_window_days())
+        baseline_info = _compute_windowed_baseline(eligible_baseline_dated, domain_ref_dt, rt_window_days)
         baseline_median = baseline_info["median"]
         baseline_window_days = baseline_info["window_days"] if baseline_info["sample_count"] > 0 else None
         baseline_sample_count = int(baseline_info["sample_count"])
@@ -1623,6 +1649,8 @@ def get_skus_compare(
     metric: str = "net_premium",
     days: int = 90,
     public_mode: bool = False,
+    *,
+    runtime_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     多 SKU 同屏走势对比（2~4 个 SKU）：
@@ -1630,13 +1658,18 @@ def get_skus_compare(
     - 统一以对比组内共同最新有效 UTC 时间（无则回退域基准锚点）执行 _is_within_window 裁剪；
     - 复用 _compute_windowed_baseline 与 _midday_iso_for_day 计算各 SKU 汇总指标与日线中位数。
     """
-    display_tz = get_display_timezone()
-    tz_name = get_display_timezone_name(display_tz)
+    rt_cfg = (
+        runtime_settings
+        if runtime_settings is not None
+        else get_effective_runtime_settings_from_conn(conn)
+    )
+    display_tz = rt_cfg["display_tz"]
+    tz_name = str(rt_cfg["display_timezone"])
     domain_cond = mode_condition(mode, trade_records.c.is_demo)
     watched_skus: set[str] = set() if public_mode else _get_watchlist_sets(conn)[1]
     sku_catalog = get_sku_catalog_from_conn(conn)
     domain_ref_dt = _resolve_domain_baseline_ref_dt(conn, domain_cond)
-    baseline_window_cfg = get_median_window_days()
+    baseline_window_cfg = int(rt_cfg["median_window_days"])
     value_col = "ask_price_cny" if metric == "ask_price" else "net_premium_cny"
 
     if not sku_keys:
@@ -1969,7 +2002,13 @@ def get_user_profile(
     }
 
 
-def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False) -> dict[str, Any]:
+def get_overview(
+    conn: Connection,
+    mode: str = "all",
+    public_mode: bool = False,
+    *,
+    runtime_settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     # 合并 raw_posts 的 real / demo / total 统计为单次 GROUP BY 查询
     post_counts_rows = conn.execute(
         select(raw_posts.c.is_demo, func.count().label("cnt")).group_by(raw_posts.c.is_demo)
@@ -2067,7 +2106,12 @@ def get_overview(conn: Connection, mode: str = "all", public_mode: bool = False)
     else:
         featured_rows = []
         ref_dt = None
-    window_days = get_median_window_days()
+    rt_cfg = (
+        runtime_settings
+        if runtime_settings is not None
+        else get_effective_runtime_settings_from_conn(conn)
+    )
+    window_days = int(rt_cfg["median_window_days"])
 
     rows_by_vendor: dict[str, list[Any]] = defaultdict(list)
     for r in featured_rows:
