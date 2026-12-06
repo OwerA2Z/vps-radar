@@ -1800,6 +1800,49 @@ def test_trade_status_update_post_management_remarks_never_reopen_closed_title()
         assert rec["trade_status"] == "active", f"用例 {idx} 应保持 active: {title} | {raw_html}"
 
 
+def test_only_trade_category_posts_are_tracked_for_pricing():
+    """价格与交易追踪严格限定在 trade 频道，非 trade 频道即使标题含动作/价格/商家也必须忽略。"""
+    non_trade_cases = [
+        ("daily", "鸡的溢价回本期超过商家当前寿命的还是悠着点吧", "讨论 DMIT 溢价 300 值不值"),
+        ("daily", "收个voxi优惠码，8r，等级高优先", "明盘 8 元收"),
+        ("info", "【出】DMIT LAX.EB.WEE 溢价200出", "39.9刀年付 溢价200出"),
+        ("review", "出掉搬瓦工 BiggerBox 之后的体验总结 溢价100", "实测记录"),
+        ("carpool", "拼车 50r/月 收合租队友", "长期稳定"),
+        ("tech", "求助：DMIT 39.9刀 续费 100元 出问题了", "网络不通"),
+        ("", "【出】搬瓦工 BiggerBox 溢价100出", "缺少频道标记不应误判"),
+    ]
+    for idx, (cat, title, desc) in enumerate(non_trade_cases, start=1):
+        rec = parse_trade_post(
+            {
+                "post_id": f"non-trade-{idx}",
+                "creator": "u_chat",
+                "category": cat,
+                "pub_date": "2026-12-06T10:00:00+00:00",
+                "title": title,
+                "description": desc,
+            },
+            allow_llm=False,
+        )
+        assert rec is None, f"非 trade 频道 ({cat!r}) 不应进入交易追踪: {title}"
+
+    # 交易频道（兼容大小写与前后空白）正常解析
+    trade_rec = parse_trade_post(
+        {
+            "post_id": "strict-trade-ok",
+            "creator": "u_seller",
+            "category": " Trade ",
+            "pub_date": "2026-12-06T10:00:00+00:00",
+            "title": "【出】DMIT LAX.EB.WEE 溢价200出",
+            "description": "39.9刀年付，带原油出。",
+        },
+        allow_llm=False,
+    )
+    assert trade_rec is not None
+    assert trade_rec["vendor"] == "DMIT"
+    assert trade_rec["net_premium_cny"] == 200.0
+
+
+
 
 
 

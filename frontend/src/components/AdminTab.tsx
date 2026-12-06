@@ -1635,7 +1635,7 @@ export function AdminTab({
     }
     if (
       allowFromError &&
-      !window.confirm("确认清空数据库中的异常 RSS 采集配置并恢复环境变量/系统默认值吗？")
+      !window.confirm("确认清空数据库中的异常 RSS 采集配置并恢复系统默认值吗？")
     ) {
       return;
     }
@@ -1863,7 +1863,7 @@ export function AdminTab({
     }
     if (
       allowFromError &&
-      !window.confirm("确认清空数据库中的异常系统运行参数并恢复环境变量/系统默认值吗？")
+      !window.confirm("确认清空数据库中的异常系统运行参数并恢复系统默认值吗？")
     ) {
       return;
     }
@@ -2787,7 +2787,11 @@ export function AdminTab({
                           : "定时已暂停"}
                   </span>
                   <span className="badge badge-info">
-                    {rssSyncSettings.source === "db" ? "数据库热配置" : "环境变量默认"}
+                    {rssSyncSettings.source === "db"
+                      ? "数据库热配置"
+                      : rssSyncSettings.source === "env"
+                        ? "环境变量兜底"
+                        : "系统默认"}
                   </span>
                   <button
                     type="button"
@@ -2862,7 +2866,7 @@ export function AdminTab({
                 <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                 <div className="test-result-body">
                   <div className="test-result-msg">
-                    当前未检测到持有调度租约的 Web 调度器或活跃的独立 Worker 进程，定时采集暂不会自动执行（请确认 worker 容器在线或 Web 进程已启用调度）。
+                    当前未检测到活跃的采集调度器或独立 Worker 进程，定时采集暂不会自动执行（请确认已使用最新配置重建启动 web 或 worker 服务）。
                   </div>
                 </div>
               </div>
@@ -3514,7 +3518,7 @@ export function AdminTab({
               <div>
                 <div className="admin-toggle-label">启用 AI 辅助解析</div>
                 <div className="admin-field-hint">
-                  关闭后即使环境变量存在 LLM_API_KEY 也会强制使用纯规则模式。
+                  关闭后将强制使用纯规则模式，不再调用任何 AI 接口。
                 </div>
               </div>
               <label className="toggle-switch">

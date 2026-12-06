@@ -41,7 +41,7 @@ from app.config import get_fx_rates
 logger = logging.getLogger(__name__)
 
 # 规则解析器版本号：调整词典或规则后递增，配合 reparse_existing_posts 重跑历史记录
-PARSER_VERSION = "2026-12-05.1"
+PARSER_VERSION = "2026-12-06.1"
 # 正则匹配最大输入文本长度上限，确保单帖匹配耗时有明确上界
 MAX_REGEX_MATCH_TEXT_LEN = 4000
 
@@ -1625,26 +1625,10 @@ def _is_trade_post_with_trace(
     category: str,
     db_path: Path | None = None,
 ) -> tuple[bool, str]:
-    if (category or "").strip().lower() == "trade":
+    norm_cat = (category or "").strip().lower()
+    if norm_cat == "trade":
         return True, "category=trade"
-    m_act = TRADE_ACTION_RE.search(title)
-    if m_act:
-        # 要求包含价格/溢价/残值或已知商家，避免普通讨论帖如 "出问题了" 被误判
-        if re.search(
-            r"(?:溢价|剩余价值|残值|明盘|一口价|\d+\s*(?:元|r|rmb|刀|u|¥|\$)|大妈|dmit|瓦工|bwh|vmiss|绿云|爪云|奶爸)",
-            title,
-            re.IGNORECASE,
-        ):
-            return True, f"title_action+price_or_vendor:{m_act.group(0).strip()}"
-        title_l = title.lower()
-        full_l = f"{title}\n{description}".lower()
-        catalog = load_vendor_catalog(db_path=db_path, include_disabled=False)
-        for vendor in catalog.get("vendors", []):
-            alias_hit = _vendor_matches_text_detail(title_l, title_l, full_l, vendor)
-            if alias_hit is not None:
-                return True, f"title_action+catalog_vendor:{vendor['name']}({alias_hit})"
-        return False, "title_action_without_price_or_vendor"
-    return False, "not_trade_category_and_no_action"
+    return False, f"non_trade_category:{norm_cat or 'empty'}"
 
 
 def is_trade_post(

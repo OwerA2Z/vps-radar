@@ -528,7 +528,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-age",
         type=float,
         default=None,
-        help="覆盖心跳最大允许超时秒数（默认 max(SYNC_INTERVAL_SECONDS * 3, 300)）",
+        help="覆盖心跳最大允许超时秒数（默认 300 秒）",
     )
     return parser.parse_args(argv)
 

@@ -11,17 +11,9 @@ x-common-env: &common-env
   POSTGRES_USER: ${POSTGRES_USER:-radar}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_password}
   NODESEEK_RSS_URL: ${NODESEEK_RSS_URL:-}
-  LLM_BASE_URL: ${LLM_BASE_URL:-}
-  LLM_API_KEY: ${LLM_API_KEY:-}
-  LLM_MODEL: ${LLM_MODEL:-}
-  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-15}
-  FX_USD_CNY: ${FX_USD_CNY:-7.25}
-  FX_CAD_CNY: ${FX_CAD_CNY:-5.25}
-  FX_EUR_CNY: ${FX_EUR_CNY:-7.85}
-  FX_HKD_CNY: ${FX_HKD_CNY:-0.93}
-  FX_JPY_CNY: ${FX_JPY_CNY:-0.048}
   PUBLIC_MODE: ${PUBLIC_MODE:-1}
-  DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Shanghai}
+  APP_SECRET_KEY: ${APP_SECRET_KEY:-}
+  APP_SECRET_KEY_PREVIOUS: ${APP_SECRET_KEY_PREVIOUS:-}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 services:
@@ -49,7 +41,6 @@ services:
     command: ["/app/backend/.venv/bin/python", "-m", "app.worker"]
     environment:
       <<: *common-env
-      SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-120}
       WORKER_HEARTBEAT_FILE: ${WORKER_HEARTBEAT_FILE:-/tmp/vps-radar-worker.heartbeat}
     healthcheck:
       test: ["CMD", "/app/backend/.venv/bin/python", "-m", "app.worker", "--healthcheck"]
@@ -71,12 +62,12 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_AUTO_BOOTSTRAP: ${ADMIN_AUTO_BOOTSTRAP:-1}
-      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-auto}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-0}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.0/8,::1/128}
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-*}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-1}
       API_CACHE_TTL_SECONDS: ${API_CACHE_TTL_SECONDS:-30}
       WEB_WORKERS: ${WEB_WORKERS:-2}
     healthcheck:
