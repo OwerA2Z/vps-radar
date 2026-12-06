@@ -6,6 +6,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 from sqlalchemy import and_, delete, desc, func, select, text
 
 from app.admin_auth import (
@@ -45,6 +46,8 @@ from app.admin_store import (
     AdminNotFoundError,
     AdminStorageError,
     AdminValidationError,
+    RSS_SYNC_MAX_INTERVAL_SECONDS,
+    RSS_SYNC_MIN_INTERVAL_SECONDS,
     bump_watchlist_revision_in_conn,
     create_admin_vendor,
     delete_admin_vendor,
@@ -60,17 +63,21 @@ from app.admin_store import (
     get_persisted_watchlist_revision,
     get_public_ai_settings,
     get_public_notify_settings,
+    get_rss_sync_settings,
     list_admin_vendors,
+    read_rss_sync_settings_state,
     renew_op_heartbeat,
     reset_default_vendors,
     reset_fx_settings,
     reset_non_vps_keywords,
     reset_ops_state,
+    reset_rss_sync_settings,
     save_ai_settings,
     save_digest_settings,
     save_fx_settings,
     save_non_vps_keywords,
     save_notify_settings,
+    save_rss_sync_settings,
     test_ai_connection,
     try_acquire_op,
     update_admin_vendor,
@@ -341,6 +348,15 @@ class DigestSettingsUpdateBody(BaseModel):
     weekly_hour: int = Field(default=21, ge=0, le=23)
     auto_use_ai: bool = True
     auto_push: bool = False
+
+
+class RssSyncSettingsUpdateBody(BaseModel):
+    enabled: StrictBool
+    interval_seconds: StrictInt = Field(
+        ...,
+        ge=RSS_SYNC_MIN_INTERVAL_SECONDS,
+        le=RSS_SYNC_MAX_INTERVAL_SECONDS,
+    )
 
 
 class AdminLoginBody(BaseModel):
@@ -669,6 +685,32 @@ def require_local_state_write() -> None:
         )
 
 
+_SCHEDULER_SIGNAL_LOCK = threading.Lock()
+_scheduler_wakeup_event: asyncio.Event | None = None
+_scheduler_event_loop: asyncio.AbstractEventLoop | None = None
+_SCHEDULER_CONFIG_POLL_SECONDS = 5.0
+
+
+def _notify_scheduler_config_changed() -> None:
+    """线程安全地唤醒 Web 内置 RSS 调度器，使管理后台修改的配置立即热生效。"""
+    with _SCHEDULER_SIGNAL_LOCK:
+        event = _scheduler_wakeup_event
+        loop = _scheduler_event_loop
+    if event is None or loop is None or loop.is_closed():
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is loop:
+        event.set()
+    else:
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            pass
+
+
 def _compute_scheduler_wait(interval: int, consecutive_failures: int) -> int:
     if consecutive_failures <= 0:
         return max(1, int(interval))
@@ -676,12 +718,114 @@ def _compute_scheduler_wait(interval: int, consecutive_failures: int) -> int:
     return max(5, min(int(interval), int(backoff)))
 
 
-async def _rss_scheduler_loop(stop_event: asyncio.Event) -> None:
-    interval = get_sync_interval_seconds()
-    logger.info("RSS 后台定时同步已启动，间隔 %s 秒", interval)
+async def _read_scheduler_rss_config(
+    prev_cfg: tuple[bool, int] | None = None,
+) -> tuple[Literal["ok", "error"], tuple[bool, int] | None]:
+    try:
+        state, cfg = await run_in_threadpool(read_rss_sync_settings_state)
+        if state == "error" or cfg is None:
+            return "error", prev_cfg
+        enabled = bool(cfg["enabled"])
+        interval = int(cfg["interval_seconds"])
+        clamped = max(RSS_SYNC_MIN_INTERVAL_SECONDS, min(RSS_SYNC_MAX_INTERVAL_SECONDS, interval))
+        return "ok", (enabled, clamped)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("读取 RSS 定时采集配置异常，沿用上次有效配置", exc_info=True)
+        return "error", prev_cfg
+
+
+async def _wait_stop_or_wakeup(
+    stop_event: asyncio.Event,
+    wakeup_event: asyncio.Event,
+    timeout: float,
+) -> Literal["stop", "wakeup", "timeout"]:
+    if stop_event.is_set():
+        return "stop"
+    if wakeup_event.is_set():
+        return "wakeup"
+    if timeout <= 0:
+        return "timeout"
+
+    stop_task = asyncio.create_task(stop_event.wait())
+    wake_task = asyncio.create_task(wakeup_event.wait())
+    try:
+        _done, pending = await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    except BaseException:
+        stop_task.cancel()
+        wake_task.cancel()
+        await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+        raise
+
+    if stop_event.is_set():
+        return "stop"
+    if wakeup_event.is_set():
+        return "wakeup"
+    return "timeout"
+
+
+async def _rss_scheduler_loop(
+    stop_event: asyncio.Event,
+    wakeup_event: asyncio.Event | None = None,
+    *,
+    poll_interval: float = _SCHEDULER_CONFIG_POLL_SECONDS,
+    monotonic_fn: Any = time.monotonic,
+) -> None:
+    wake = wakeup_event if wakeup_event is not None else asyncio.Event()
+    effective_poll = max(0.01, float(poll_interval))
+    last_logged_state: tuple[bool, int] | str | None = None
+    last_valid_cfg: tuple[bool, int] | None = None
     consecutive_failures = 0
 
     while not stop_event.is_set():
+        wake.clear()
+        read_status, effective_cfg = await _read_scheduler_rss_config(last_valid_cfg)
+        if stop_event.is_set():
+            return
+
+        if effective_cfg is None:
+            # 首次冷启动即遇配置读取异常：保守暂不启动自动采集，等待下次轮询或唤醒重试
+            consecutive_failures = 0
+            if last_logged_state != "cold_error":
+                logger.warning("RSS 后台定时同步首次读取配置失败，暂不启动自动采集，等待配置恢复")
+                last_logged_state = "cold_error"
+            await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
+            continue
+
+        if read_status == "ok":
+            last_valid_cfg = effective_cfg
+        enabled, interval = effective_cfg
+
+        if last_logged_state != (enabled, interval):
+            if enabled:
+                if last_logged_state is None or last_logged_state == "cold_error":
+                    logger.info("RSS 后台定时同步已启动，间隔 %s 秒", interval)
+                elif not last_logged_state[0]:
+                    logger.info("RSS 后台定时同步已恢复运行，当前间隔 %s 秒", interval)
+                else:
+                    logger.info(
+                        "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
+                        last_logged_state[1],
+                        interval,
+                    )
+            else:
+                logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
+            last_logged_state = (enabled, interval)
+
+        if not enabled:
+            consecutive_failures = 0
+            await _wait_stop_or_wakeup(stop_event, wake, effective_poll)
+            continue
+
         try:
             result = await run_in_threadpool(sync_rss_once)
             if isinstance(result, dict) and result.get("status") == "ok":
@@ -694,6 +838,7 @@ async def _rss_scheduler_loop(stop_event: asyncio.Event) -> None:
             consecutive_failures += 1
             logger.exception("RSS 后台定时同步发生未捕获异常，将退避后继续运行")
 
+        round_finished_at = float(monotonic_fn())
         wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
         if consecutive_failures > 0:
             logger.warning(
@@ -701,25 +846,71 @@ async def _rss_scheduler_loop(stop_event: asyncio.Event) -> None:
                 consecutive_failures,
                 wait_seconds,
             )
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
-        except asyncio.TimeoutError:
-            continue
+
+        while not stop_event.is_set():
+            elapsed = float(monotonic_fn()) - round_finished_at
+            remaining = wait_seconds - elapsed
+            if remaining <= 0:
+                break
+
+            sleep_slice = min(effective_poll, remaining)
+            reason = await _wait_stop_or_wakeup(stop_event, wake, sleep_slice)
+            if reason == "stop":
+                return
+
+            wake.clear()
+            poll_status, polled_cfg = await _read_scheduler_rss_config(last_valid_cfg)
+            if stop_event.is_set():
+                return
+            if poll_status != "ok" or polled_cfg is None:
+                continue
+
+            last_valid_cfg = polled_cfg
+            new_enabled, new_interval = polled_cfg
+
+            if not new_enabled:
+                if last_logged_state != (new_enabled, new_interval):
+                    logger.info("RSS 后台定时同步已暂停（管理后台已关闭自动采集），等待重新启用")
+                    last_logged_state = (new_enabled, new_interval)
+                consecutive_failures = 0
+                break
+
+            if new_interval != interval:
+                if last_logged_state != (new_enabled, new_interval):
+                    logger.info(
+                        "RSS 后台定时同步间隔已热更新：%s 秒 -> %s 秒",
+                        interval,
+                        new_interval,
+                    )
+                    last_logged_state = (new_enabled, new_interval)
+                interval = new_interval
+                wait_seconds = _compute_scheduler_wait(interval, consecutive_failures)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _scheduler_wakeup_event, _scheduler_event_loop
     configure_logging()
     init_db(retries=10, retry_delay=1.5)
     bootstrap_admin_from_env()
     stop_event = asyncio.Event()
+    wakeup_event = asyncio.Event()
+    running_loop = asyncio.get_running_loop()
+    with _SCHEDULER_SIGNAL_LOCK:
+        _scheduler_wakeup_event = wakeup_event
+        _scheduler_event_loop = running_loop
     scheduler_task: asyncio.Task[None] | None = None
     if is_scheduler_enabled():
-        scheduler_task = asyncio.create_task(_rss_scheduler_loop(stop_event))
+        scheduler_task = asyncio.create_task(_rss_scheduler_loop(stop_event, wakeup_event))
     try:
         yield
     finally:
         stop_event.set()
+        wakeup_event.set()
+        with _SCHEDULER_SIGNAL_LOCK:
+            if _scheduler_wakeup_event is wakeup_event:
+                _scheduler_wakeup_event = None
+                _scheduler_event_loop = None
         if scheduler_task is not None:
             scheduler_task.cancel()
             try:
@@ -819,6 +1010,7 @@ def api_healthz():
 def api_health():
     try:
         llm_cfg = get_effective_ai_config()
+        rss_cfg = get_rss_sync_settings()
         with get_conn() as conn:
             sync_row = conn.execute(select(sync_meta).where(sync_meta.c.id == 1)).mappings().first()
             real_cnt = int(
@@ -841,7 +1033,8 @@ def api_health():
         "llm_enabled": bool(llm_cfg["enabled"]),
         "llm_model": llm_cfg["model"] if llm_cfg["enabled"] else None,
         "scheduler_enabled": is_scheduler_enabled(),
-        "sync_interval_seconds": get_sync_interval_seconds(),
+        "sync_interval_seconds": int(rss_cfg["interval_seconds"]),
+        "rss_sync_enabled": bool(rss_cfg["enabled"]),
         "sync_meta": sync_info,
         "counts": {"real_posts": real_cnt, "demo_posts": demo_cnt},
     }
@@ -865,7 +1058,13 @@ def api_overview(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[
         data["db_backend"] = _db_backend_label()
         return data
 
-    return api_cache.get_or_set(cache_key, _load)
+    cached = api_cache.get_or_set(cache_key, _load)
+    rss_cfg = get_rss_sync_settings()
+    return {
+        **cached,
+        "sync_interval_seconds": int(rss_cfg["interval_seconds"]),
+        "rss_sync_enabled": bool(rss_cfg["enabled"]),
+    }
 
 
 @app.post("/api/sync", dependencies=[Depends(require_admin)])
@@ -1426,6 +1625,41 @@ def api_admin_update_digest_settings(body: DigestSettingsUpdateBody) -> dict[str
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AdminStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
+def api_admin_get_rss_sync_settings() -> dict[str, Any]:
+    state, cfg = read_rss_sync_settings_state()
+    if state == "error" or cfg is None:
+        raise HTTPException(
+            status_code=503,
+            detail="读取 RSS 定时采集配置失败或配置内容损坏，请检查数据库后重试",
+        )
+    return cfg
+
+
+@app.put("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
+def api_admin_update_rss_sync_settings(body: RssSyncSettingsUpdateBody) -> dict[str, Any]:
+    try:
+        saved = save_rss_sync_settings(body.model_dump())
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    api_cache.clear()
+    _notify_scheduler_config_changed()
+    return saved
+
+
+@app.delete("/api/admin/settings/rss-sync", dependencies=[Depends(_require_admin)])
+def api_admin_reset_rss_sync_settings() -> dict[str, Any]:
+    try:
+        reset = reset_rss_sync_settings()
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    api_cache.clear()
+    _notify_scheduler_config_changed()
+    return reset
 
 
 @app.post("/api/admin/digests/generate", dependencies=[Depends(_require_admin)])

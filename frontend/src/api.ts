@@ -34,6 +34,8 @@ import type {
   PriceMetric,
   ReparseRequestOptions,
   ReparseResponse,
+  RssSyncSettingsResponse,
+  RssSyncSettingsUpdatePayload,
   SkuCompareResponse,
   SkuSummary,
   SkuTrendResponse,
@@ -920,6 +922,25 @@ export const api = {
     return requestJson(`/api/admin/digests/${digestId}/push`, {
       method: "POST",
       timeoutMs: LONG_TIMEOUT_MS,
+    });
+  },
+
+  getAdminRssSyncSettings(signal?: AbortSignal): Promise<RssSyncSettingsResponse> {
+    return requestJson("/api/admin/settings/rss-sync", { signal });
+  },
+
+  updateAdminRssSyncSettings(
+    payload: RssSyncSettingsUpdatePayload
+  ): Promise<RssSyncSettingsResponse> {
+    return requestJson("/api/admin/settings/rss-sync", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetAdminRssSyncSettings(): Promise<RssSyncSettingsResponse> {
+    return requestJson("/api/admin/settings/rss-sync", {
+      method: "DELETE",
     });
   },
 };

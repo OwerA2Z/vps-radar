@@ -4,6 +4,7 @@ import threading
 import time
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app import collector, seed, worker
@@ -1238,6 +1239,707 @@ def test_missing_pub_date_preserves_fetched_at_on_metadata_only_update(tmp_path)
         assert tr2["expire_date"] == "2026-05-01"
         assert tr2["residual_value_cny"] == orig_res
         assert tr2["net_premium_cny"] == orig_prem
+
+
+def test_web_rss_scheduler_loop_hot_reload_pause_resume_and_shorten(monkeypatch):
+    import asyncio
+    from app import main as main_mod
+
+    state: dict[str, object] = {"status": "ok", "enabled": False, "interval_seconds": 3600}
+    fake_clock = {"now": 1000.0}
+    sync_calls: list[float] = []
+    round1_done = asyncio.Event()
+    round2_done = asyncio.Event()
+
+    def fake_read_state():
+        if state["status"] == "error":
+            return "error", None
+        return (
+            "ok",
+            {
+                "enabled": state["enabled"],
+                "interval_seconds": state["interval_seconds"],
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": True,
+                "updated_at": None,
+            },
+        )
+
+    def fake_sync_once():
+        sync_calls.append(fake_clock["now"])
+        return {"status": "ok", "fetched": 0, "added": 0}
+
+    monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", fake_read_state)
+    monkeypatch.setattr(main_mod, "sync_rss_once", fake_sync_once)
+
+    async def _run():
+        stop_event = asyncio.Event()
+        wakeup_event = asyncio.Event()
+
+        # 包装 sync_rss_once 以便在事件循环中感知轮次完成
+        orig_sync = main_mod.sync_rss_once
+        loop = asyncio.get_running_loop()
+
+        def tracked_sync():
+            res = orig_sync()
+            if len(sync_calls) == 1:
+                loop.call_soon_threadsafe(round1_done.set)
+            elif len(sync_calls) == 2:
+                loop.call_soon_threadsafe(round2_done.set)
+            return res
+
+        monkeypatch.setattr(main_mod, "sync_rss_once", tracked_sync)
+
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_event,
+                wakeup_event,
+                poll_interval=0.05,
+                monotonic_fn=lambda: fake_clock["now"],
+            )
+        )
+        try:
+            # 1. 初始暂停态：经过多个 poll 周期都不执行 sync_rss_once
+            await asyncio.sleep(0.12)
+            assert len(sync_calls) == 0
+
+            # 1b. P1-1：暂停态遇到 DB/JSON 损坏（"error"）绝不能误解除暂停！
+            state["status"] = "error"
+            await asyncio.sleep(0.12)
+            assert len(sync_calls) == 0
+
+            # 2. 切换为运行态（长间隔 3600s）并唤醒：立即执行第 1 轮采集
+            state["status"] = "ok"
+            state["enabled"] = True
+            state["interval_seconds"] = 3600
+            wakeup_event.set()
+            await asyncio.wait_for(round1_done.wait(), timeout=2.0)
+            assert len(sync_calls) == 1
+
+            # 3. 处于 3600s 等待期间：推进时钟 35s，将间隔调短为 30s 并唤醒 -> 无需等满 3600s，立即执行第 2 轮
+            await asyncio.sleep(0.03)
+            fake_clock["now"] += 35.0
+            state["interval_seconds"] = 30
+            wakeup_event.set()
+            await asyncio.wait_for(round2_done.wait(), timeout=2.0)
+            assert len(sync_calls) == 2
+
+            # 4. 运行态等待期间切回暂停并唤醒：不再触发第 3 轮，即使推进时钟 100s 或随后遇到 DB error
+            await asyncio.sleep(0.03)
+            state["enabled"] = False
+            fake_clock["now"] += 100.0
+            wakeup_event.set()
+            await asyncio.sleep(0.10)
+            state["status"] = "error"
+            await asyncio.sleep(0.10)
+            assert len(sync_calls) == 2
+        finally:
+            stop_event.set()
+            wakeup_event.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_web_rss_scheduler_cold_start_error_short_to_long_and_backoff_controls(monkeypatch):
+    """P1-1 & P1-5: Web 调度器冷启动读错保守暂停；短转长不误触发；失败退避期间支持改频次与暂停。"""
+    import asyncio
+    from app import main as main_mod
+
+    state: dict[str, object] = {"status": "error", "enabled": True, "interval_seconds": 31}
+    fake_clock = {"now": 2000.0}
+    sync_outcomes = [
+        {"status": "ok"},      # round 1: 正常，等待 31s -> 调长到 86400s 不应误触发
+        {"status": "error"},   # round 2: 失败 1 次 -> 退避 10s
+        {"status": "error"},   # round 3: 失败 2 次 -> 退避 20s
+        {"status": "error"},   # round 4: 失败 3 次 -> 退避 40s，期间调短 interval=30 -> 提前重试
+        {"status": "error"},   # round 5: 失败 4 次 -> 期间切暂停，应重置计数且不再重试
+    ]
+    sync_calls: list[int] = []
+    round_events: dict[int, asyncio.Event] = {}
+
+    def fake_read_state():
+        if state["status"] == "error":
+            return "error", None
+        return (
+            "ok",
+            {
+                "enabled": state["enabled"],
+                "interval_seconds": state["interval_seconds"],
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": True,
+                "updated_at": None,
+            },
+        )
+
+    monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", fake_read_state)
+
+    async def _run():
+        stop_event = asyncio.Event()
+        wakeup_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for i in range(1, 6):
+            round_events[i] = asyncio.Event()
+
+        def tracked_sync():
+            idx = len(sync_calls) + 1
+            sync_calls.append(idx)
+            res = sync_outcomes[idx - 1]
+            loop.call_soon_threadsafe(round_events[idx].set)
+            return res
+
+        monkeypatch.setattr(main_mod, "sync_rss_once", tracked_sync)
+
+        task = asyncio.create_task(
+            main_mod._rss_scheduler_loop(
+                stop_event,
+                wakeup_event,
+                poll_interval=0.04,
+                monotonic_fn=lambda: fake_clock["now"],
+            )
+        )
+        try:
+            # 1. 冷启动首次读错：绝不启动自动采集
+            await asyncio.sleep(0.12)
+            assert len(sync_calls) == 0
+
+            # 2. 恢复为短间隔 31s -> 执行 round 1
+            state["status"] = "ok"
+            state["enabled"] = True
+            state["interval_seconds"] = 31
+            wakeup_event.set()
+            await asyncio.wait_for(round_events[1].wait(), timeout=2.0)
+
+            # 3. 短转长（31s -> 86400s）：推进时钟 31s 后唤醒，不应误触发 round 2
+            await asyncio.sleep(0.03)
+            state["interval_seconds"] = 86400
+            fake_clock["now"] += 31.0
+            wakeup_event.set()
+            await asyncio.sleep(0.12)
+            assert len(sync_calls) == 1
+
+            # 4. 改回 120s 并推进时间触发 round 2（失败 -> 退避 10s）
+            state["interval_seconds"] = 120
+            fake_clock["now"] += 120.0
+            wakeup_event.set()
+            await asyncio.wait_for(round_events[2].wait(), timeout=2.0)
+
+            # 退避 10s -> 推进 10s 触发 round 3（失败 -> 退避 20s）
+            await asyncio.sleep(0.03)
+            fake_clock["now"] += 10.0
+            wakeup_event.set()
+            await asyncio.wait_for(round_events[3].wait(), timeout=2.0)
+
+            # 退避 20s -> 推进 20s 触发 round 4（失败 -> 退避 40s）
+            await asyncio.sleep(0.03)
+            fake_clock["now"] += 20.0
+            wakeup_event.set()
+            await asyncio.wait_for(round_events[4].wait(), timeout=2.0)
+
+            # 退避 40s 期间：推进 32s 并将 interval 从 120 调短为 30 -> min(30, 40)=30 <= 32，立即触发 round 5
+            await asyncio.sleep(0.03)
+            fake_clock["now"] += 32.0
+            state["interval_seconds"] = 30
+            wakeup_event.set()
+            await asyncio.wait_for(round_events[5].wait(), timeout=2.0)
+
+            # round 5 失败退避期间切暂停 -> 不再继续重试
+            await asyncio.sleep(0.03)
+            state["enabled"] = False
+            fake_clock["now"] += 100.0
+            wakeup_event.set()
+            await asyncio.sleep(0.12)
+            assert len(sync_calls) == 5
+        finally:
+            stop_event.set()
+            wakeup_event.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_worker_loop_hot_reload_pause_resume_shorten_and_db_error(tmp_path, monkeypatch):
+    from app import digest as digest_mod
+
+    hb_file = tmp_path / "worker_hot.heartbeat"
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
+
+    state: dict[str, object] = {
+        "enabled": False,
+        "interval_seconds": 120,
+        "status": "ok",
+        "raise_error": False,
+    }
+    counters = {
+        "ticks": 0,
+        "sync_calls": 0,
+        "heartbeat_calls": 0,
+        "digest_calls": 0,
+    }
+    phase = {"step": "paused"}
+
+    def fake_read_state():
+        if state["raise_error"]:
+            raise RuntimeError("temporary db outage")
+        if state["status"] == "error":
+            return "error", None
+        return (
+            "ok",
+            {
+                "enabled": state["enabled"],
+                "interval_seconds": state["interval_seconds"],
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    def fake_run_sync():
+        counters["sync_calls"] += 1
+        if counters["sync_calls"] == 1:
+            phase["step"] = "after_sync_1"
+        elif counters["sync_calls"] == 2:
+            phase["step"] = "after_sync_2"
+        elif counters["sync_calls"] >= 3:
+            worker._STOP = True
+        return True, {"status": "ok"}
+
+    def fake_heartbeat(_path):
+        counters["heartbeat_calls"] += 1
+
+    def fake_digests():
+        counters["digest_calls"] += 1
+        return {"skipped": True}
+
+    def fake_sleep(_sec):
+        counters["ticks"] += 1
+        t = counters["ticks"]
+        # 1a. 暂停期第 35s 模拟 DB/JSON 损坏（"error"）-> 绝不能解除暂停！
+        if phase["step"] == "paused" and t == 35:
+            state["status"] = "error"
+        # 1b. 暂停期经历 65s（含第 30s / 60s 心跳与第 60s 定时简报），第 65s 恢复为 3600s 长间隔
+        elif phase["step"] == "paused" and t == 65:
+            assert counters["sync_calls"] == 0
+            assert counters["heartbeat_calls"] >= 3  # 入暂停 + tick 30 + tick 60
+            assert counters["digest_calls"] >= 2  # 入暂停 + tick 60
+            state["status"] = "ok"
+            state["enabled"] = True
+            state["interval_seconds"] = 3600
+        # 2. 第 1 轮采集后进入 3600s 等待：在 slept=35（总 ticks=100）时将间隔改为 30s -> 立即触发第 2 轮
+        elif phase["step"] == "after_sync_1" and t == 100:
+            state["interval_seconds"] = 30
+        # 3. 第 2 轮采集后模拟配置表读取异常 -> 不崩溃，安全沿用 30s 继续到第 3 轮后优雅退出
+        elif phase["step"] == "after_sync_2" and t == 105:
+            state["raise_error"] = True
+        if t > 300:
+            worker._STOP = True
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", fake_read_state)
+    monkeypatch.setattr(worker, "run_sync_iteration", fake_run_sync)
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", fake_heartbeat)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", fake_digests)
+    monkeypatch.setattr(worker.time, "sleep", fake_sleep)
+
+    try:
+        worker.run_worker_loop(hb_file)
+    finally:
+        worker._STOP = False
+
+    # 第 1 轮（恢复后立刻执行）、第 2 轮（3600s->30s 在 slept=35 提前触发）、第 3 轮（DB 异常降级沿用 30s 触发）
+    assert counters["sync_calls"] == 3
+    # 总 ticks 远小于 3600s，说明从 3600s 调短到 30s 确实立即热生效
+    assert counters["ticks"] == 130
+    assert counters["heartbeat_calls"] >= 6
+    assert counters["digest_calls"] >= 4
+
+
+def test_worker_cold_start_error_sigterm_guards_short_to_long_and_backoff(tmp_path, monkeypatch):
+    """P1-1 & P1-5: Worker 冷启动读错保守暂停、SIGTERM 不启动新采集、短转长平滑推迟、退避期改频次/暂停。"""
+    from app import digest as digest_mod
+
+    hb_file = tmp_path / "worker_p15.heartbeat"
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
+
+    # ---- 子场景 A：SIGTERM 在读配置期间到达 -> 绝不调用 run_sync_iteration ----
+    sync_calls_a: list[int] = []
+
+    def stop_during_read():
+        worker._STOP = True
+        return (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 30,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", stop_during_read)
+    monkeypatch.setattr(worker, "run_sync_iteration", lambda: (sync_calls_a.append(1) or True, {"status": "ok"}))
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", lambda _p: None)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+    try:
+        worker.run_worker_loop(hb_file)
+    finally:
+        worker._STOP = False
+    assert sync_calls_a == []
+
+    # ---- 子场景 B：冷启动读错 -> 恢复短间隔 31s -> 第 31s 改长 86400s 不误触发 -> 失败退避改频次 & 暂停 -> SIGTERM 在 sleep 到达立即退出 ----
+    state: dict[str, object] = {"status": "error", "enabled": True, "interval_seconds": 31}
+    counters = {"ticks": 0, "sync_calls": 0, "heartbeats": 0, "digests": 0}
+    sync_results = [
+        True,   # round 1: 正常（interval=31），tick 31 时改为 86400 -> 不应误触发
+        False,  # round 2: 失败 1 次 -> 退避 10s
+        False,  # round 3: 失败 2 次 -> 退避 20s
+        False,  # round 4: 失败 3 次 -> 退避 40s，期间 interval=30 -> 第 30s 提前重试
+        False,  # round 5: 失败 4 次 -> 期间切暂停，不再触发
+    ]
+
+    def fake_read_state_b():
+        if state["status"] == "error":
+            return "error", None
+        return (
+            "ok",
+            {
+                "enabled": state["enabled"],
+                "interval_seconds": state["interval_seconds"],
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    def fake_run_sync_b():
+        idx = counters["sync_calls"]
+        counters["sync_calls"] += 1
+        return sync_results[idx], {"status": "ok" if sync_results[idx] else "error"}
+
+    def fake_sleep_b(_sec):
+        counters["ticks"] += 1
+        t = counters["ticks"]
+        # 1. 前 35 ticks 冷启动持续读错：必须 0 采集且心跳/简报照常刷新
+        if t == 35:
+            assert counters["sync_calls"] == 0
+            assert counters["heartbeats"] >= 2  # 进入冷错误 + tick 30
+            state["status"] = "ok"
+            state["enabled"] = True
+            state["interval_seconds"] = 31
+        # 2. round 1 在 t=35 完成后开始等 31s（36..66）；在 t=66（恰好第 31s 边界）改为 86400s -> 绝不误触发 round 2！
+        elif t == 66:
+            assert counters["sync_calls"] == 1
+            state["interval_seconds"] = 86400
+        # 3. 再等 15s（t=81）仍只有 1 次采集，证明短转长平滑推迟；此时改为 45s（已等 46s >= 45s）触发 round 2（失败 -> 退避 10s）
+        elif t == 81:
+            assert counters["sync_calls"] == 1
+            state["interval_seconds"] = 45
+        # round 2 在 t=81 失败 -> 退避 10s（82..91）-> t=91 触发 round 3（失败 -> 退避 20s：92..111）-> t=111 触发 round 4（失败 -> 退避 40s：112..151）
+        # 4. 在 round 4 退避第 30s（t=141）将 interval 从 45 调短为 30 -> min(30, 40)=30，在 t=141 立即触发 round 5
+        elif t == 141:
+            assert counters["sync_calls"] == 4
+            state["interval_seconds"] = 30
+        # 5. round 5 失败进入退避后，在 t=146 切暂停，确认不再触发 round 6
+        elif t == 146:
+            assert counters["sync_calls"] == 5
+            state["enabled"] = False
+        # 6. 在 t=155（暂停 sleep 期间）收到 SIGTERM，立即退出且无多余采集
+        elif t == 155:
+            assert counters["sync_calls"] == 5
+            worker._STOP = True
+        if t > 200:
+            worker._STOP = True
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", fake_read_state_b)
+    monkeypatch.setattr(worker, "run_sync_iteration", fake_run_sync_b)
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", lambda _p: counters.__setitem__("heartbeats", counters["heartbeats"] + 1))
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: (counters.__setitem__("digests", counters["digests"] + 1) or {"skipped": True}))
+    monkeypatch.setattr(worker.time, "sleep", fake_sleep_b)
+
+    try:
+        worker.run_worker_loop(hb_file)
+    finally:
+        worker._STOP = False
+
+    assert counters["sync_calls"] == 5
+    assert counters["ticks"] == 155
+    assert counters["heartbeats"] >= 5
+    assert counters["digests"] >= 4
+
+
+def test_worker_blocking_config_read_keeps_heartbeat_alive_and_exits_promptly_on_sigterm(
+    tmp_path, monkeypatch
+):
+    """P1-5 收尾：查库永久阻塞时，Worker 不堆积线程、持续刷新心跳且不启动采集，收到 SIGTERM 后 <2s 立即退出。"""
+    import threading
+    import time as time_mod
+    from app import digest as digest_mod
+
+    hb_file = tmp_path / "worker_blocked_poll.heartbeat"
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
+
+    block_event = threading.Event()
+    entered_read = threading.Event()
+    read_calls = {"count": 0}
+    sync_calls = {"count": 0}
+    heartbeats = {"count": 0}
+    ticks = {"count": 0}
+    enough_heartbeats = threading.Event()
+
+    def blocking_read_state():
+        read_calls["count"] += 1
+        entered_read.set()
+        block_event.wait()
+        return (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 120,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    real_sleep = time_mod.sleep
+
+    def fast_real_sleep(_sec):
+        ticks["count"] += 1
+        real_sleep(0.005)
+
+    def count_heartbeat(_path):
+        heartbeats["count"] += 1
+        if heartbeats["count"] >= 3:
+            enough_heartbeats.set()
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "CONFIG_POLL_FAST_WAIT_SECONDS", 0.02)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", blocking_read_state)
+    monkeypatch.setattr(
+        worker,
+        "run_sync_iteration",
+        lambda: (sync_calls.__setitem__("count", sync_calls["count"] + 1) or True, {"status": "ok"}),
+    )
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", count_heartbeat)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+    monkeypatch.setattr(worker.time, "sleep", fast_real_sleep)
+
+    worker_thread = threading.Thread(
+        target=worker.run_worker_loop,
+        args=(hb_file,),
+        daemon=True,
+    )
+    try:
+        worker_thread.start()
+        assert entered_read.wait(timeout=2.0) is True
+        # 阻塞期间：至少完成 3 次心跳刷新（初始 + 第 30 tick + 第 60 tick），且 0 次采集、仅 1 个在途查询线程
+        assert enough_heartbeats.wait(timeout=3.0) is True
+        assert sync_calls["count"] == 0
+        assert read_calls["count"] == 1
+        assert ticks["count"] >= 60
+
+        # 仍在阻塞态（block_event 未释放）下触发 SIGTERM（_STOP=True）：2 秒内立刻退出
+        t0 = time_mod.monotonic()
+        worker._STOP = True
+        worker_thread.join(timeout=2.0)
+        elapsed = time_mod.monotonic() - t0
+        assert not worker_thread.is_alive()
+        assert elapsed < 2.0
+        assert sync_calls["count"] == 0
+        assert read_calls["count"] == 1
+    finally:
+        worker._STOP = True
+        block_event.set()
+        worker_thread.join(timeout=2.0)
+        worker._STOP = False
+
+
+def test_worker_both_config_and_digest_blocked_still_refreshes_heartbeat_and_exits_fast(
+    tmp_path, monkeypatch
+):
+    """配置读取与定时简报巡检同时永久阻塞时，Worker 仍持续刷新心跳、不堆积线程、不采集，且 SIGTERM 在 <=1.5s 内退出。"""
+    import threading
+    import time as time_mod
+    from app import digest as digest_mod
+
+    hb_file = tmp_path / "worker_dual_block.heartbeat"
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
+
+    cfg_block = threading.Event()
+    digest_block = threading.Event()
+    entered_cfg = threading.Event()
+    entered_digest = threading.Event()
+    enough_heartbeats = threading.Event()
+
+    counts = {"cfg_reads": 0, "digest_runs": 0, "syncs": 0, "heartbeats": 0, "ticks": 0}
+
+    def blocking_cfg_read():
+        counts["cfg_reads"] += 1
+        entered_cfg.set()
+        cfg_block.wait()
+        return (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 120,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    def blocking_digest_run():
+        counts["digest_runs"] += 1
+        entered_digest.set()
+        digest_block.wait()
+        return {"skipped": True}
+
+    real_sleep = time_mod.sleep
+
+    def short_real_sleep(_sec):
+        counts["ticks"] += 1
+        real_sleep(0.005)
+
+    def on_heartbeat(_path):
+        counts["heartbeats"] += 1
+        if counts["heartbeats"] >= 4:
+            enough_heartbeats.set()
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "CONFIG_POLL_FAST_WAIT_SECONDS", 0.02)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", blocking_cfg_read)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", blocking_digest_run)
+    monkeypatch.setattr(
+        worker,
+        "run_sync_iteration",
+        lambda: (counts.__setitem__("syncs", counts["syncs"] + 1) or True, {"status": "ok"}),
+    )
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", on_heartbeat)
+    monkeypatch.setattr(worker.time, "sleep", short_real_sleep)
+
+    t = threading.Thread(target=worker.run_worker_loop, args=(hb_file,), daemon=True)
+    try:
+        t.start()
+        assert entered_cfg.wait(timeout=2.0) is True
+        assert entered_digest.wait(timeout=2.0) is True
+        # 经历 >=90 ticks（涵盖第 60s 简报触发点与多次 30s 心跳刷新），均不阻塞且不堆积多线程
+        assert enough_heartbeats.wait(timeout=3.0) is True
+        assert counts["syncs"] == 0
+        assert counts["cfg_reads"] == 1
+        assert counts["digest_runs"] == 1
+        assert counts["ticks"] >= 90
+
+        # 双阻塞均未解除时置 _STOP=True -> <= 1.5s 立即退出
+        t0 = time_mod.monotonic()
+        worker._STOP = True
+        t.join(timeout=1.5)
+        elapsed = time_mod.monotonic() - t0
+        assert not t.is_alive()
+        assert elapsed <= 1.5
+        assert counts["syncs"] == 0
+        assert counts["cfg_reads"] == 1
+        assert counts["digest_runs"] == 1
+    finally:
+        worker._STOP = True
+        cfg_block.set()
+        digest_block.set()
+        t.join(timeout=2.0)
+        worker._STOP = False
+
+
+@pytest.mark.parametrize(
+    "next_enabled,next_interval",
+    [
+        (True, 86400),
+        (False, 31),
+    ],
+)
+def test_worker_deadline_slow_config_read_defers_sync_without_extra_round(
+    tmp_path, monkeypatch, next_enabled, next_interval
+):
+    """到达 31s 截止时间时配置查询耗时 150ms（>50ms）返回改长或暂停，Worker 延后等待新结果绝不按旧配置多跑一轮。"""
+    import time as time_mod
+    from app import digest as digest_mod
+
+    hb_file = tmp_path / f"worker_slow_deadline_{next_enabled}_{next_interval}.heartbeat"
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "120")
+
+    real_sleep = time_mod.sleep
+    state = {"slow_deadline_triggered": False, "slow_done": False, "ticks": 0, "syncs": 0}
+
+    def fake_read_state():
+        # 第 31 tick 到达截止时间触发刷新：模拟 150ms 慢查询返回新配置（86400s 或暂停）
+        if state["ticks"] >= 31:
+            state["slow_deadline_triggered"] = True
+            real_sleep(0.15)
+            state["slow_done"] = True
+            return (
+                "ok",
+                {
+                    "enabled": next_enabled,
+                    "interval_seconds": next_interval,
+                    "source": "db",
+                    "env_default_interval_seconds": 120,
+                    "scheduler_enabled": False,
+                    "updated_at": None,
+                },
+            )
+        return (
+            "ok",
+            {
+                "enabled": True,
+                "interval_seconds": 31,
+                "source": "db",
+                "env_default_interval_seconds": 120,
+                "scheduler_enabled": False,
+                "updated_at": None,
+            },
+        )
+
+    def short_real_sleep(_sec):
+        state["ticks"] += 1
+        real_sleep(0.01)
+        # 慢查询完成之后再走至少 10 个 tick，确认不会按旧配置误触发第 2 轮采集
+        if state["slow_done"] and state["ticks"] >= 60:
+            worker._STOP = True
+        if state["ticks"] >= 120:
+            worker._STOP = True
+
+    monkeypatch.setattr(worker, "_STOP", False)
+    monkeypatch.setattr(worker, "CONFIG_POLL_FAST_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "read_rss_sync_settings_state", fake_read_state)
+    monkeypatch.setattr(
+        worker,
+        "run_sync_iteration",
+        lambda: (state.__setitem__("syncs", state["syncs"] + 1) or True, {"status": "ok"}),
+    )
+    monkeypatch.setattr(worker, "_safe_write_heartbeat", lambda _p: None)
+    monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+    monkeypatch.setattr(worker.time, "sleep", short_real_sleep)
+
+    try:
+        worker.run_worker_loop(hb_file)
+    finally:
+        worker._STOP = False
+
+    assert state["slow_deadline_triggered"] is True
+    assert state["slow_done"] is True
+    # 仅执行启动后的第 1 轮，第 31s 慢查询返回 86400s 或暂停后绝不多跑第 2 轮！
+    assert state["syncs"] == 1
+
+
+
+
 
 
 

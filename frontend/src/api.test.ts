@@ -212,4 +212,34 @@ describe("api auth requests, credentials and CSRF headers", () => {
     await api.setupAdminAccount("admin", "StrongPass#2026");
     expect(getAdminToken()).toBe("managed-by-component");
   });
+
+  it("calls GET/PUT/DELETE /api/admin/settings/rss-sync with expected headers and payload", async () => {
+    setAdminToken("rss-ops-token");
+
+    await api.getAdminRssSyncSettings();
+    const [getUrl, getInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(getUrl).toBe("/api/admin/settings/rss-sync");
+    expect(getInit.method).toBeUndefined();
+    expect(getInit.credentials).toBe("same-origin");
+    expect((getInit.headers as Headers).get("Authorization")).toBe("Bearer rss-ops-token");
+    expect((getInit.headers as Headers).get("X-Requested-With")).toBeNull();
+
+    await api.updateAdminRssSyncSettings({ enabled: false, interval_seconds: 300 });
+    const [putUrl, putInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(putUrl).toBe("/api/admin/settings/rss-sync");
+    expect(putInit.method).toBe("PUT");
+    expect(putInit.credentials).toBe("same-origin");
+    expect((putInit.headers as Headers).get("Authorization")).toBe("Bearer rss-ops-token");
+    expect((putInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect((putInit.headers as Headers).get("Content-Type")).toBe("application/json");
+    expect(putInit.body).toBe(JSON.stringify({ enabled: false, interval_seconds: 300 }));
+
+    await api.resetAdminRssSyncSettings();
+    const [delUrl, delInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(delUrl).toBe("/api/admin/settings/rss-sync");
+    expect(delInit.method).toBe("DELETE");
+    expect(delInit.credentials).toBe("same-origin");
+    expect((delInit.headers as Headers).get("Authorization")).toBe("Bearer rss-ops-token");
+    expect((delInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+  });
 });

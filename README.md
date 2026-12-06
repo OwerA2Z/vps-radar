@@ -119,7 +119,7 @@ cp .env.example .env
 | 安全限流 | `RATE_LIMIT_ENABLED` | `1` | 是否启用服务端滑动窗口限流 |
 | 安全限流 | `TRUST_PROXY_HEADERS` / `TRUSTED_PROXY_IPS` | `0` / `127.0.0.0/8,::1/128` | 是否由应用层信任反代 `X-Forwarded-For` / `X-Real-IP` 及可信反代 CIDR 白名单 |
 | 缓存与时区 | `API_CACHE_TTL_SECONDS` / `DISPLAY_TIMEZONE` | `30` / `Asia/Shanghai` | 只读接口有界 LRU+TTL 缓存秒数与趋势日聚合/简报期次展示时区 |
-| 采集调度 | `NODESEEK_RSS_URL` / `SYNC_INTERVAL_SECONDS` | `https://rss.nodeseek.com/` / `120` | 官方 RSS 地址与采集间隔（秒） |
+| 采集调度 | `NODESEEK_RSS_URL` / `SYNC_INTERVAL_SECONDS` | `https://rss.nodeseek.com/` / `120` | 官方 RSS 地址与默认采集间隔（30~86400 秒；可在管理后台「基础配置与运维」在线调整频次与启停且无需重启） |
 | 采集调度 | `ENABLE_SCHEDULER` / `WORKER_HEARTBEAT_FILE` | `1`（Docker web `0`） / `/tmp/vps-radar-worker.heartbeat` | 是否在 Web 进程内启调度器、独立 Worker 心跳文件路径 |
 | 日志 | `LOG_LEVEL` | `INFO` | 服务端与 Worker 统一日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
 | 行情与推送 | `MEDIAN_WINDOW_DAYS` / `NOTIFY_ALLOW_PRIVATE_URLS` | `30` / `0` | 基准中位数滑动窗口天数（7~365）；是否允许向内网/本机推送（防 SSRF 默认关） |

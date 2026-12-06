@@ -3414,6 +3414,484 @@ def test_verify_endpoint_returns_403_for_must_change_session_cookie_without_toke
         assert r_401.status_code == 401
 
 
+def test_rss_sync_settings_api_auth_validation_overview_and_fallback(tmp_path, monkeypatch):
+    from app.config import get_sync_interval_seconds
+    from app.db import dialect_insert, get_write_conn
+
+    db_path = _setup_env(
+        tmp_path,
+        monkeypatch,
+        db_name="rss_sync_settings.db",
+        public_mode="1",
+        admin_token="",
+    )
+    monkeypatch.setenv("ADMIN_AUTO_BOOTSTRAP", "0")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "60")
+    monkeypatch.delenv("SYNC_INTERVAL_SECONDS", raising=False)
+
+    # 1. config.get_sync_interval_seconds 边界夹逼验证 [30, 86400]
+    assert get_sync_interval_seconds() == 120
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "10")
+    assert get_sync_interval_seconds() == 30
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "99999999")
+    assert get_sync_interval_seconds() == 86400
+    monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "not-an-int")
+    assert get_sync_interval_seconds() == 120
+    monkeypatch.delenv("SYNC_INTERVAL_SECONDS", raising=False)
+
+    wakeup_calls: list[int] = []
+    orig_notify = main_mod._notify_scheduler_config_changed
+
+    def spy_notify():
+        wakeup_calls.append(1)
+        return orig_notify()
+
+    monkeypatch.setattr(main_mod, "_notify_scheduler_config_changed", spy_notify)
+
+    with TestClient(app) as client:
+        # 2. 公开模式未配置令牌且禁用自动引导 -> 403
+        assert client.get("/api/admin/settings/rss-sync").status_code == 403
+        assert (
+            client.put(
+                "/api/admin/settings/rss-sync",
+                json={"enabled": True, "interval_seconds": 300},
+            ).status_code
+            == 403
+        )
+        assert client.delete("/api/admin/settings/rss-sync").status_code == 403
+
+        # 3. 配置 ADMIN_TOKEN -> 无/错令牌返回 401，有效令牌返回 200
+        monkeypatch.setenv("ADMIN_TOKEN", "rss-sync-admin-token")
+        assert client.get("/api/admin/settings/rss-sync").status_code == 401
+        assert (
+            client.get(
+                "/api/admin/settings/rss-sync",
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.put(
+                "/api/admin/settings/rss-sync",
+                json={"enabled": True, "interval_seconds": 300},
+            ).status_code
+            == 401
+        )
+        assert client.delete("/api/admin/settings/rss-sync").status_code == 401
+
+        auth_headers = {"Authorization": "Bearer rss-sync-admin-token"}
+
+        # 4. 默认未配置且无环境变量 -> source="default"
+        r_def = client.get("/api/admin/settings/rss-sync", headers=auth_headers)
+        assert r_def.status_code == 200
+        d_def = r_def.json()
+        assert d_def["enabled"] is True
+        assert d_def["interval_seconds"] == 120
+        assert d_def["source"] == "default"
+        assert d_def["env_default_interval_seconds"] == 120
+        assert d_def["scheduler_enabled"] is False
+        assert d_def["updated_at"] is None
+
+        # 5. 设置环境变量 SYNC_INTERVAL_SECONDS=180 -> source="env"
+        monkeypatch.setenv("SYNC_INTERVAL_SECONDS", "180")
+        r_env = client.get("/api/admin/settings/rss-sync", headers=auth_headers)
+        assert r_env.status_code == 200
+        d_env = r_env.json()
+        assert d_env["enabled"] is True
+        assert d_env["interval_seconds"] == 180
+        assert d_env["source"] == "env"
+        assert d_env["env_default_interval_seconds"] == 180
+        assert d_env["updated_at"] is None
+
+        # 预热 /api/overview 缓存，验证后续 PUT/DELETE 能立即清缓存同步刷新
+        ov0 = client.get("/api/overview").json()
+        assert ov0["sync_interval_seconds"] == 180
+        assert ov0["rss_sync_enabled"] is True
+
+        # 6. 边界、必填项与类型严格校验 -> 全部返回 422（P1-4：缺任一字段必须 422）
+        invalid_payloads = [
+            {},
+            {"interval_seconds": 300},
+            {"enabled": False},
+            {"enabled": True, "interval_seconds": 29},
+            {"enabled": True, "interval_seconds": 86401},
+            {"enabled": True, "interval_seconds": True},
+            {"enabled": True, "interval_seconds": False},
+            {"enabled": True, "interval_seconds": "120"},
+            {"enabled": True, "interval_seconds": 120.5},
+            {"enabled": "true", "interval_seconds": 120},
+            {"enabled": 1, "interval_seconds": 120},
+        ]
+        for bad in invalid_payloads:
+            resp = client.put("/api/admin/settings/rss-sync", headers=auth_headers, json=bad)
+            assert resp.status_code == 422, f"expected 422 for payload={bad!r}, got {resp.status_code}"
+
+        # 7. 保存合法配置（暂停 + 300s）-> 落库、唤醒调度器、清缓存并同步 /api/overview & /api/health
+        r_put = client.put(
+            "/api/admin/settings/rss-sync",
+            headers=auth_headers,
+            json={"enabled": False, "interval_seconds": 300},
+        )
+        assert r_put.status_code == 200
+        d_put = r_put.json()
+        assert d_put["enabled"] is False
+        assert d_put["interval_seconds"] == 300
+        assert d_put["source"] == "db"
+        assert d_put["env_default_interval_seconds"] == 180
+        assert isinstance(d_put["updated_at"], str) and d_put["updated_at"]
+        assert len(wakeup_calls) == 1
+
+        ov1 = client.get("/api/overview").json()
+        assert ov1["sync_interval_seconds"] == 300
+        assert ov1["rss_sync_enabled"] is False
+
+        h1 = client.get("/api/health").json()
+        assert h1["sync_interval_seconds"] == 300
+        assert h1["rss_sync_enabled"] is False
+
+        # 直接在库内模拟多进程更新（不清理 api_cache）：/api/overview 仍应立即返回实时配置
+        with get_write_conn(db_path=db_path) as conn:
+            stmt = dialect_insert(conn, app_settings).values(
+                key=admin_store.RSS_SYNC_SETTINGS_KEY,
+                value_json=json.dumps({"enabled": True, "interval_seconds": 600}),
+                updated_at="2026-12-06T01:00:00+00:00",
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value_json": stmt.excluded.value_json, "updated_at": stmt.excluded.updated_at},
+            )
+            conn.execute(stmt)
+        ov_live = client.get("/api/overview").json()
+        assert ov_live["sync_interval_seconds"] == 600
+        assert ov_live["rss_sync_enabled"] is True
+
+        # 8. 恢复默认（DELETE）-> 删除 DB 覆盖，回退 env，唤醒调度器并刷新 /api/overview
+        r_del = client.delete("/api/admin/settings/rss-sync", headers=auth_headers)
+        assert r_del.status_code == 200
+        d_del = r_del.json()
+        assert d_del["enabled"] is True
+        assert d_del["interval_seconds"] == 180
+        assert d_del["source"] == "env"
+        assert d_del["updated_at"] is None
+        assert len(wakeup_calls) == 2
+
+        ov2 = client.get("/api/overview").json()
+        assert ov2["sync_interval_seconds"] == 180
+        assert ov2["rss_sync_enabled"] is True
+
+        # 9. P1-1：DB 脏数据 / 损坏 JSON / 非法 bool 混入 int -> 三态返回 ("error", None)，管理 GET 返回 503，只读探针安全降级
+        for bad_raw in (
+            "{not-valid-json",
+            json.dumps(["not-a-dict"]),
+            json.dumps({"enabled": "yes", "interval_seconds": 60}),
+            json.dumps({"enabled": True, "interval_seconds": True}),
+            json.dumps({"enabled": True, "interval_seconds": 10}),
+            json.dumps({"enabled": True, "interval_seconds": 99999}),
+        ):
+            with get_write_conn(db_path=db_path) as conn:
+                stmt = dialect_insert(conn, app_settings).values(
+                    key=admin_store.RSS_SYNC_SETTINGS_KEY,
+                    value_json=bad_raw,
+                    updated_at="2026-12-06T00:00:00+00:00",
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["key"],
+                    set_={"value_json": stmt.excluded.value_json},
+                )
+                conn.execute(stmt)
+            st_bad, cfg_bad = admin_store.read_rss_sync_settings_state(db_path=db_path)
+            assert st_bad == "error"
+            assert cfg_bad is None
+            assert client.get("/api/admin/settings/rss-sync", headers=auth_headers).status_code == 503
+            fallback = admin_store.get_rss_sync_settings(db_path=db_path)
+            assert fallback["enabled"] is True
+            assert fallback["interval_seconds"] == 180
+            assert fallback["source"] == "env"
+            assert fallback["updated_at"] is None
+            # /api/overview 仍安全降级不崩溃
+            assert client.get("/api/overview").status_code == 200
+
+        # 10. P1-1：DB 连接异常 -> 三态返回 ("error", None)，管理 GET 返回 503
+        monkeypatch.setattr(
+            admin_store,
+            "get_engine",
+            lambda **_kwargs: (_ for _ in ()).throw(OperationalError("SELECT 1", {}, Exception("db down"))),
+        )
+        st_err, cfg_err = admin_store.read_rss_sync_settings_state(db_path=db_path)
+        assert st_err == "error"
+        assert cfg_err is None
+        assert client.get("/api/admin/settings/rss-sync", headers=auth_headers).status_code == 503
+        err_fallback = admin_store.get_rss_sync_settings(db_path=db_path)
+        assert err_fallback["enabled"] is True
+        assert err_fallback["interval_seconds"] == 180
+        assert err_fallback["source"] == "env"
+
+
+def test_rss_sync_settings_sqlite_url_with_query_params(tmp_path, monkeypatch):
+    """P1-2: DATABASE_URL 携带 ?timeout=5 等查询参数时，SQLite 路径判定与读写必须一致。"""
+    db_file = tmp_path / "param_test.db"
+    monkeypatch.delenv("RADAR_DB_PATH", raising=False)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}?timeout=5")
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db()
+
+    try:
+        with TestClient(app) as client:
+            r_put = client.put(
+                "/api/admin/settings/rss-sync",
+                json={"enabled": False, "interval_seconds": 300},
+            )
+            assert r_put.status_code == 200
+            d_put = r_put.json()
+            assert d_put["enabled"] is False
+            assert d_put["interval_seconds"] == 300
+            assert d_put["source"] == "db"
+
+            r_get = client.get("/api/admin/settings/rss-sync")
+            assert r_get.status_code == 200
+            d_get = r_get.json()
+            assert d_get["enabled"] is False
+            assert d_get["interval_seconds"] == 300
+            assert d_get["source"] == "db"
+
+            state, cfg = admin_store.read_rss_sync_settings_state()
+            assert state == "ok"
+            assert cfg is not None
+            assert cfg["enabled"] is False
+            assert cfg["interval_seconds"] == 300
+            assert cfg["source"] == "db"
+    finally:
+        dispose_all_engines()
+
+
+def test_rss_sync_put_route_wakes_running_web_scheduler_in_lifespan(tmp_path, monkeypatch):
+    """集成测试：真实同步路由 PUT /api/admin/settings/rss-sync 立即唤醒运行中的 Web 内置调度器。"""
+    import threading
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="live_wakeup.db", public_mode="0", admin_token="")
+    # 先在库里写入暂停态，开启内置调度器进入暂停等待
+    admin_store.save_rss_sync_settings({"enabled": False, "interval_seconds": 3600}, db_path=db_path)
+    monkeypatch.setenv("ENABLE_SCHEDULER", "1")
+    monkeypatch.setattr(main_mod, "_SCHEDULER_CONFIG_POLL_SECONDS", 60.0)
+
+    synced = threading.Event()
+    sync_calls: list[int] = []
+
+    def fake_sync_once():
+        sync_calls.append(1)
+        synced.set()
+        return {"status": "ok", "fetched": 0, "added": 0}
+
+    monkeypatch.setattr(main_mod, "sync_rss_once", fake_sync_once)
+
+    with TestClient(app) as client:
+        # 暂停态下调度器不应执行采集
+        assert synced.wait(timeout=0.15) is False
+        assert len(sync_calls) == 0
+
+        # 调用真实 PUT 路由启用采集 -> 通过 call_soon_threadsafe 立即唤醒（远小于 60s 轮询周期）
+        resp = client.put(
+            "/api/admin/settings/rss-sync",
+            json={"enabled": True, "interval_seconds": 3600},
+        )
+        assert resp.status_code == 200
+        assert synced.wait(timeout=2.0) is True
+        assert len(sync_calls) == 1
+
+
+def test_rss_sync_missing_table_and_missing_file_return_503_and_preserve_pause(tmp_path, monkeypatch):
+    """P1-1 收尾：app_settings 缺表或 SQLite 文件不可达归为 error（GET 503），且 Web/Worker 均绝不解除已生效暂停。"""
+    import asyncio
+    from sqlalchemy import text
+    from app import digest as digest_mod, worker as worker_mod
+
+    db_path = _setup_env(tmp_path, monkeypatch, db_name="missing_tbl.db", public_mode="0", admin_token="")
+
+    # 1. 不存在的 SQLite 文件路径 -> 归为 error，且绝不自动建空文件
+    absent_db = tmp_path / "absent_subdir" / "not_created.db"
+    st_absent, cfg_absent = admin_store.read_rss_sync_settings_state(db_path=absent_db)
+    assert st_absent == "error"
+    assert cfg_absent is None
+    assert not absent_db.exists()
+
+    # 2. 正常保存暂停（enabled=False, 300s），再在应用运行中重命名 app_settings 模拟缺表
+    saved = admin_store.save_rss_sync_settings({"enabled": False, "interval_seconds": 300}, db_path=db_path)
+    assert saved["enabled"] is False
+    assert saved["interval_seconds"] == 300
+
+    with TestClient(app) as client:
+        with get_conn(db_path) as conn:
+            conn.execute(text("ALTER TABLE app_settings RENAME TO app_settings_bak"))
+            conn.commit()
+
+        try:
+            st_missing, cfg_missing = admin_store.read_rss_sync_settings_state(db_path=db_path)
+            assert st_missing == "error"
+            assert cfg_missing is None
+
+            assert client.get("/api/admin/settings/rss-sync").status_code == 503
+
+            # 验证 Web 调度器：先读到暂停 -> 期间缺表 -> 仍保持暂停 0 次采集
+            web_sync_calls: list[int] = []
+            web_phase = {"step": 0}
+            orig_read = admin_store.read_rss_sync_settings_state
+
+            def web_read_state():
+                web_phase["step"] += 1
+                if web_phase["step"] == 1:
+                    return (
+                        "ok",
+                        {
+                            "enabled": False,
+                            "interval_seconds": 300,
+                            "source": "db",
+                            "env_default_interval_seconds": 120,
+                            "scheduler_enabled": True,
+                            "updated_at": None,
+                        },
+                    )
+                # 后续直接走真实缺表数据库查询 -> 返回 ("error", None)
+                return orig_read(db_path=db_path)
+
+            monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", web_read_state)
+            monkeypatch.setattr(main_mod, "sync_rss_once", lambda: (web_sync_calls.append(1) or {"status": "ok"}))
+
+            async def _run_web():
+                stop_ev = asyncio.Event()
+                wake_ev = asyncio.Event()
+                t = asyncio.create_task(main_mod._rss_scheduler_loop(stop_ev, wake_ev, poll_interval=0.03))
+                try:
+                    await asyncio.sleep(0.14)
+                finally:
+                    stop_ev.set()
+                    wake_ev.set()
+                    await asyncio.wait_for(t, timeout=2.0)
+
+            asyncio.run(_run_web())
+            assert web_phase["step"] >= 3
+            assert web_sync_calls == []
+
+            # 验证 Worker：先读到暂停 -> 期间真实缺表查询返回 error -> 仍保持暂停 0 次采集
+            worker_sync_calls: list[int] = []
+            worker_step = {"read": 0, "ticks": 0}
+
+            def worker_read_state():
+                worker_step["read"] += 1
+                if worker_step["read"] == 1:
+                    return (
+                        "ok",
+                        {
+                            "enabled": False,
+                            "interval_seconds": 300,
+                            "source": "db",
+                            "env_default_interval_seconds": 120,
+                            "scheduler_enabled": False,
+                            "updated_at": None,
+                        },
+                    )
+                return orig_read(db_path=db_path)
+
+            def fast_sleep(_s):
+                worker_step["ticks"] += 1
+                if worker_step["ticks"] >= 12:
+                    worker_mod._STOP = True
+
+            monkeypatch.setattr(worker_mod, "_STOP", False)
+            monkeypatch.setattr(worker_mod, "read_rss_sync_settings_state", worker_read_state)
+            monkeypatch.setattr(worker_mod, "run_sync_iteration", lambda: (worker_sync_calls.append(1) or True, {"status": "ok"}))
+            monkeypatch.setattr(worker_mod, "_safe_write_heartbeat", lambda _p: None)
+            monkeypatch.setattr(digest_mod, "maybe_run_scheduled_digests", lambda: {"skipped": True})
+            monkeypatch.setattr(worker_mod.time, "sleep", fast_sleep)
+            try:
+                worker_mod.run_worker_loop(tmp_path / "hb_missing_tbl.heartbeat")
+            finally:
+                worker_mod._STOP = False
+
+            assert worker_step["read"] >= 3
+            assert worker_sync_calls == []
+        finally:
+            # 恢复 app_settings 表
+            with get_conn(db_path) as conn:
+                conn.execute(text("ALTER TABLE app_settings_bak RENAME TO app_settings"))
+                conn.commit()
+
+        # 恢复表后 GET 恢复 200 且保留暂停配置
+        monkeypatch.setattr(main_mod, "read_rss_sync_settings_state", admin_store.read_rss_sync_settings_state)
+        r_ok = client.get("/api/admin/settings/rss-sync")
+        assert r_ok.status_code == 200
+        d_ok = r_ok.json()
+        assert d_ok["enabled"] is False
+        assert d_ok["interval_seconds"] == 300
+        assert d_ok["source"] == "db"
+
+
+def test_rss_sync_settings_sqlite_literal_file_prefix_and_uri_mode(tmp_path, monkeypatch):
+    """P1-2 收尾：同时覆盖非 URI 的 file: 字面文件名与 uri=true 的 SQLite URI 模式读写一致性。"""
+    monkeypatch.delenv("RADAR_DB_PATH", raising=False)
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    monkeypatch.setenv("PUBLIC_MODE", "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.setenv("API_CACHE_TTL_SECONDS", "0")
+
+    # 场景 1：非 URI 模式字面文件名 file:radar.db（绝不错误剥离 file: 前缀）
+    literal_file = tmp_path / "file:radar.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{literal_file}")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db()
+    try:
+        assert literal_file.exists()
+        with TestClient(app) as client:
+            r_put = client.put(
+                "/api/admin/settings/rss-sync",
+                json={"enabled": False, "interval_seconds": 300},
+            )
+            assert r_put.status_code == 200
+            r_get = client.get("/api/admin/settings/rss-sync")
+            assert r_get.status_code == 200
+            assert r_get.json()["enabled"] is False
+            assert r_get.json()["interval_seconds"] == 300
+            assert r_get.json()["source"] == "db"
+            st1, cfg1 = admin_store.read_rss_sync_settings_state()
+            assert st1 == "ok" and cfg1 is not None
+            assert cfg1["enabled"] is False and cfg1["interval_seconds"] == 300
+    finally:
+        dispose_all_engines()
+
+    # 场景 2：URI 模式 sqlite:///file:<tmp_path>/uri_test.db?uri=true（跳过手工存在性预判，走真实查询）
+    uri_file = tmp_path / "uri_test.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///file:{uri_file}?uri=true")
+    dispose_all_engines()
+    api_cache.clear()
+    init_db()
+    try:
+        assert uri_file.exists()
+        with TestClient(app) as client:
+            r_put2 = client.put(
+                "/api/admin/settings/rss-sync",
+                json={"enabled": False, "interval_seconds": 420},
+            )
+            assert r_put2.status_code == 200
+            r_get2 = client.get("/api/admin/settings/rss-sync")
+            assert r_get2.status_code == 200
+            assert r_get2.json()["enabled"] is False
+            assert r_get2.json()["interval_seconds"] == 420
+            assert r_get2.json()["source"] == "db"
+            st2, cfg2 = admin_store.read_rss_sync_settings_state()
+            assert st2 == "ok" and cfg2 is not None
+            assert cfg2["enabled"] is False and cfg2["interval_seconds"] == 420
+    finally:
+        dispose_all_engines()
+
+
+
+
+
 
 
 

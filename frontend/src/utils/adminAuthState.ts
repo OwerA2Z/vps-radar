@@ -236,3 +236,71 @@ export function resolveChangePassword422Fallback(params: {
     message: errorMessage || "修改管理员密码失败",
   };
 }
+
+export type RssSyncOpKind = "loading" | "saving" | "resetting";
+
+export interface RssSyncOpState {
+  activeOp: RssSyncOpKind | null;
+  activeSeq: number;
+  activeEpoch: number;
+}
+
+export function createIdleRssSyncOpState(): RssSyncOpState {
+  return {
+    activeOp: null,
+    activeSeq: 0,
+    activeEpoch: 0,
+  };
+}
+
+export function beginRssSyncOp(
+  op: RssSyncOpKind,
+  seq: number,
+  epoch: number
+): RssSyncOpState {
+  return {
+    activeOp: op,
+    activeSeq: seq,
+    activeEpoch: epoch,
+  };
+}
+
+export function isRssSyncOpCurrent(
+  coord: AuthCoordinatorState,
+  latestSeq: number,
+  reqSeq: number,
+  reqEpoch: number
+): boolean {
+  return (
+    coord.mounted &&
+    coord.authEpoch === reqEpoch &&
+    globalAuthGeneration === reqEpoch &&
+    latestSeq === reqSeq
+  );
+}
+
+export function finishRssSyncOp(
+  state: RssSyncOpState,
+  reqSeq: number,
+  reqEpoch: number
+): RssSyncOpState {
+  if (state.activeSeq === reqSeq && state.activeEpoch === reqEpoch) {
+    return createIdleRssSyncOpState();
+  }
+  return state;
+}
+
+/**
+ * 结合当前认证代次返回仍生效的 RSS 操作态：
+ * 一旦发生登出/重新登录推进 authEpoch，旧代次遗留的 saving/resetting/loading 自动失效（返回 null），
+ * 绝不跨会话锁死新会话的表单。
+ */
+export function getEffectiveRssSyncOp(
+  state: RssSyncOpState,
+  currentAuthEpoch: number
+): RssSyncOpKind | null {
+  if (state.activeOp === null || state.activeEpoch !== currentAuthEpoch) {
+    return null;
+  }
+  return state.activeOp;
+}

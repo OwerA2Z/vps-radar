@@ -191,12 +191,18 @@ def get_rss_url() -> str:
     return os.getenv("NODESEEK_RSS_URL", "https://rss.nodeseek.com/").strip()
 
 
+RSS_SYNC_DEFAULT_INTERVAL_SECONDS = 120
+RSS_SYNC_MIN_INTERVAL_SECONDS = 30
+RSS_SYNC_MAX_INTERVAL_SECONDS = 86400
+
+
 def get_sync_interval_seconds() -> int:
-    raw = os.getenv("SYNC_INTERVAL_SECONDS", "120").strip()
+    raw = os.getenv("SYNC_INTERVAL_SECONDS", str(RSS_SYNC_DEFAULT_INTERVAL_SECONDS)).strip()
     try:
-        return max(30, int(raw))
+        val = int(raw)
     except ValueError:
-        return 120
+        return RSS_SYNC_DEFAULT_INTERVAL_SECONDS
+    return max(RSS_SYNC_MIN_INTERVAL_SECONDS, min(RSS_SYNC_MAX_INTERVAL_SECONDS, val))
 
 
 def is_scheduler_enabled() -> bool:

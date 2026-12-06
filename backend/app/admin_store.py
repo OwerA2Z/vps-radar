@@ -16,12 +16,12 @@ import secrets
 import socket
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import delete, func, literal, select, update
-from sqlalchemy.engine import Connection, URL
+from sqlalchemy.engine import Connection, URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.cache import api_cache
@@ -41,6 +41,8 @@ from app.config import (
     get_fx_rates,
     get_llm_config,
     get_notify_allow_private_urls,
+    get_sync_interval_seconds,
+    is_scheduler_enabled,
 )
 from app.db import (
     ADVISORY_LOCK_ADMIN,
@@ -62,6 +64,9 @@ FX_SETTINGS_KEY = "fx_rates"
 NON_VPS_KEYWORDS_KEY = "non_vps_keywords"
 DIGEST_SETTINGS_KEY = "digest_settings"
 DIGEST_REVISION_KEY = "digest_revision"
+RSS_SYNC_SETTINGS_KEY = "rss_sync_settings"
+RSS_SYNC_MIN_INTERVAL_SECONDS = 30
+RSS_SYNC_MAX_INTERVAL_SECONDS = 86400
 _NOTIFY_SECRET_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("telegram", "bot_token", "clear_bot_token"),
     ("bark", "device_key", "clear_device_key"),
@@ -244,17 +249,28 @@ def _load_default_vendors_raw() -> dict[str, Any]:
 
 
 def _db_target_key_and_missing(db_path: Path | None = None) -> tuple[str, bool]:
-    """返回数据库目标缓存键，以及若为本地 SQLite 文件且尚未创建则返回 missing=True。"""
+    """返回数据库目标缓存键，以及若为普通本地 SQLite 文件且尚未创建则返回 missing=True。"""
     target: URL | str = get_database_url_obj(db_path)
-    cache_key = target.render_as_string(hide_password=False) if isinstance(target, URL) else str(target)
-    is_sqlite = (
-        target.drivername.startswith("sqlite")
-        if isinstance(target, URL)
-        else cache_key.startswith("sqlite:///")
-    )
-    if is_sqlite and cache_key.startswith("sqlite:///"):
-        file_str = cache_key[len("sqlite:///") :]
-        if file_str != ":memory:" and not Path(file_str).exists():
+    if isinstance(target, URL):
+        parsed = target
+        cache_key = target.render_as_string(hide_password=False)
+    else:
+        cache_key = str(target)
+        try:
+            parsed = make_url(cache_key)
+        except Exception:
+            # URL 解析失败时绝不误判为 missing=True，交由后续 get_engine 走错误边界处理
+            return cache_key, False
+    if parsed.drivername.startswith("sqlite"):
+        uri_param = parsed.query.get("uri", "")
+        if isinstance(uri_param, (list, tuple)):
+            uri_param = uri_param[-1] if uri_param else ""
+        is_uri = str(uri_param).strip().lower() in {"1", "true", "yes"}
+        if is_uri:
+            # SQLite URI 模式（uri=true）不做手工路径预判，交由真实连接与查询判定
+            return cache_key, False
+        db_name = parsed.database or ""
+        if db_name and db_name != ":memory:" and not Path(db_name).exists():
             return cache_key, True
     return cache_key, False
 
@@ -4438,3 +4454,221 @@ def save_digest_settings(payload: dict[str, Any], db_path: Path | None = None) -
             "write_committed": True,
         }
     return {**detail, "write_committed": True}
+
+
+# ==================== RSS 定时采集频次与启停配置 ====================
+
+
+def _has_env_rss_sync_override() -> bool:
+    return bool(os.getenv("SYNC_INTERVAL_SECONDS", "").strip())
+
+
+def _parse_rss_sync_settings_json(raw_json: str | None) -> tuple[str, dict[str, Any] | None]:
+    """三态解析 app_settings['rss_sync_settings']，返回 ('ok'|'not_found'|'error', cfg|None)。"""
+    if raw_json is None:
+        return "not_found", None
+    try:
+        parsed = json.loads(str(raw_json))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        logger.warning("解析 app_settings[%s] JSON 失败，安全回退默认采集配置", RSS_SYNC_SETTINGS_KEY)
+        return "error", None
+    if not isinstance(parsed, dict):
+        logger.warning("app_settings[%s] 内容非 JSON 对象，安全回退默认采集配置", RSS_SYNC_SETTINGS_KEY)
+        return "error", None
+
+    enabled = parsed.get("enabled")
+    if not isinstance(enabled, bool):
+        logger.warning("app_settings[%s] enabled 非严格布尔值，安全回退默认采集配置", RSS_SYNC_SETTINGS_KEY)
+        return "error", None
+
+    interval_seconds = parsed.get("interval_seconds")
+    if (
+        isinstance(interval_seconds, bool)
+        or not isinstance(interval_seconds, int)
+        or interval_seconds < RSS_SYNC_MIN_INTERVAL_SECONDS
+        or interval_seconds > RSS_SYNC_MAX_INTERVAL_SECONDS
+    ):
+        logger.warning(
+            "app_settings[%s] interval_seconds 非法或超出范围 [%d, %d]，安全回退默认采集配置",
+            RSS_SYNC_SETTINGS_KEY,
+            RSS_SYNC_MIN_INTERVAL_SECONDS,
+            RSS_SYNC_MAX_INTERVAL_SECONDS,
+        )
+        return "error", None
+
+    return "ok", {"enabled": enabled, "interval_seconds": interval_seconds}
+
+
+def _read_db_rss_sync_setting(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None, str | None]:
+    resolved = resolve_db_path(db_path)
+    try:
+        _, missing = _db_target_key_and_missing(resolved)
+        if missing:
+            logger.warning(
+                "读取 app_settings[%s] 目标 SQLite 文件不可达，返回 error 状态以保护已生效配置",
+                RSS_SYNC_SETTINGS_KEY,
+            )
+            return "error", None, None
+        engine = get_engine(db_path=resolved)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings.c.value_json, app_settings.c.updated_at).where(
+                    app_settings.c.key == RSS_SYNC_SETTINGS_KEY
+                )
+            ).mappings().first()
+        if not row:
+            return "not_found", None, None
+        status, parsed = _parse_rss_sync_settings_json(row["value_json"])
+        if status != "ok" or parsed is None:
+            return "error", None, None
+        updated_at = str(row["updated_at"]) if row["updated_at"] is not None else None
+        return "ok", parsed, updated_at
+    except SQLAlchemyError as exc:
+        logger.warning(
+            "读取 app_settings[%s] 发生数据库异常（含缺表/连接失败）: %s",
+            RSS_SYNC_SETTINGS_KEY,
+            type(exc).__name__,
+        )
+        return "error", None, None
+    except Exception as exc:
+        logger.warning(
+            "读取 app_settings[%s] 发生未知异常: %s",
+            RSS_SYNC_SETTINGS_KEY,
+            type(exc).__name__,
+        )
+        return "error", None, None
+
+
+def validate_rss_sync_settings_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise AdminValidationError("RSS 采集配置请求体必须是 JSON 对象")
+
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise AdminValidationError("enabled 必须是布尔值")
+
+    interval_seconds = payload.get("interval_seconds")
+    if isinstance(interval_seconds, bool) or not isinstance(interval_seconds, int):
+        raise AdminValidationError("interval_seconds 必须是整数")
+    if (
+        interval_seconds < RSS_SYNC_MIN_INTERVAL_SECONDS
+        or interval_seconds > RSS_SYNC_MAX_INTERVAL_SECONDS
+    ):
+        raise AdminValidationError(
+            f"interval_seconds 必须在 {RSS_SYNC_MIN_INTERVAL_SECONDS}~{RSS_SYNC_MAX_INTERVAL_SECONDS} 秒之间"
+        )
+
+    return {
+        "enabled": enabled,
+        "interval_seconds": interval_seconds,
+    }
+
+
+def _build_default_rss_sync_settings() -> dict[str, Any]:
+    env_default = get_sync_interval_seconds()
+    return {
+        "enabled": True,
+        "interval_seconds": env_default,
+        "source": "env" if _has_env_rss_sync_override() else "default",
+        "env_default_interval_seconds": env_default,
+        "scheduler_enabled": is_scheduler_enabled(),
+        "updated_at": None,
+    }
+
+
+def read_rss_sync_settings_state(
+    db_path: Path | None = None,
+) -> tuple[Literal["ok", "not_found", "error"], dict[str, Any] | None]:
+    """
+    三态读取 RSS 定时采集配置：
+    - ('ok', cfg): DB 中存在合法配置（source='db'）；
+    - ('not_found', cfg): DB 中无覆盖记录，返回环境变量/默认兜底配置（source='env'|'default'）；
+    - ('error', None): DB 读取失败、连接目标异常或 JSON/字段损坏（调用方不得覆盖已生效的暂停态）。
+    """
+    status, db_cfg, updated_at = _read_db_rss_sync_setting(db_path=db_path)
+    if status == "error":
+        return "error", None
+    if status == "ok" and db_cfg is not None:
+        return (
+            "ok",
+            {
+                "enabled": bool(db_cfg["enabled"]),
+                "interval_seconds": int(db_cfg["interval_seconds"]),
+                "source": "db",
+                "env_default_interval_seconds": get_sync_interval_seconds(),
+                "scheduler_enabled": is_scheduler_enabled(),
+                "updated_at": updated_at,
+            },
+        )
+    return "not_found", _build_default_rss_sync_settings()
+
+
+def get_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
+    """安全降级读取 RSS 定时采集配置（供只读展示/探针使用，异常时回退环境变量/默认配置）。"""
+    _state, cfg = read_rss_sync_settings_state(db_path=db_path)
+    if cfg is not None:
+        return cfg
+    return _build_default_rss_sync_settings()
+
+
+def save_rss_sync_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+    validated = validate_rss_sync_settings_payload(payload)
+    resolved = resolve_db_path(db_path)
+
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            row = conn.execute(
+                select(app_settings.c.updated_at).where(app_settings.c.key == RSS_SYNC_SETTINGS_KEY)
+            ).first()
+            prev_updated_at = str(row[0]) if row and row[0] is not None else None
+            now_iso = _next_monotonic_iso(prev_updated_at)
+
+            stmt = dialect_insert(conn, app_settings).values(
+                key=RSS_SYNC_SETTINGS_KEY,
+                value_json=json.dumps(validated, ensure_ascii=False),
+                updated_at=now_iso,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            conn.execute(stmt)
+    except AdminValidationError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.warning("保存 RSS 采集配置写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("保存 RSS 采集配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("保存 RSS 采集配置发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("保存 RSS 采集配置失败，请检查数据库连接后重试") from None
+
+    api_cache.clear()
+    return {
+        "enabled": bool(validated["enabled"]),
+        "interval_seconds": int(validated["interval_seconds"]),
+        "source": "db",
+        "env_default_interval_seconds": get_sync_interval_seconds(),
+        "scheduler_enabled": is_scheduler_enabled(),
+        "updated_at": now_iso,
+    }
+
+
+def reset_rss_sync_settings(db_path: Path | None = None) -> dict[str, Any]:
+    resolved = resolve_db_path(db_path)
+    try:
+        with get_write_conn(db_path=resolved, lock_id=ADVISORY_LOCK_ADMIN) as conn:
+            conn.execute(delete(app_settings).where(app_settings.c.key == RSS_SYNC_SETTINGS_KEY))
+    except SQLAlchemyError as exc:
+        logger.warning("重置 RSS 采集配置写入数据库失败: %s", type(exc).__name__)
+        raise AdminStorageError("重置 RSS 采集配置失败，请检查数据库连接后重试") from None
+    except Exception as exc:
+        logger.warning("重置 RSS 采集配置发生存储异常: %s", type(exc).__name__)
+        raise AdminStorageError("重置 RSS 采集配置失败，请检查数据库连接后重试") from None
+
+    api_cache.clear()
+    return _build_default_rss_sync_settings()

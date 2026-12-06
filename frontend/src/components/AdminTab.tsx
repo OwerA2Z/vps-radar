@@ -54,6 +54,7 @@ import type {
   OverviewResponse,
   ParserIssueScope,
   ReparseResponse,
+  RssSyncSettingsResponse,
 } from "../types";
 import {
   advanceAuthEpoch,
@@ -61,13 +62,19 @@ import {
   type AuthCoordinatorState,
   beginAuthAction,
   beginAuthProbe,
+  beginRssSyncOp,
   canApplyAuthProbeResult,
   canClearAuthLoading,
   createAuthCoordinatorState,
+  createIdleRssSyncOpState,
   finishAuthAction,
+  finishRssSyncOp,
+  getEffectiveRssSyncOp,
   isAuthActionStillCurrent,
+  isRssSyncOpCurrent,
   markAuthCoordinatorMounted,
   resolveChangePassword422Fallback,
+  type RssSyncOpState,
   shouldApply403RefreshResult,
   shouldApplyBackgroundAuthError,
   shouldRetryCheckAuthAfterClearingToken,
@@ -182,6 +189,32 @@ function emptyVendorDraft(): EditableVendor {
   };
 }
 
+const RSS_SYNC_INTERVAL_PRESETS = [
+  { label: "1 分钟 (60s)", seconds: 60 },
+  { label: "2 分钟 (120s)", seconds: 120 },
+  { label: "5 分钟 (300s)", seconds: 300 },
+  { label: "10 分钟 (600s)", seconds: 600 },
+  { label: "30 分钟 (1800s)", seconds: 1800 },
+  { label: "1 小时 (3600s)", seconds: 3600 },
+] as const;
+
+function formatRssSyncIntervalHint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "请输入 30 ~ 86400 之间的整数秒";
+  const num = Number(trimmed);
+  if (!Number.isInteger(num)) return "请输入整数秒（30 ~ 86400）";
+  if (num < 30 || num > 86400) return "合法范围为 30 ~ 86400 秒（30 秒 ~ 24 小时）";
+  if (num < 60) return `约 ${num} 秒`;
+  if (num < 3600) {
+    const mins = Math.floor(num / 60);
+    const secs = num % 60;
+    return secs === 0 ? `约 ${mins} 分钟` : `约 ${mins} 分 ${secs} 秒`;
+  }
+  const hours = Math.floor(num / 3600);
+  const remainMins = Math.floor((num % 3600) / 60);
+  return remainMins === 0 ? `约 ${hours} 小时` : `约 ${hours} 小时 ${remainMins} 分钟`;
+}
+
 export function AdminTab({
   publicMode,
   overview,
@@ -282,6 +315,19 @@ export function AdminTab({
   const [lastReparse, setLastReparse] = useState<ReparseResponse | null>(null);
   const [reparseFinishSeq, setReparseFinishSeq] = useState(0);
   const [demoBusy, setDemoBusy] = useState(false);
+
+  // RSS 定时自动采集配置状态（单归属操作态绑定 reqSeq + authEpoch，避免跨登出/重登锁死表单）
+  const [rssSyncSettings, setRssSyncSettings] = useState<RssSyncSettingsResponse | null>(null);
+  const [rssSyncLoaded, setRssSyncLoaded] = useState(false);
+  const [rssSyncLoadError, setRssSyncLoadError] = useState<string | null>(null);
+  const [rssSyncEnabled, setRssSyncEnabled] = useState(true);
+  const [rssSyncInterval, setRssSyncInterval] = useState("120");
+  const [rssSyncOp, setRssSyncOp] = useState<RssSyncOpState>(() => createIdleRssSyncOpState());
+  const rssSyncReqSeqRef = useRef(0);
+  const rssSyncEffectiveOp = getEffectiveRssSyncOp(rssSyncOp, authEpoch);
+  const rssSyncLoading = rssSyncEffectiveOp === "loading";
+  const rssSyncSaving = rssSyncEffectiveOp === "saving";
+  const rssSyncResetting = rssSyncEffectiveOp === "resetting";
 
   const reparsePendingOpIdRef = useRef<string | null>(reparsePendingOpId);
   reparsePendingOpIdRef.current = reparsePendingOpId;
@@ -444,10 +490,54 @@ export function AdminTab({
     [applyAiSettings, handleBackgroundAuthError]
   );
 
+  const applyRssSyncSettings = useCallback((cfg: RssSyncSettingsResponse) => {
+    setRssSyncSettings(cfg);
+    setRssSyncEnabled(Boolean(cfg.enabled));
+    setRssSyncInterval(String(cfg.interval_seconds));
+  }, []);
+
+  const isRssSyncReqStillCurrent = useCallback((reqSeq: number, reqEpoch: number): boolean => {
+    return isRssSyncOpCurrent(authCoordRef.current!, rssSyncReqSeqRef.current, reqSeq, reqEpoch);
+  }, []);
+
+  const loadRssSyncSettings = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqEpoch = authCoordRef.current!.authEpoch;
+      const reqSeq = ++rssSyncReqSeqRef.current;
+      setRssSyncOp(beginRssSyncOp("loading", reqSeq, reqEpoch));
+      setRssSyncLoadError(null);
+      try {
+        const cfg = await api.getAdminRssSyncSettings(signal);
+        if (signal?.aborted || !isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+          return;
+        }
+        applyRssSyncSettings(cfg);
+        setRssSyncLoaded(true);
+        setRssSyncLoadError(null);
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted || !isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : "加载定时采集设置失败";
+        setRssSyncLoaded(false);
+        setRssSyncLoadError(
+          `加载定时采集设置失败：${msg}。为防止使用默认值误覆盖服务端配置，已锁定修改，请点击「重试加载」。`
+        );
+        handleBackgroundAuthError(err, "加载定时采集设置失败", reqEpoch);
+      } finally {
+        if (!signal?.aborted && authCoordRef.current!.mounted) {
+          setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+        }
+      }
+    },
+    [applyRssSyncSettings, handleBackgroundAuthError, isRssSyncReqStillCurrent]
+  );
+
   const loadAdminData = useCallback(async (signal?: AbortSignal) => {
     const reqEpoch = authCoordRef.current!.authEpoch;
     void loadAiUsage(signal);
     const aiPromise = loadAiSettings(signal);
+    const rssSyncPromise = loadRssSyncSettings(signal);
     try {
       const [vendorsRes, opsRes] = await Promise.all([
         api.getAdminVendors(signal),
@@ -479,8 +569,14 @@ export function AdminTab({
       if (isAbortError(err)) return;
       handleBackgroundAuthError(err, "加载管理后台数据失败", reqEpoch);
     }
-    await aiPromise;
-  }, [handleBackgroundAuthError, loadAiSettings, loadAiUsage, onSyncOpStateObserved]);
+    await Promise.all([aiPromise, rssSyncPromise]);
+  }, [
+    handleBackgroundAuthError,
+    loadAiSettings,
+    loadAiUsage,
+    loadRssSyncSettings,
+    onSyncOpStateObserved,
+  ]);
 
   const checkAuth = useCallback(async (signal?: AbortSignal) => {
     const coord = authCoordRef.current!;
@@ -676,6 +772,10 @@ export function AdminTab({
       }
       setAuthStatus(status);
       setAiTestResult(null);
+      rssSyncReqSeqRef.current += 1;
+      setRssSyncOp(createIdleRssSyncOpState());
+      setRssSyncLoaded(false);
+      setRssSyncLoadError(null);
       setPasswordInput("");
       setTokenInput("");
       setCurrentPassword("");
@@ -1277,6 +1377,74 @@ export function AdminTab({
   const handleSyncRss = () => {
     const reqEpoch = authCoordRef.current!.authEpoch;
     void onSyncRss((err, fallback) => handleBackgroundAuthError(err, fallback, reqEpoch));
+  };
+
+  const handleSaveRssSyncSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting) return;
+    const trimmed = rssSyncInterval.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isInteger(parsed) || parsed < 30 || parsed > 86400) {
+      onNotify("采集间隔必须是 30 ~ 86400 之间的整数秒", true);
+      return;
+    }
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    const reqSeq = ++rssSyncReqSeqRef.current;
+    setRssSyncOp(beginRssSyncOp("saving", reqSeq, reqEpoch));
+    try {
+      const saved = await api.updateAdminRssSyncSettings({
+        enabled: rssSyncEnabled,
+        interval_seconds: parsed,
+      });
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      applyRssSyncSettings(saved);
+      setRssSyncLoaded(true);
+      setRssSyncLoadError(null);
+      onDataChanged();
+      if (saved.enabled) {
+        onNotify(`已保存：每 ${saved.interval_seconds} 秒自动采集，调度器将热生效`);
+      } else {
+        onNotify("已暂停定时自动采集");
+      }
+    } catch (err) {
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      handleBackgroundAuthError(err, "保存定时采集设置失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted) {
+        setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+      }
+    }
+  };
+
+  const handleResetRssSyncSettings = async () => {
+    if (!rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting) return;
+    const reqEpoch = authCoordRef.current!.authEpoch;
+    const reqSeq = ++rssSyncReqSeqRef.current;
+    setRssSyncOp(beginRssSyncOp("resetting", reqSeq, reqEpoch));
+    try {
+      const reset = await api.resetAdminRssSyncSettings();
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      applyRssSyncSettings(reset);
+      setRssSyncLoaded(true);
+      setRssSyncLoadError(null);
+      onDataChanged();
+      onNotify(`已恢复默认：每 ${reset.interval_seconds} 秒自动采集，调度器将热生效`);
+    } catch (err) {
+      if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
+        return;
+      }
+      handleBackgroundAuthError(err, "恢复默认采集设置失败", reqEpoch);
+    } finally {
+      if (authCoordRef.current!.mounted) {
+        setRssSyncOp((cur) => finishRssSyncOp(cur, reqSeq, reqEpoch));
+      }
+    }
   };
 
   const handleCheckSyncStatus = () => {
@@ -2353,6 +2521,171 @@ export function AdminTab({
                 </div>
               )}
             </div>
+
+            {/* 定时自动采集设置 */}
+            {(() => {
+              const rssSyncControlsDisabled =
+                !rssSyncLoaded || rssSyncLoading || rssSyncSaving || rssSyncResetting;
+              return (
+                <div className="admin-op-card">
+                  <div className="admin-op-head">
+                    <div>
+                      <div className="admin-op-title">定时自动采集设置</div>
+                      <div className="admin-field-hint">
+                        在线调整后台 RSS 自动采集频次与启停状态，保存后无需重启{" "}
+                        {rssSyncSettings?.scheduler_enabled === false
+                          ? "独立 Worker（约 5 秒内热生效）"
+                          : "Web 内置调度器与独立 Worker（立即热生效）"}
+                        。
+                      </div>
+                    </div>
+                    <div className="rss-sync-badges">
+                      {rssSyncLoading && !rssSyncLoaded ? (
+                        <span className="badge badge-neutral">加载中...</span>
+                      ) : rssSyncLoadError ? (
+                        <span className="badge badge-high">读取失败</span>
+                      ) : rssSyncLoaded && rssSyncSettings ? (
+                        <>
+                          <span
+                            className={`badge ${
+                              rssSyncSettings.enabled ? "badge-low" : "badge-medium"
+                            } mono`}
+                          >
+                            {rssSyncSettings.enabled
+                              ? `定时运行中 · 每 ${rssSyncSettings.interval_seconds} 秒`
+                              : "定时已暂停"}
+                          </span>
+                          <span className="badge badge-info">
+                            {rssSyncSettings.source === "db" ? "数据库热配置" : "环境变量默认"}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="badge badge-neutral">待加载</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {rssSyncLoadError && (
+                    <div className="test-result-box error">
+                      <XCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <div className="test-result-body">
+                        <div className="test-result-msg">{rssSyncLoadError}</div>
+                        <div className="tag-row" style={{ marginTop: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void loadRssSyncSettings()}
+                            disabled={rssSyncLoading}
+                          >
+                            <RefreshCw size={12} className={rssSyncLoading ? "spin" : ""} />
+                            {rssSyncLoading ? "加载中..." : "重试加载"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <form className="admin-form" onSubmit={handleSaveRssSyncSettings}>
+                    <label className="admin-checkbox-line">
+                      <input
+                        type="checkbox"
+                        checked={rssSyncEnabled}
+                        onChange={(e) => setRssSyncEnabled(e.target.checked)}
+                        disabled={rssSyncControlsDisabled}
+                      />
+                      <span>启用定时自动采集</span>
+                    </label>
+
+                    {rssSyncLoaded && !rssSyncEnabled && (
+                      <div className="test-result-box warn">
+                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                        <div className="test-result-body">
+                          <div className="test-result-msg">
+                            暂停后将停止后台自动拉取，但仍可随时手动点击「立即同步 RSS」，且不会影响容器健康检查与定时简报。
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="admin-field">
+                      <label>快捷频次选择</label>
+                      <div className="rss-sync-preset-row">
+                        {RSS_SYNC_INTERVAL_PRESETS.map((preset) => {
+                          const active =
+                            rssSyncLoaded && Number(rssSyncInterval.trim()) === preset.seconds;
+                          return (
+                            <button
+                              key={preset.seconds}
+                              type="button"
+                              className={`btn btn-sm rss-sync-preset-btn ${active ? "active" : ""}`}
+                              onClick={() => setRssSyncInterval(String(preset.seconds))}
+                              disabled={rssSyncControlsDisabled}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="admin-field">
+                      <label htmlFor="rss-sync-interval-input">自定义采集间隔（秒，30 ~ 86400）</label>
+                      <div className="rss-sync-input-row">
+                        <input
+                          id="rss-sync-interval-input"
+                          type="number"
+                          className="text-input mono rss-sync-number-input"
+                          min={30}
+                          max={86400}
+                          step={1}
+                          value={rssSyncInterval}
+                          onChange={(e) => setRssSyncInterval(e.target.value)}
+                          disabled={rssSyncControlsDisabled}
+                        />
+                        <span className="admin-field-hint mono">
+                          {rssSyncLoaded
+                            ? formatRssSyncIntervalHint(rssSyncInterval)
+                            : rssSyncLoading
+                            ? "正在加载服务端采集配置..."
+                            : "加载完成后可编辑"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="admin-actions-row">
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => void handleResetRssSyncSettings()}
+                        disabled={
+                          rssSyncControlsDisabled || rssSyncSettings?.source !== "db"
+                        }
+                      >
+                        <RotateCcw size={13} className={rssSyncResetting ? "spin" : ""} />
+                        {rssSyncResetting
+                          ? "恢复中..."
+                          : `恢复默认（${rssSyncSettings?.env_default_interval_seconds ?? 120} 秒）`}
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={rssSyncControlsDisabled}
+                      >
+                        <Save size={13} />
+                        {rssSyncSaving ? "保存中..." : "保存采集设置"}
+                      </button>
+                    </div>
+                  </form>
+
+                  {rssSyncLoaded && rssSyncSettings?.updated_at && (
+                    <div className="admin-meta-foot mono">
+                      最近配置更新：{formatDateTime(rssSyncSettings.updated_at)} · 运行模式：
+                      {rssSyncSettings.scheduler_enabled ? "内置调度器" : "独立 Worker"}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* 历史帖子重解析 */}
             <div className="admin-op-card">

@@ -52,6 +52,8 @@ export interface OverviewResponse {
   llm_model: string | null;
   public_mode?: boolean;
   db_backend?: string;
+  sync_interval_seconds?: number;
+  rss_sync_enabled?: boolean;
 }
 
 export interface VendorMeta {
@@ -964,4 +966,18 @@ export interface DigestPushResponse {
   failed: number;
   pushed_at?: string | null;
   results: { channel: string; ok: boolean; latency_ms: number; message: string }[];
+}
+
+export interface RssSyncSettingsResponse {
+  enabled: boolean;
+  interval_seconds: number;
+  source: "db" | "env" | "default";
+  env_default_interval_seconds: number;
+  scheduler_enabled: boolean;
+  updated_at: string | null;
+}
+
+export interface RssSyncSettingsUpdatePayload {
+  enabled: boolean;
+  interval_seconds: number;
 }

@@ -4,11 +4,16 @@ import {
   advanceAuthEpoch,
   beginAuthAction,
   beginAuthProbe,
+  beginRssSyncOp,
   canApplyAuthProbeResult,
   canClearAuthLoading,
   createAuthCoordinatorState,
+  createIdleRssSyncOpState,
   finishAuthAction,
+  finishRssSyncOp,
+  getEffectiveRssSyncOp,
   isAuthActionStillCurrent,
+  isRssSyncOpCurrent,
   markAuthCoordinatorMounted,
   resolveChangePassword422Fallback,
   shouldApply403RefreshResult,
@@ -232,5 +237,65 @@ describe("adminAuthState coordinator & concurrency guards", () => {
     const e0 = s.authEpoch;
     expect(advanceAuthEpoch(s)).toBe(e0 + 1);
     expect(advanceAuthEpoch(s)).toBe(e0 + 2);
+  });
+
+  it("does not wedge RSS sync saving/resetting state across logout, re-login, and late PUT/DELETE finally", () => {
+    const coord = createAuthCoordinatorState();
+    let latestSeq = 0;
+    let opState = createIdleRssSyncOpState();
+
+    // 1. 会话 1 发起 PUT 保存（尚未返回）
+    const session1Epoch = coord.authEpoch;
+    const stalePutSeq = ++latestSeq;
+    opState = beginRssSyncOp("saving", stalePutSeq, session1Epoch);
+    expect(getEffectiveRssSyncOp(opState, session1Epoch)).toBe("saving");
+    expect(isRssSyncOpCurrent(coord, latestSeq, stalePutSeq, session1Epoch)).toBe(true);
+
+    // 2. PUT 在途时用户点击退出登录 -> 推进认证代次，旧 saving 立刻失效
+    const logoutTransition = beginAuthAction(coord, "logout");
+    expect(logoutTransition).not.toBeNull();
+    expect(getEffectiveRssSyncOp(opState, coord.authEpoch)).toBeNull();
+    const afterLogoutEpoch = finishAuthAction(coord, "logout");
+    expect(afterLogoutEpoch).not.toBeNull();
+    expect(getEffectiveRssSyncOp(opState, coord.authEpoch)).toBeNull();
+
+    // 3. 用户重新登录并进入新会话 2 -> 发起新 GET 并成功结束
+    const loginTransition = beginAuthAction(coord, "login");
+    expect(loginTransition).not.toBeNull();
+    const session2Epoch = finishAuthAction(coord, "login")!;
+    const freshGetSeq = ++latestSeq;
+    opState = beginRssSyncOp("loading", freshGetSeq, session2Epoch);
+    expect(getEffectiveRssSyncOp(opState, session2Epoch)).toBe("loading");
+    expect(isRssSyncOpCurrent(coord, latestSeq, freshGetSeq, session2Epoch)).toBe(true);
+
+    // 新 GET 成功返回并结束 loading
+    opState = finishRssSyncOp(opState, freshGetSeq, session2Epoch);
+    expect(getEffectiveRssSyncOp(opState, session2Epoch)).toBeNull();
+
+    // 4. 会话 1 迟到的 PUT 返回并执行 finally：绝不覆盖新会话结果，也不锁死新会话表单
+    expect(isRssSyncOpCurrent(coord, latestSeq, stalePutSeq, session1Epoch)).toBe(false);
+    opState = finishRssSyncOp(opState, stalePutSeq, session1Epoch);
+    const effectiveAfterLatePut = getEffectiveRssSyncOp(opState, session2Epoch);
+    expect(effectiveAfterLatePut).toBeNull();
+    expect(effectiveAfterLatePut === "saving").toBe(false);
+    expect(effectiveAfterLatePut === "resetting").toBe(false);
+
+    // 5. 同理验证在途 DELETE 跨登出/重登后同样不会锁死新会话表单
+    const staleResetSeq = ++latestSeq;
+    opState = beginRssSyncOp("resetting", staleResetSeq, session2Epoch);
+    expect(getEffectiveRssSyncOp(opState, session2Epoch)).toBe("resetting");
+
+    const session3Epoch = advanceAuthEpoch(coord);
+    expect(getEffectiveRssSyncOp(opState, session3Epoch)).toBeNull();
+
+    const freshGetSeq3 = ++latestSeq;
+    opState = beginRssSyncOp("loading", freshGetSeq3, session3Epoch);
+    // 旧 DELETE 迟到 finally 绝不提前清掉会话 3 的 loading
+    opState = finishRssSyncOp(opState, staleResetSeq, session2Epoch);
+    expect(getEffectiveRssSyncOp(opState, session3Epoch)).toBe("loading");
+
+    // 会话 3 GET 完成后表单完全可操作
+    opState = finishRssSyncOp(opState, freshGetSeq3, session3Epoch);
+    expect(getEffectiveRssSyncOp(opState, session3Epoch)).toBeNull();
   });
 });
