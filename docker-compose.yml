@@ -68,7 +68,6 @@ services:
       - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-8000}:8000"
     environment:
       <<: *common-env
-      ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-1}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_AUTO_BOOTSTRAP: ${ADMIN_AUTO_BOOTSTRAP:-1}

@@ -34,7 +34,7 @@
 
 ### 3. 安全基线与工程化保障
 - **出站 SSRF 防护与固定反代放行**：公网模式（`PUBLIC_MODE=1`）与默认 Docker Compose 始终强制执行严格 DNS 校验、云元数据硬拒绝与已验 IP 直连（`trust_env=False`，不走跳过 DNS 校验的系统代理，保留原始 `Host` 与 TLS SNI、严格校验证书主机名、流式响应字节上限与硬总截止超时）；本地模式（`PUBLIC_MODE=0`）主动开启系统代理时，普通首跳交由系统代理解析以兼容本地代理工具，而固定内网 RSS 反代与任何重定向跳仍强制走直连校验；RSS 仅在运维通过服务器环境变量 `NODESEEK_RSS_URL` 显式配置固定内网反代时对该单一精确目标首跳放行私网反代段（始终严禁云元数据/链路本地/未指定段与重定向跳转内网，且完全不影响推送通知 SSRF 限制）。
-- **调度器共享心跳与自动退让/接管**：独立 `worker` 进程每 30 秒同步写入共享数据库心跳，Web 内置调度器默认开启（`ENABLE_SCHEDULER=1`）并通过数据库单实例租约互斥防重——检测到活跃独立 `worker` 时自动退让不重复抓取；单容器仅启动 `web` 或 `worker` 离线时自动接管定时 RSS 采集与定时简报，后台 UI 实时显示真实执行器状态（独立 Worker / Web 内置调度器 / 未检测到调度器）。
+- **调度器共享心跳与自动退让/接管**：独立 `worker` 进程每 30 秒同步写入共享数据库心跳，Web 进程内置调度器默认自动启用并通过数据库单实例租约互斥防重——检测到活跃独立 `worker` 时自动退让不重复抓取；单容器仅启动 `web` 或 `worker` 离线时自动接管定时 RSS 采集与定时简报，日常启停与频次完全由管理后台数据库控制，后台 UI 实时显示真实执行器状态（独立 Worker / Web 内置调度器 / 未检测到调度器）。
 - **凭据静态加密（可选）**：配置 `APP_SECRET_KEY` 后自动采用 Fernet 加密数据库中保存的 AI API Key 与推送通道密钥，支持 `APP_SECRET_KEY_PREVIOUS` 平滑密钥轮换。
 - **限流与反代头安全**：内置服务端滑动窗口限流（保护登录校验与高频公开查询）；Uvicorn 显式 `--no-proxy-headers`，仅由应用层在校验 `TRUST_PROXY_HEADERS=1` 且直连源命中 `TRUSTED_PROXY_IPS` 白名单时单次解析代理头，杜绝伪造绕过。
 - **统一鉴权策略（单管理员账号密码 + HttpOnly Session Cookie + 可选 `ADMIN_TOKEN`）**：
@@ -127,7 +127,6 @@ cp .env.example .env
 | 日志 | `LOG_LEVEL` | `INFO` | 服务端与 Worker 统一日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
 | 特殊网络（按需） | `NODESEEK_RSS_URL` | 内置 `https://rss.nodeseek.com/` | 可选：显式配置固定内网 RSS 反代时自动仅对该单一精确 URL 首跳放行私网反代（仍严禁云元数据与私网重定向，无需开全局内网） |
 | 特殊网络（按需） | `RSS_USE_SYSTEM_PROXY` / `NOTIFY_ALLOW_PRIVATE_URLS` | `auto` / `0` | RSS 系统代理策略（仅在本地模式 `PUBLIC_MODE=0` 生效，公网模式始终严格直连）；仅需内网推送 Bark/Webhook 时才开启 `NOTIFY_ALLOW_PRIVATE_URLS=1` |
-| 调度器（按需） | `ENABLE_SCHEDULER` | `1` | Web 内置调度器开关（默认开启：检测到活跃独立 Worker 自动退让，单容器仅跑 web 自动接管） |
 
 ---
 
