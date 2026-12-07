@@ -16,6 +16,7 @@ import {
   Save,
   Search,
   Server,
+  Shield,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -27,6 +28,7 @@ import { AdminDigestSection } from "./AdminDigestSection";
 import { AdminNotifySection } from "./AdminNotifySection";
 import { AdminParserSection } from "./AdminParserSection";
 import { AdminRuntimeRulesSection } from "./AdminRuntimeRulesSection";
+import { AdminServicesSection } from "./AdminServicesSection";
 import {
   AI_PROVIDER_PRESETS,
   type AIProviderPreset,
@@ -106,6 +108,8 @@ interface AdminTabProps {
   onClearSyncPending: () => void;
   onSyncOpStateObserved: (op: AdminOpState) => void;
   onDataChanged: () => void;
+  onServicePolicyChanged?: (nextRevision?: number) => void;
+  onAuthChanged?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -242,6 +246,7 @@ type AdminSectionKey =
   | "notify"
   | "vendors"
   | "parser"
+  | "services"
   | "security";
 
 function formatSessionTtlHint(raw: string): string {
@@ -286,9 +291,21 @@ export function AdminTab({
   onClearSyncPending,
   onSyncOpStateObserved,
   onDataChanged,
+  onServicePolicyChanged,
+  onAuthChanged,
   onNotify,
 }: AdminTabProps) {
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const lastAuthSigRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!authStatus) return;
+    const sig = `${Boolean(authStatus.authenticated)}:${authStatus.auth_method ?? "none"}:${Boolean(authStatus.must_change_password)}`;
+    if (lastAuthSigRef.current !== null && lastAuthSigRef.current !== sig) {
+      onAuthChanged?.();
+    }
+    lastAuthSigRef.current = sig;
+  }, [authStatus, onAuthChanged]);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState("");
   const [loginMode, setLoginMode] = useState<"password" | "token">("password");
@@ -2739,6 +2756,14 @@ export function AdminTab({
           </button>
           <button
             type="button"
+            className={adminSection === "services" ? "active" : ""}
+            onClick={() => setAdminSection("services")}
+          >
+            <Shield size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+            服务开关与白名单
+          </button>
+          <button
+            type="button"
             className={adminSection === "security" ? "active" : ""}
             onClick={() => setAdminSection("security")}
           >
@@ -4605,6 +4630,15 @@ export function AdminTab({
           onNotify={onNotify}
         />
       </div>
+
+      {/* 子页 8：服务开关与 API 访问白名单 */}
+      {adminSection === "services" && (
+        <AdminServicesSection
+          onAuthError={childAuthErrorHandler}
+          onServicePolicyChanged={onServicePolicyChanged}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

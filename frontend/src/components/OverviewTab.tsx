@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   Bell,
@@ -7,19 +8,25 @@ import {
   CheckCheck,
   Flame,
   Radar,
+  RefreshCw,
   Server,
   ShieldAlert,
 } from "lucide-react";
 import { api, formatCny, formatShortDate, isAbortError } from "../api";
 import { ALERT_TYPE_LABELS, SEVERITY_LABELS } from "../constants";
 import { localPrefs } from "../storage";
-import type { AlertItem, DataMode, OverviewResponse } from "../types";
+import type { AlertItem, AlertsReadCapability, DataMode, OverviewResponse } from "../types";
 import { MarketDigestCard } from "./MarketDigestCard";
 
 interface OverviewTabProps {
   mode: DataMode;
   publicMode: boolean;
   overview: OverviewResponse | null;
+  overviewLoading?: boolean;
+  overviewError?: string | null;
+  onRetryOverview?: () => void;
+  alertsReadCap?: AlertsReadCapability;
+  showDigest?: boolean;
   refreshKey: number;
   prefsVersion?: number;
   onNavigateSku: (vendor: string, skuKey?: string) => void;
@@ -36,6 +43,11 @@ export function OverviewTab({
   mode,
   publicMode,
   overview,
+  overviewLoading = false,
+  overviewError = null,
+  onRetryOverview,
+  alertsReadCap,
+  showDigest = true,
   refreshKey,
   prefsVersion = 0,
   onNavigateSku,
@@ -43,6 +55,13 @@ export function OverviewTab({
   onAlertsChanged,
   onNotify,
 }: OverviewTabProps) {
+  const effectiveAlertsCap: AlertsReadCapability = alertsReadCap ?? {
+    use_server_storage: !publicMode,
+    can_mark_read: !publicMode,
+    can_mark_all_read: !publicMode,
+  };
+  const useLocalAlertRead = !effectiveAlertsCap.use_server_storage;
+
   const [rawAlerts, setRawAlerts] = useState<AlertItem[]>([]);
   const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [alertsError, setAlertsError] = useState<string | null>(null);
@@ -56,9 +75,9 @@ export function OverviewTab({
   const [readFilter, setReadFilter] = useState("all");
   const [loadingAlerts, setLoadingAlerts] = useState(false);
 
-  // 公开模式下 readFilter 仅本地过滤，不触发重复网络请求
-  const serverReadParam = publicMode ? "all" : readFilter;
-  const currentQueryKey = `${mode}|${alertType}|${severity}|${serverReadParam}`;
+  // 本地存储模式下 readFilter 仅前端过滤；服务端已读模式下透传服务端过滤
+  const serverReadParam = useLocalAlertRead ? "all" : readFilter;
+  const currentQueryKey = `${mode}|${alertType}|${severity}|${serverReadParam}|${useLocalAlertRead ? "local" : "server"}`;
   const isListReady = !loadingAlerts && loadedQueryKey === currentQueryKey;
 
   useEffect(() => {
@@ -104,14 +123,14 @@ export function OverviewTab({
     if (loadedQueryKey !== currentQueryKey) return [];
     const mapped = rawAlerts.map((item) => ({
       ...item,
-      is_read: publicMode ? readKeys.has(getAlertKey(item)) : item.is_read,
+      is_read: useLocalAlertRead ? readKeys.has(getAlertKey(item)) : item.is_read,
     }));
     if (readFilter === "unread") return mapped.filter((a) => !a.is_read);
     if (readFilter === "read") return mapped.filter((a) => a.is_read);
     return mapped;
-  }, [rawAlerts, loadedQueryKey, currentQueryKey, readKeys, publicMode, readFilter]);
+  }, [rawAlerts, loadedQueryKey, currentQueryKey, readKeys, useLocalAlertRead, readFilter]);
 
-  // 公开模式顶部未读 KPI 统一基于 overview.alert_keys（全量有效预警集合，不受分页与筛选截断影响）
+  // 本地已读模式顶部未读 KPI 统一基于 overview.alert_keys（全量有效预警集合，不受分页与筛选截断影响）
   const allPublicAlertKeys = useMemo(() => overview?.alert_keys ?? [], [overview?.alert_keys]);
 
   const localUnreadCount = useMemo(
@@ -120,19 +139,24 @@ export function OverviewTab({
   );
 
   const hasActiveFilter = alertType !== "all" || severity !== "all" || readFilter !== "all";
-  const isScopedReadAll = publicMode && hasActiveFilter;
+  const isScopedReadAll = useLocalAlertRead && hasActiveFilter;
 
   const handleMarkRead = useCallback(
     async (item: AlertItem) => {
       if (!isListReady) return;
       const nextRead = !item.is_read;
-      if (publicMode) {
+      if (useLocalAlertRead) {
         try {
           const updated = localPrefs.setAlertRead(getAlertKey(item), nextRead);
           setReadKeys(new Set(updated));
         } catch (err) {
           onNotify(err instanceof Error ? err.message : "保存预警已读状态失败（本地存储异常）", true);
         }
+        return;
+      }
+
+      if (!effectiveAlertsCap.can_mark_read) {
+        onNotify("单条预警已读接口当前未开放写入权限", true);
         return;
       }
 
@@ -146,15 +170,15 @@ export function OverviewTab({
         onNotify(err instanceof Error ? err.message : "更新预警状态失败", true);
       }
     },
-    [isListReady, publicMode, onAlertsChanged, onNotify]
+    [isListReady, useLocalAlertRead, effectiveAlertsCap.can_mark_read, onAlertsChanged, onNotify]
   );
 
-  const isPublicTruncated = publicMode && Boolean(overview?.alert_keys_truncated);
+  const isPublicTruncated = useLocalAlertRead && Boolean(overview?.alert_keys_truncated);
 
   const handleReadAll = useCallback(async () => {
     if (!isListReady) return;
 
-    if (publicMode) {
+    if (useLocalAlertRead) {
       try {
         // 服务端预警数组按创建时间降序（最新在前），批量写入本地已读集合前反转为「最旧在前、最新在后」，
         // 与导出 256KB 裁剪从头部丢弃最旧记录、保留尾部最新记录的顺序严格一致。
@@ -173,6 +197,11 @@ export function OverviewTab({
       return;
     }
 
+    if (!effectiveAlertsCap.can_mark_all_read) {
+      onNotify("全部预警已读接口当前未开放写入权限", true);
+      return;
+    }
+
     try {
       await api.markAllAlertsRead(mode);
       setRawAlerts((prev) => prev.map((a) => ({ ...a, is_read: true })));
@@ -182,7 +211,8 @@ export function OverviewTab({
     }
   }, [
     isListReady,
-    publicMode,
+    useLocalAlertRead,
+    effectiveAlertsCap.can_mark_all_read,
     isScopedReadAll,
     isPublicTruncated,
     allPublicAlertKeys,
@@ -207,17 +237,55 @@ export function OverviewTab({
   };
 
   const stats = overview?.stats;
-  const displayUnread = publicMode ? localUnreadCount : stats?.unread_alerts ?? 0;
+  const displayUnread = useLocalAlertRead ? localUnreadCount : stats?.unread_alerts ?? 0;
   const alertKeysTotal = overview?.alert_keys_total ?? allPublicAlertKeys.length;
   const unreadHasPlus =
     isPublicTruncated && displayUnread >= allPublicAlertKeys.length && displayUnread > 0;
+  const readAllBlockedByCap = !useLocalAlertRead && !effectiveAlertsCap.can_mark_all_read;
+  const markReadBlockedByCap = !useLocalAlertRead && !effectiveAlertsCap.can_mark_read;
   const readAllDisabled =
     !isListReady ||
-    (publicMode
+    readAllBlockedByCap ||
+    (useLocalAlertRead
       ? isScopedReadAll
         ? effectiveAlerts.every((a) => a.is_read)
         : localUnreadCount === 0
       : (stats?.unread_alerts ?? 0) === 0 && effectiveAlerts.every((a) => a.is_read));
+
+  if (!overview) {
+    if (overviewError) {
+      return (
+        <div className="boot-state-wrap">
+          <div className="panel boot-state-card">
+            <div className="boot-state-icon error">
+              <AlertCircle size={24} />
+            </div>
+            <h2 className="boot-state-title">无法加载雷达总览数据</h2>
+            <p className="boot-state-desc">{overviewError}</p>
+            {onRetryOverview && (
+              <button className="btn btn-primary" onClick={onRetryOverview}>
+                <RefreshCw size={14} />
+                重试加载
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    if (overviewLoading) {
+      return (
+        <div className="boot-state-wrap">
+          <div className="panel boot-state-card">
+            <div className="boot-state-icon">
+              <Radar size={24} className="spin" />
+            </div>
+            <h2 className="boot-state-title">正在加载总览与预警数据</h2>
+            <p className="boot-state-desc">请稍候，您也可以随时切换到顶部其他页面...</p>
+          </div>
+        </div>
+      );
+    }
+  }
 
   return (
     <div>
@@ -326,13 +394,15 @@ export function OverviewTab({
         ))}
       </div>
 
-      {/* 行情日报 / 周报简报（内嵌于总览页） */}
-      <MarketDigestCard
-        mode={mode}
-        refreshTick={refreshKey}
-        onSelectSku={(skuKey) => onNavigateSku("ALL", skuKey)}
-        onSelectUser={onNavigateUser}
-      />
+      {/* 行情日报 / 周报简报（内嵌于总览页，随 digests 模块策略联动） */}
+      {showDigest && (
+        <MarketDigestCard
+          mode={mode}
+          refreshTick={refreshKey}
+          onSelectSku={(skuKey) => onNavigateSku("ALL", skuKey)}
+          onSelectUser={onNavigateUser}
+        />
+      )}
 
       {/* 预警中心 */}
       <div className="panel">
@@ -383,6 +453,11 @@ export function OverviewTab({
               className="btn btn-sm"
               onClick={() => void handleReadAll()}
               disabled={readAllDisabled}
+              title={
+                readAllBlockedByCap
+                  ? "全部预警已读接口当前未开放写入权限"
+                  : undefined
+              }
             >
               <CheckCheck size={14} />
               {isScopedReadAll
@@ -450,8 +525,14 @@ export function OverviewTab({
                   <button
                     className="btn btn-sm"
                     onClick={() => void handleMarkRead(item)}
-                    disabled={!isListReady}
-                    title={item.is_read ? "标为未读" : "标为已读"}
+                    disabled={!isListReady || markReadBlockedByCap}
+                    title={
+                      markReadBlockedByCap
+                        ? "单条预警已读接口当前未开放写入权限"
+                        : item.is_read
+                          ? "标为未读"
+                          : "标为已读"
+                    }
                   >
                     <Check size={13} />
                     {item.is_read ? "已读" : "标记已读"}

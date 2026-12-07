@@ -3,11 +3,18 @@ import { ChevronLeft, ChevronRight, Search, ShieldAlert, Star, UserSearch } from
 import { api, formatCny, isAbortError, queryTradersByCreatorsBatched } from "../api";
 import { getTraderTagBadgeClass, RISK_LABEL, RISK_SCORE_COLOR } from "../constants";
 import { localPrefs } from "../storage";
-import type { DataMode, TraderItem, TraderRiskFilter, TraderSortKey } from "../types";
+import type {
+  DataMode,
+  TraderItem,
+  TraderRiskFilter,
+  TraderSortKey,
+  WatchlistCapability,
+} from "../types";
 
 interface TradersTabProps {
   mode: DataMode;
   publicMode: boolean;
+  watchlistCap?: WatchlistCapability;
   refreshKey: number;
   prefsVersion?: number;
   onWatchChanged?: () => void;
@@ -47,12 +54,22 @@ function sortTraderItems(items: TraderItem[], sortKey: TraderSortKey): TraderIte
 export function TradersTab({
   mode,
   publicMode,
+  watchlistCap,
   refreshKey,
   prefsVersion = 0,
   onWatchChanged,
   onNavigateUser,
   onNotify,
 }: TradersTabProps) {
+  const effectiveWatchlistCap: WatchlistCapability = watchlistCap ?? {
+    readable: true,
+    can_create: !publicMode,
+    can_import: !publicMode,
+    can_delete: !publicMode,
+    use_server_storage: !publicMode,
+  };
+  const useLocalWatchlist = !effectiveWatchlistCap.use_server_storage;
+
   const [traders, setTraders] = useState<TraderItem[]>([]);
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
@@ -76,11 +93,11 @@ export function TradersTab({
 
   useEffect(() => {
     setPage(1);
-  }, [mode, publicMode, onlyWatched, riskFilter, sortKey, query, pageSize]);
+  }, [mode, useLocalWatchlist, onlyWatched, riskFilter, sortKey, query, pageSize]);
 
   useEffect(() => {
-    // 公开模式勾选「只看已关注」但尚未关注任何人时，跳过无意义网络请求
-    if (publicMode && onlyWatched && watchedCreatorList.length === 0) {
+    // 本地存储模式勾选「只看已关注」但尚未关注任何人时，跳过无意义网络请求
+    if (useLocalWatchlist && onlyWatched && watchedCreatorList.length === 0) {
       setTraders([]);
       setTotal(0);
       setTotalPages(0);
@@ -93,7 +110,7 @@ export function TradersTab({
       setLoading(true);
       const run = async () => {
         try {
-          if (publicMode && onlyWatched) {
+          if (useLocalWatchlist && onlyWatched) {
             // 公开模式关注列表复用统一分批工具（<=50人 且 query<=1800字节），单批失败保留成功批次结果
             const batched = await queryTradersByCreatorsBatched(
               {
@@ -160,7 +177,7 @@ export function TradersTab({
     };
   }, [
     mode,
-    publicMode,
+    useLocalWatchlist,
     onlyWatched,
     riskFilter,
     sortKey,
@@ -173,17 +190,17 @@ export function TradersTab({
   ]);
 
   const visibleTraders = useMemo(() => {
-    if (!publicMode) return traders;
+    if (!useLocalWatchlist) return traders;
     return traders.map((t) => ({
       ...t,
       is_watched: watchedUsers.has(t.creator),
     }));
-  }, [traders, watchedUsers, publicMode]);
+  }, [traders, watchedUsers, useLocalWatchlist]);
 
   const toggleWatch = async (item: TraderItem) => {
     if (watchBusyCreator === item.creator) return;
 
-    if (publicMode) {
+    if (useLocalWatchlist) {
       try {
         const nextWatched = localPrefs.toggleWatchedUser(item.creator);
         setWatchedUsers(localPrefs.getWatchedUsers());
@@ -196,6 +213,14 @@ export function TradersTab({
     }
 
     const nextWatched = !item.is_watched;
+    if (nextWatched && !effectiveWatchlistCap.can_create) {
+      onNotify("添加关注接口当前未开放写入权限", true);
+      return;
+    }
+    if (!nextWatched && !effectiveWatchlistCap.can_delete) {
+      onNotify("移除关注接口当前未开放写入权限", true);
+      return;
+    }
     setWatchBusyCreator(item.creator);
     try {
       if (nextWatched) {
@@ -275,7 +300,7 @@ export function TradersTab({
       ) : visibleTraders.length === 0 ? (
         <div className="empty-state">
           {onlyWatched
-            ? publicMode
+            ? useLocalWatchlist
               ? "当前浏览器尚未关注任何用户。"
               : "暂无已关注的用户。"
             : "当前筛选条件下暂无 VPS 交易人物记录。"}
@@ -380,13 +405,26 @@ export function TradersTab({
                         <button
                           className="btn btn-sm"
                           onClick={() => void toggleWatch(t)}
-                          disabled={watchBusyCreator === t.creator}
+                          disabled={
+                            watchBusyCreator === t.creator ||
+                            (!useLocalWatchlist &&
+                              (t.is_watched
+                                ? !effectiveWatchlistCap.can_delete
+                                : !effectiveWatchlistCap.can_create))
+                          }
                           title={
-                            t.is_watched
-                              ? "取消关注"
-                              : publicMode
-                                ? "加入关注（本地保存）"
-                                : "加入关注"
+                            !useLocalWatchlist &&
+                            (t.is_watched
+                              ? !effectiveWatchlistCap.can_delete
+                              : !effectiveWatchlistCap.can_create)
+                              ? t.is_watched
+                                ? "移除关注接口当前未开放写入权限"
+                                : "添加关注接口当前未开放写入权限"
+                              : t.is_watched
+                                ? "取消关注"
+                                : useLocalWatchlist
+                                  ? "加入关注（本地保存）"
+                                  : "加入关注"
                           }
                         >
                           <Star

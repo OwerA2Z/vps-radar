@@ -4,31 +4,43 @@ import { api, formatCny, formatDateTime, formatShortDate, isAbortError, priceMod
 import { getTraderTagBadgeClass, RISK_LABEL } from "../constants";
 import { localPrefs } from "../storage";
 import { getChartThemePalette, type ThemeMode } from "../theme";
-import type { DataMode, UserProfileResponse, UserSearchItem } from "../types";
+import type { DataMode, UserProfileResponse, UserSearchItem, WatchlistCapability } from "../types";
 import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
 import { EChartBox, type RadarChartOption } from "./EChartBox";
 
 interface UserTimelineTabProps {
   mode: DataMode;
   publicMode: boolean;
+  watchlistCap?: WatchlistCapability;
   theme: ThemeMode;
   selectedUser: string;
   refreshKey: number;
   onSelectUser: (creator: string, historyMode?: "push" | "replace") => void;
   onNavigateSku: (vendor: string, skuKey?: string) => void;
+  onWatchChanged?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export function UserTimelineTab({
   mode,
   publicMode,
+  watchlistCap,
   theme,
   selectedUser,
   refreshKey,
   onSelectUser,
   onNavigateSku,
+  onWatchChanged,
   onNotify,
 }: UserTimelineTabProps) {
+  const effectiveWatchlistCap: WatchlistCapability = watchlistCap ?? {
+    readable: true,
+    can_create: !publicMode,
+    can_import: !publicMode,
+    can_delete: !publicMode,
+    use_server_storage: !publicMode,
+  };
+  const useLocalWatchlist = !effectiveWatchlistCap.use_server_storage;
   const [inputVal, setInputVal] = useState(selectedUser);
   const [suggestions, setSuggestions] = useState<UserSearchItem[]>([]);
   const [watchedUsers, setWatchedUsers] = useState<Set<string>>(() => localPrefs.getWatchedUsers());
@@ -120,19 +132,25 @@ export function UserTimelineTab({
   const activeData = isProfileMatched ? data : null;
 
   const isWatched = activeData
-    ? publicMode
+    ? useLocalWatchlist
       ? watchedUsers.has(activeData.profile.creator)
       : Boolean(activeData.profile.is_watched)
     : false;
+  const canToggleWatch = useLocalWatchlist
+    ? true
+    : isWatched
+      ? effectiveWatchlistCap.can_delete
+      : effectiveWatchlistCap.can_create;
 
   const toggleWatch = async () => {
     if (!activeData || watchBusy || loading) return;
     const creator = activeData.profile.creator;
 
-    if (publicMode) {
+    if (useLocalWatchlist) {
       try {
         const nextWatched = localPrefs.toggleWatchedUser(creator);
         setWatchedUsers(localPrefs.getWatchedUsers());
+        onWatchChanged?.();
         onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "保存用户关注状态失败（本地存储异常）", true);
@@ -141,6 +159,14 @@ export function UserTimelineTab({
     }
 
     const nextWatched = !isWatched;
+    if (nextWatched && !effectiveWatchlistCap.can_create) {
+      onNotify("添加关注接口当前未开放写入权限", true);
+      return;
+    }
+    if (!nextWatched && !effectiveWatchlistCap.can_delete) {
+      onNotify("移除关注接口当前未开放写入权限", true);
+      return;
+    }
     setWatchBusy(true);
     try {
       if (nextWatched) {
@@ -153,6 +179,7 @@ export function UserTimelineTab({
           ? { ...prev, profile: { ...prev.profile, is_watched: nextWatched } }
           : prev
       );
+      onWatchChanged?.();
       onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "更新用户关注状态失败", true);
@@ -289,7 +316,14 @@ export function UserTimelineTab({
                 <button
                   className="btn btn-sm"
                   onClick={() => void toggleWatch()}
-                  disabled={watchBusy || loading || !isProfileMatched}
+                  disabled={watchBusy || loading || !isProfileMatched || !canToggleWatch}
+                  title={
+                    !canToggleWatch
+                      ? isWatched
+                        ? "移除关注接口当前未开放写入权限"
+                        : "添加关注接口当前未开放写入权限"
+                      : undefined
+                  }
                 >
                   <Star
                     size={13}

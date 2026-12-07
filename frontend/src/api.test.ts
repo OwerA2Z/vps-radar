@@ -344,4 +344,54 @@ describe("api auth requests, credentials and CSRF headers", () => {
       expect(apiErr.errorCode).toBeUndefined();
     }
   });
+
+  it("calls service access control endpoints with expected headers and payload", async () => {
+    setAdminToken("svc-ops-token");
+
+    await api.getServicesStatus();
+    const [stUrl, stInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(stUrl).toBe("/api/services/status");
+    expect(stInit.credentials).toBe("same-origin");
+    expect((stInit.headers as Headers).get("Authorization")).toBe("Bearer svc-ops-token");
+    expect((stInit.headers as Headers).get("X-Requested-With")).toBeNull();
+
+    await api.getAdminServices();
+    const [getUrl, getInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(getUrl).toBe("/api/admin/settings/services");
+    expect((getInit.headers as Headers).get("Authorization")).toBe("Bearer svc-ops-token");
+
+    await api.toggleAdminServiceModule("traders", false);
+    const [modUrl, modInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(modUrl).toBe("/api/admin/settings/services/modules/traders");
+    expect(modInit.method).toBe("PATCH");
+    expect((modInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect(modInit.body).toBe(JSON.stringify({ enabled: false }));
+
+    await api.updateAdminServiceRoute({
+      method: "POST",
+      path: "/api/watchlist",
+      access_mode: "admin_only",
+    });
+    const [rtUrl, rtInit] = fetchMock.mock.calls[3] as [string, RequestInit];
+    expect(rtUrl).toBe("/api/admin/settings/services/routes");
+    expect(rtInit.method).toBe("PATCH");
+    expect((rtInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+    expect(rtInit.body).toBe(
+      JSON.stringify({ method: "POST", path: "/api/watchlist", access_mode: "admin_only" })
+    );
+
+    await api.resetAdminServices();
+    const [rstUrl, rstInit] = fetchMock.mock.calls[4] as [string, RequestInit];
+    expect(rstUrl).toBe("/api/admin/settings/services/reset");
+    expect(rstInit.method).toBe("POST");
+    expect((rstInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+
+    await api.getServicesStatus({ minRevision: 5 });
+    const [stMinUrl] = fetchMock.mock.calls[5] as [string, RequestInit];
+    expect(stMinUrl).toBe("/api/services/status?min_revision=5");
+
+    await api.getWatchlist({ minRevision: 5 });
+    const [wlMinUrl] = fetchMock.mock.calls[6] as [string, RequestInit];
+    expect(wlMinUrl).toBe("/api/watchlist?min_revision=5");
+  });
 });

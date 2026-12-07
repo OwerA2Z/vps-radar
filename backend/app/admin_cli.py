@@ -16,6 +16,7 @@ from app.admin_auth import (
 )
 from app.config import configure_logging, get_admin_token, is_public_mode
 from app.db import init_db
+from app.service_access import reset_service_access_policy
 
 
 def _resolve_password(args: argparse.Namespace, *, prompt_label: str) -> str:
@@ -87,6 +88,19 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_reset_service_policy(_args: argparse.Namespace) -> int:
+    init_db()
+    snapshot = reset_service_access_policy()
+    summary = snapshot.get("summary") or {}
+    print(
+        f"服务模块与 API 访问控制策略已重置为系统默认："
+        f"revision={snapshot.get('revision', 0)}，"
+        f"模块数={summary.get('total_modules', 0)}，"
+        f"纳管接口数={summary.get('total_routes', 0)}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.admin_cli",
@@ -114,6 +128,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="查看管理员账号初始化状态与活跃会话数")
     p_status.set_defaults(func=_cmd_status)
+
+    p_reset_policy = sub.add_parser(
+        "reset-service-policy",
+        help="将服务模块开关与 API 接口访问控制策略重置为系统默认",
+    )
+    p_reset_policy.set_defaults(func=_cmd_reset_service_policy)
 
     return parser
 

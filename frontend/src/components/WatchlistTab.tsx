@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Download,
   GitCompare,
+  RefreshCw,
   Star,
   Trash2,
   Upload,
@@ -29,12 +30,19 @@ import type {
   DataMode,
   SkuSummary,
   TraderItem,
+  WatchlistCapability,
   WatchlistImportMode,
 } from "../types";
+import {
+  evaluateWatchlistWriteGuard,
+  type WatchlistStorageKind,
+} from "../utils/serviceAccess";
 
 interface WatchlistTabProps {
   mode: DataMode;
   publicMode: boolean;
+  watchlistCap?: WatchlistCapability;
+  serviceRevision?: number;
   refreshKey: number;
   prefsVersion: number;
   onPrefsChanged: () => void;
@@ -49,6 +57,8 @@ const MAX_IMPORT_FILE_BYTES = MAX_IMPORT_BYTES;
 export function WatchlistTab({
   mode,
   publicMode,
+  watchlistCap,
+  serviceRevision = 0,
   refreshKey,
   prefsVersion,
   onPrefsChanged,
@@ -57,8 +67,19 @@ export function WatchlistTab({
   onNavigateUser,
   onNotify,
 }: WatchlistTabProps) {
+  const effectiveCap: WatchlistCapability = watchlistCap ?? {
+    readable: true,
+    can_create: !publicMode,
+    can_import: !publicMode,
+    can_delete: !publicMode,
+    use_server_storage: !publicMode,
+  };
+  const useLocalWatchlist = !effectiveCap.use_server_storage;
+  const expectedStorage: WatchlistStorageKind = useLocalWatchlist ? "local" : "server";
   const [watchedSkuKeys, setWatchedSkuKeys] = useState<string[]>([]);
   const [watchedUserNames, setWatchedUserNames] = useState<string[]>([]);
+  const [loadedStorage, setLoadedStorage] = useState<WatchlistStorageKind | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [allSkus, setAllSkus] = useState<SkuSummary[]>([]);
   const [allTraders, setAllTraders] = useState<TraderItem[]>([]);
   const [tradersLoading, setTradersLoading] = useState(false);
@@ -67,6 +88,14 @@ export function WatchlistTab({
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  const writeGuard = evaluateWatchlistWriteGuard({
+    expectedStorage,
+    loadedStorage,
+    loading,
+  });
+  const canImportCurrent = writeGuard.allowed && (useLocalWatchlist || effectiveCap.can_import);
+  const canDeleteCurrent = writeGuard.allowed && (useLocalWatchlist || effectiveCap.can_delete);
+
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
   const [importMode, setImportMode] = useState<WatchlistImportMode>("merge");
@@ -74,26 +103,34 @@ export function WatchlistTab({
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // 1. 关注列表、机型与预警流独立加载，绝不因用户评分请求失败而阻塞机型与预警渲染
+  // 1. 关注列表、机型与预警流独立加载，显式追踪实际加载来源以防读本地却写全局
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
+    setLoadedStorage(null);
 
     const loadCore = async () => {
       try {
         const [skusRes, alertsRes, serverWatch] = await Promise.all([
           api.getSkus(mode, "ALL", controller.signal),
           api.getAlerts(mode, {}, controller.signal),
-          publicMode ? Promise.resolve(null) : api.getWatchlist(controller.signal),
+          useLocalWatchlist
+            ? Promise.resolve(null)
+            : api.getWatchlist({
+                minRevision: serviceRevision > 0 ? serviceRevision : undefined,
+                signal: controller.signal,
+              }),
         ]);
         if (controller.signal.aborted) return;
 
         let nextSkus: string[] = [];
         let nextUsers: string[] = [];
-        if (publicMode) {
+        let actualStorage: WatchlistStorageKind = "local";
+        if (useLocalWatchlist) {
           nextSkus = Array.from(localPrefs.getWatchedSkus());
           nextUsers = Array.from(localPrefs.getWatchedUsers());
-        } else if (serverWatch) {
+          actualStorage = "local";
+        } else if (serverWatch && serverWatch.storage === "server") {
           for (const item of serverWatch.items) {
             if (item.target_type === "sku" && !nextSkus.includes(item.target_value)) {
               nextSkus.push(item.target_value);
@@ -101,12 +138,19 @@ export function WatchlistTab({
               nextUsers.push(item.target_value);
             }
           }
+          actualStorage = "server";
+        } else {
+          // 预期服务端存储但接口返回 browser_local：标记实际来源为 local，由 writeGuard 锁定全部写入
+          nextSkus = Array.from(localPrefs.getWatchedSkus());
+          nextUsers = Array.from(localPrefs.getWatchedUsers());
+          actualStorage = "local";
         }
 
         setAllSkus(skusRes.items);
         setAllAlerts(alertsRes.items);
         setWatchedSkuKeys(nextSkus);
         setWatchedUserNames(nextUsers);
+        setLoadedStorage(actualStorage);
       } catch (err) {
         if (isAbortError(err)) return;
         onNotify(err instanceof Error ? err.message : "加载我的关注看板失败", true);
@@ -119,7 +163,7 @@ export function WatchlistTab({
 
     void loadCore();
     return () => controller.abort();
-  }, [mode, publicMode, refreshKey, prefsVersion, onNotify]);
+  }, [mode, useLocalWatchlist, serviceRevision, refreshKey, prefsVersion, reloadTick, onNotify]);
 
   // 2. 关注用户评分按「每批 <= 50 人 且 编码后 query <= 1800 字节」分批拉取，单批失败保留其他成功批次结果
   const watchedUsersKey = useMemo(() => watchedUserNames.join("\u0000"), [watchedUserNames]);
@@ -190,7 +234,11 @@ export function WatchlistTab({
   const handleUnwatchSku = async (skuKey: string) => {
     const k = `sku:${skuKey}`;
     if (busyKey === k) return;
-    if (publicMode) {
+    if (!writeGuard.allowed) {
+      onNotify(writeGuard.reason || "当前关注列表存储来源未就绪，已暂停写入", true);
+      return;
+    }
+    if (useLocalWatchlist) {
       try {
         if (localPrefs.getWatchedSkus().has(skuKey)) {
           localPrefs.toggleWatchedSku(skuKey);
@@ -201,6 +249,10 @@ export function WatchlistTab({
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "取消关注机型失败（本地存储异常）", true);
       }
+      return;
+    }
+    if (!effectiveCap.can_delete) {
+      onNotify("移除关注接口当前未开放写入权限", true);
       return;
     }
     setBusyKey(k);
@@ -219,7 +271,11 @@ export function WatchlistTab({
   const handleUnwatchUser = async (creator: string) => {
     const k = `user:${creator}`;
     if (busyKey === k) return;
-    if (publicMode) {
+    if (!writeGuard.allowed) {
+      onNotify(writeGuard.reason || "当前关注列表存储来源未就绪，已暂停写入", true);
+      return;
+    }
+    if (useLocalWatchlist) {
       try {
         if (localPrefs.getWatchedUsers().has(creator)) {
           localPrefs.toggleWatchedUser(creator);
@@ -230,6 +286,10 @@ export function WatchlistTab({
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "取消关注用户失败（本地存储异常）", true);
       }
+      return;
+    }
+    if (!effectiveCap.can_delete) {
+      onNotify("移除关注接口当前未开放写入权限", true);
       return;
     }
     setBusyKey(k);
@@ -300,6 +360,12 @@ export function WatchlistTab({
 
   const handleImportSubmit = async () => {
     if (importBusy) return;
+    if (!writeGuard.allowed) {
+      const msg = writeGuard.reason || "当前关注列表存储来源未对齐，已拒绝导入写入";
+      setImportError(msg);
+      onNotify(msg, true);
+      return;
+    }
     setImportError(null);
     let parsed;
     try {
@@ -309,7 +375,7 @@ export function WatchlistTab({
       return;
     }
 
-    if (publicMode) {
+    if (useLocalWatchlist) {
       try {
         const updated = importLocalPrefs(parsed, importMode);
         setWatchedSkuKeys(Array.from(updated.skus));
@@ -328,6 +394,13 @@ export function WatchlistTab({
       return;
     }
 
+    if (!effectiveCap.can_import) {
+      const msg = "批量导入关注列表接口当前未开放写入权限";
+      setImportError(msg);
+      onNotify(msg, true);
+      return;
+    }
+
     setImportBusy(true);
     try {
       const payload: { mode: WatchlistImportMode; skus?: string[]; users?: string[] } = {
@@ -340,10 +413,14 @@ export function WatchlistTab({
         payload.users = parsed.watched_users;
       }
       const res = await api.importWatchlist(payload);
-      const sks = res.items.filter((i) => i.target_type === "sku").map((i) => i.target_value);
-      const usrs = res.items.filter((i) => i.target_type === "user").map((i) => i.target_value);
-      setWatchedSkuKeys(sks);
-      setWatchedUserNames(usrs);
+      if (res.items_redacted) {
+        setReloadTick((t) => t + 1);
+      } else {
+        const sks = res.items.filter((i) => i.target_type === "sku").map((i) => i.target_value);
+        const usrs = res.items.filter((i) => i.target_type === "user").map((i) => i.target_value);
+        setWatchedSkuKeys(sks);
+        setWatchedUserNames(usrs);
+      }
       setImportOpen(false);
       setImportText("");
       onPrefsChanged();
@@ -368,7 +445,7 @@ export function WatchlistTab({
             <Star size={16} color="var(--accent-amber)" fill="var(--accent-amber)" />
             我的关注统一看板
             <span className="badge badge-info">
-              {publicMode ? "浏览器本地存储" : "服务端持久化存储"}
+              {useLocalWatchlist ? "浏览器本地存储" : "服务端持久化存储"}
             </span>
             <span className="badge badge-neutral mono">
               {watchedSkuKeys.length} 机型 · {watchedUserNames.length} 用户 · {relatedAlerts.length} 预警
@@ -393,6 +470,14 @@ export function WatchlistTab({
             <button
               type="button"
               className={`btn btn-sm ${importOpen ? "btn-primary" : ""}`}
+              disabled={!canImportCurrent}
+              title={
+                !writeGuard.allowed
+                  ? writeGuard.reason || undefined
+                  : canImportCurrent
+                    ? undefined
+                    : "批量导入关注列表接口当前未开放写入权限"
+              }
               onClick={() => {
                 setImportOpen((v) => !v);
                 setImportError(null);
@@ -403,6 +488,31 @@ export function WatchlistTab({
             </button>
           </div>
         </div>
+
+        {writeGuard.mismatch && (
+          <div
+            className="admin-inline-warn"
+            style={{
+              marginTop: 10,
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              {writeGuard.reason}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setReloadTick((t) => t + 1)}
+            >
+              <RefreshCw size={12} />
+              重新拉取服务端列表
+            </button>
+          </div>
+        )}
 
         {importOpen && (
           <div className="watchlist-import-box">
@@ -473,7 +583,7 @@ export function WatchlistTab({
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                disabled={importBusy || !importText.trim()}
+                disabled={importBusy || !importText.trim() || !canImportCurrent}
                 onClick={() => void handleImportSubmit()}
               >
                 {importBusy ? "导入中..." : "确认校验并导入"}
@@ -516,9 +626,11 @@ export function WatchlistTab({
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          disabled={busyKey === `sku:${sk}`}
+                          disabled={busyKey === `sku:${sk}` || !canDeleteCurrent}
+                          title={
+                            canDeleteCurrent ? "取消关注" : "移除关注接口当前未开放写入权限"
+                          }
                           onClick={() => void handleUnwatchSku(sk)}
-                          title="取消关注"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -607,9 +719,11 @@ export function WatchlistTab({
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          disabled={busyKey === `user:${creator}`}
+                          disabled={busyKey === `user:${creator}` || !canDeleteCurrent}
                           onClick={() => void handleUnwatchUser(creator)}
-                          title="取消关注"
+                          title={
+                            canDeleteCurrent ? "取消关注" : "移除关注接口当前未开放写入权限"
+                          }
                         >
                           <Trash2 size={13} />
                         </button>

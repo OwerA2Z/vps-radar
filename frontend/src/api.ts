@@ -7,6 +7,8 @@ import type {
   AdminOpsStatusResponse,
   AdminRuntimeSettingsResponse,
   AdminRuntimeSettingsUpdatePayload,
+  AdminServiceBulkUpdatePayload,
+  AdminServicesResponse,
   AdminVendorConfig,
   AdminVendorCreatePayload,
   AdminVendorUpdatePayload,
@@ -38,6 +40,8 @@ import type {
   ReparseResponse,
   RssSyncSettingsResponse,
   RssSyncSettingsUpdatePayload,
+  ServiceAccessMode,
+  ServicesStatusResponse,
   SkuCompareResponse,
   SkuSummary,
   SkuTrendResponse,
@@ -142,12 +146,7 @@ export function generateOperationId(prefix: "sync" | "reparse"): string {
 }
 
 function shouldAttachAdminToken(url: string): boolean {
-  return (
-    url.startsWith("/api/admin/") ||
-    url.startsWith("/api/sync") ||
-    url.startsWith("/api/seed") ||
-    url.startsWith("/api/demo")
-  );
+  return url.startsWith("/api/");
 }
 
 function extractErrorDetail(rawText: string, status: number): string {
@@ -651,8 +650,18 @@ export const api = {
     });
   },
 
-  getWatchlist(signal?: AbortSignal): Promise<WatchlistResponse> {
-    return requestJson("/api/watchlist", { signal });
+  getWatchlist(
+    options?: { minRevision?: number; signal?: AbortSignal } | AbortSignal
+  ): Promise<WatchlistResponse> {
+    const isSignal = options instanceof AbortSignal;
+    const signal = isSignal ? options : options?.signal;
+    const minRevision = isSignal ? undefined : options?.minRevision;
+    const qs = new URLSearchParams();
+    if (typeof minRevision === "number" && Number.isFinite(minRevision) && minRevision > 0) {
+      qs.set("min_revision", String(Math.floor(minRevision)));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson(`/api/watchlist${suffix}`, { signal });
   },
 
   importWatchlist(payload: {
@@ -991,6 +1000,55 @@ export const api = {
   resetAdminRuntimeSettings(): Promise<AdminRuntimeSettingsResponse> {
     return requestJson("/api/admin/settings/runtime", {
       method: "DELETE",
+    });
+  },
+
+  getServicesStatus(
+    options?: { minRevision?: number; signal?: AbortSignal } | AbortSignal
+  ): Promise<ServicesStatusResponse> {
+    const isSignal = options instanceof AbortSignal;
+    const signal = isSignal ? options : options?.signal;
+    const minRevision = isSignal ? undefined : options?.minRevision;
+    const qs = new URLSearchParams();
+    if (typeof minRevision === "number" && Number.isFinite(minRevision) && minRevision > 0) {
+      qs.set("min_revision", String(Math.floor(minRevision)));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson(`/api/services/status${suffix}`, { signal });
+  },
+
+  getAdminServices(signal?: AbortSignal): Promise<AdminServicesResponse> {
+    return requestJson("/api/admin/settings/services", { signal });
+  },
+
+  saveAdminServices(payload: AdminServiceBulkUpdatePayload): Promise<AdminServicesResponse> {
+    return requestJson("/api/admin/settings/services", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  toggleAdminServiceModule(moduleId: string, enabled: boolean): Promise<AdminServicesResponse> {
+    return requestJson(`/api/admin/settings/services/modules/${encodeURIComponent(moduleId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  updateAdminServiceRoute(payload: {
+    method: string;
+    path: string;
+    access_mode: ServiceAccessMode | null;
+  }): Promise<AdminServicesResponse> {
+    return requestJson("/api/admin/settings/services/routes", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetAdminServices(): Promise<AdminServicesResponse> {
+    return requestJson("/api/admin/settings/services/reset", {
+      method: "POST",
     });
   },
 };

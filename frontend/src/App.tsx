@@ -1,10 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  AlertCircle,
+  Ban,
   Calculator,
   Database,
   Globe,
+  Lock,
   Moon,
   Radar,
   RefreshCw,
@@ -26,9 +27,22 @@ import type {
   CalculatorPrefill,
   DataMode,
   OverviewResponse,
+  ServicesStatusResponse,
   TabId,
   TrendDays,
 } from "./types";
+import {
+  FRONTEND_TAB_ORDER,
+  type FrontendTabId,
+  isPolicyRejectionErrorCode,
+  resolveActiveTabRenderMode,
+  resolveAlertsReadCapability,
+  resolveDigestCardVisible,
+  resolveTabAccessState,
+  resolveTabVisibleInNav,
+  resolveWatchlistCapability,
+  shouldAcceptServicesStatusSnapshot,
+} from "./utils/serviceAccess";
 
 const TrendTab = lazy(() =>
   import("./components/TrendTab").then((m) => ({ default: m.TrendTab }))
@@ -58,6 +72,16 @@ const VALID_TABS = new Set<TabId>([
   "calculator",
   "admin",
 ]);
+
+const TAB_LABELS: Record<TabId, string> = {
+  overview: "总览预警",
+  trends: "价格趋势",
+  traders: "倒手雷达榜",
+  timeline: "查人时间线",
+  watchlist: "我的关注",
+  calculator: "残值计算器",
+  admin: "管理后台",
+};
 const MANAGED_QUERY_KEYS = [
   "tab",
   "vendor",
@@ -180,7 +204,14 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
   const [activeTab, setActiveTab] = useState<TabId>(initialRouteRef.current.tab);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [initialError, setInitialError] = useState<string | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [servicesStatus, setServicesStatus] = useState<ServicesStatusResponse | null>(null);
+  const [servicesLoaded, setServicesLoaded] = useState(false);
+  const [servicesRefreshTick, setServicesRefreshTick] = useState(0);
+  const [servicesSyncWarning, setServicesSyncWarning] = useState<string | null>(null);
+  const minServiceRevisionRef = useRef(0);
+  const pendingDataRefreshAfterPolicyRef = useRef(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [prefsVersion, setPrefsVersion] = useState(0);
 
@@ -233,9 +264,28 @@ export default function App() {
   const calcSkuRef = useRef<string | null>(calcPrefill?.sku_key ?? null);
   calcSkuRef.current = calcPrefill?.sku_key ?? null;
 
-  const isBootReady = overview !== null;
-  const publicMode = Boolean(overview?.public_mode);
+  const isTabVisibleInNav = useCallback(
+    (tab: FrontendTabId): boolean => resolveTabVisibleInNav(tab, servicesStatus),
+    [servicesStatus]
+  );
+
+  const overviewAccessState = resolveTabAccessState("overview", servicesStatus);
+  const firstAvailableTab: FrontendTabId | null =
+    FRONTEND_TAB_ORDER.find((t) => resolveTabAccessState(t, servicesStatus) === "ok") ?? null;
+
+  const activeRenderMode = resolveActiveTabRenderMode({
+    activeTab,
+    servicesLoaded,
+    servicesStatus,
+  });
+
+  // 壳层以受保护核心探针 GET /api/services/status 就绪为准，绝不因总览接口临时 503 卡死其他可用 Tab
+  const isBootReady = servicesLoaded || overview !== null || activeTab === "admin";
+  const publicMode = Boolean(servicesStatus?.public_mode ?? overview?.public_mode);
   const effectiveMode: DataMode = publicMode ? "real" : mode;
+  const watchlistCap = resolveWatchlistCapability(publicMode, servicesStatus);
+  const alertsReadCap = resolveAlertsReadCapability(publicMode, servicesStatus);
+  const digestCardVisible = resolveDigestCardVisible(servicesStatus);
 
   const notify = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
@@ -267,36 +317,148 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  // 加载总览数据（首次完成前作为运行模式探针，避免公网首屏闪烁与子视图二次请求）
+  // 加载前台服务可用状态（受防锁死保护；支持 min_revision 强制跨 Worker 直读与短重试防旧快照回退）
   useEffect(() => {
     const controller = new AbortController();
+    let retryTimer: number | null = null;
+    let attempts = 0;
+    const MAX_STALE_RETRIES = 2;
+
+    const fetchStatus = () => {
+      const requiredRev = minServiceRevisionRef.current;
+      api
+        .getServicesStatus({
+          minRevision: requiredRev > 0 ? requiredRev : undefined,
+          signal: controller.signal,
+        })
+        .then((status) => {
+          if (controller.signal.aborted) return;
+          if (!shouldAcceptServicesStatusSnapshot(status.revision, minServiceRevisionRef.current)) {
+            if (attempts < MAX_STALE_RETRIES) {
+              attempts += 1;
+              retryTimer = window.setTimeout(fetchStatus, 250);
+              return;
+            }
+            setServicesSyncWarning(
+              "服务端最新访问策略尚未完全同步到当前节点，请点击右侧按钮重新拉取。"
+            );
+            setServicesLoaded(true);
+            return;
+          }
+          if (status.revision > minServiceRevisionRef.current) {
+            minServiceRevisionRef.current = status.revision;
+          }
+          setServicesSyncWarning(null);
+          setServicesStatus(status);
+          setServicesLoaded(true);
+          if (pendingDataRefreshAfterPolicyRef.current) {
+            pendingDataRefreshAfterPolicyRef.current = false;
+            setRefreshKey((k) => k + 1);
+          }
+        })
+        .catch((err) => {
+          if (isAbortError(err)) return;
+          if (
+            err instanceof ApiError &&
+            err.errorCode === "service_policy_revision_pending" &&
+            attempts < MAX_STALE_RETRIES
+          ) {
+            attempts += 1;
+            retryTimer = window.setTimeout(fetchStatus, 250);
+            return;
+          }
+          if (minServiceRevisionRef.current > 0) {
+            setServicesSyncWarning(
+              err instanceof Error
+                ? `服务策略同步未完成（${err.message}），请点击重新拉取。`
+                : "服务策略同步未完成，请点击重新拉取。"
+            );
+          }
+          setServicesLoaded(true);
+        });
+    };
+
+    fetchStatus();
+    return () => {
+      controller.abort();
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, [servicesRefreshTick, refreshKey]);
+
+  // 独立加载总览数据：仅驱动总览页与顶栏统计，不阻塞 ?tab=trends / ?tab=traders / ?tab=admin 等其他页面
+  useEffect(() => {
+    if (!servicesLoaded) return;
+    if (overviewAccessState !== "ok") {
+      setOverviewLoading(false);
+      setOverviewError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setOverviewLoading(true);
     if (!overviewLoadedRef.current) {
-      setInitialError(null);
+      setOverviewError(null);
     }
 
     api
-      .getOverview(mode, controller.signal)
+      .getOverview(effectiveMode, controller.signal)
       .then((data) => {
         setOverview(data);
-        setInitialError(null);
+        setOverviewError(null);
       })
       .catch((err) => {
         if (isAbortError(err)) return;
+        if (
+          err instanceof ApiError &&
+          (isPolicyRejectionErrorCode(err.errorCode) || err.status === 401)
+        ) {
+          // 明确命中策略停用或鉴权变更时刷新服务状态，转由受限状态卡片接管
+          setServicesRefreshTick((k) => k + 1);
+          setOverviewError(null);
+          return;
+        }
         const msg = err instanceof Error ? err.message : "加载总览失败";
         if (!overviewLoadedRef.current) {
-          setInitialError(msg);
-        } else {
+          setOverviewError(msg);
+        } else if (activeTabRef.current === "overview") {
           notify(msg, true);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setOverviewLoading(false);
         }
       });
 
     return () => {
       controller.abort();
     };
-  }, [mode, refreshKey, notify]);
+  }, [effectiveMode, refreshKey, servicesLoaded, overviewAccessState, notify]);
+
+  const refreshServicesStatus = useCallback(() => {
+    setServicesRefreshTick((k) => k + 1);
+  }, []);
 
   const bumpAll = useCallback(() => {
     setRefreshKey((k) => k + 1);
+  }, []);
+
+  const handleServicePolicyChanged = useCallback((nextRevision?: number) => {
+    if (
+      typeof nextRevision === "number" &&
+      Number.isFinite(nextRevision) &&
+      nextRevision > minServiceRevisionRef.current
+    ) {
+      minServiceRevisionRef.current = nextRevision;
+    }
+    pendingDataRefreshAfterPolicyRef.current = true;
+    setServicesRefreshTick((k) => k + 1);
+  }, []);
+
+  const handleAuthChanged = useCallback(() => {
+    pendingDataRefreshAfterPolicyRef.current = true;
+    setServicesRefreshTick((k) => k + 1);
   }, []);
 
   const handlePrefsChanged = useCallback(() => {
@@ -638,7 +800,7 @@ export default function App() {
             <div>
               <div className="brand-title">
                 VPS 行情雷达
-                {isBootReady && (
+                {overview && (
                   <span className={`status-pill ${overview.llm_enabled ? "llm-on" : ""}`}>
                     <Sparkles size={11} />
                     {overview.llm_enabled ? `AI 增强 (${overview.llm_model})` : "规则解析模式"}
@@ -669,8 +831,8 @@ export default function App() {
 
             {!isBootReady ? (
               <span className="status-pill mono">
-                <span className={`status-dot ${initialError ? "error" : ""}`} />
-                {initialError ? "雷达服务连接失败" : "正在连接雷达服务..."}
+                <span className="status-dot" />
+                正在连接雷达服务...
               </span>
             ) : (
               <>
@@ -758,59 +920,71 @@ export default function App() {
         </div>
       </header>
 
-      {/* 主视图 Tab 导航 */}
+      {/* 主视图 Tab 导航（按服务模块开关动态显示，管理后台始终可见） */}
       <nav className="tabbar-wrap">
         <div className="tabbar">
-          <button
-            className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
-            onClick={() => handleSelectTab("overview")}
-          >
-            <Activity size={14} />
-            总览预警
-            {isBootReady && unreadCount > 0 && !publicMode && (
-              <span className="tab-badge">{unreadCount}</span>
-            )}
-          </button>
+          {isTabVisibleInNav("overview") && (
+            <button
+              className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
+              onClick={() => handleSelectTab("overview")}
+            >
+              <Activity size={14} />
+              总览预警
+              {overview && unreadCount > 0 && alertsReadCap.use_server_storage && (
+                <span className="tab-badge">{unreadCount}</span>
+              )}
+            </button>
+          )}
 
-          <button
-            className={`tab-btn ${activeTab === "trends" ? "active" : ""}`}
-            onClick={() => handleSelectTab("trends")}
-          >
-            <TrendingUp size={14} />
-            价格趋势
-          </button>
+          {isTabVisibleInNav("trends") && (
+            <button
+              className={`tab-btn ${activeTab === "trends" ? "active" : ""}`}
+              onClick={() => handleSelectTab("trends")}
+            >
+              <TrendingUp size={14} />
+              价格趋势
+            </button>
+          )}
 
-          <button
-            className={`tab-btn ${activeTab === "traders" ? "active" : ""}`}
-            onClick={() => handleSelectTab("traders")}
-          >
-            <ShieldAlert size={14} />
-            倒手雷达榜
-          </button>
+          {isTabVisibleInNav("traders") && (
+            <button
+              className={`tab-btn ${activeTab === "traders" ? "active" : ""}`}
+              onClick={() => handleSelectTab("traders")}
+            >
+              <ShieldAlert size={14} />
+              倒手雷达榜
+            </button>
+          )}
 
-          <button
-            className={`tab-btn ${activeTab === "timeline" ? "active" : ""}`}
-            onClick={() => handleSelectTab("timeline")}
-          >
-            <UserSearch size={14} />
-            查人时间线
-          </button>
+          {isTabVisibleInNav("timeline") && (
+            <button
+              className={`tab-btn ${activeTab === "timeline" ? "active" : ""}`}
+              onClick={() => handleSelectTab("timeline")}
+            >
+              <UserSearch size={14} />
+              查人时间线
+            </button>
+          )}
 
-          <button
-            className={`tab-btn ${activeTab === "watchlist" ? "active" : ""}`}
-            onClick={() => handleSelectTab("watchlist")}
-          >
-            <Star size={14} />
-            我的关注
-          </button>
+          {isTabVisibleInNav("watchlist") && (
+            <button
+              className={`tab-btn ${activeTab === "watchlist" ? "active" : ""}`}
+              onClick={() => handleSelectTab("watchlist")}
+            >
+              <Star size={14} />
+              我的关注
+            </button>
+          )}
 
-          <button
-            className={`tab-btn ${activeTab === "calculator" ? "active" : ""}`}
-            onClick={() => handleSelectTab("calculator")}
-          >
-            <Calculator size={14} />
-            残值计算器
-          </button>
+          {isTabVisibleInNav("calculator") && (
+            <button
+              className={`tab-btn ${activeTab === "calculator" ? "active" : ""}`}
+              onClick={() => handleSelectTab("calculator")}
+            >
+              <Calculator size={14} />
+              残值计算器
+            </button>
+          )}
 
           <button
             className={`tab-btn ${activeTab === "admin" ? "active" : ""}`}
@@ -833,32 +1007,78 @@ export default function App() {
           </div>
         )}
 
-        {!isBootReady ? (
-          initialError ? (
-            <div className="boot-state-wrap">
-              <div className="panel boot-state-card">
-                <div className="boot-state-icon error">
-                  <AlertCircle size={24} />
-                </div>
-                <h2 className="boot-state-title">无法加载雷达总览数据</h2>
-                <p className="boot-state-desc">{initialError}</p>
-                <button className="btn btn-primary" onClick={bumpAll}>
+        {servicesSyncWarning && (
+          <div className="toast-banner error" role="alert">
+            <span>{servicesSyncWarning}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={refreshServicesStatus}
+            >
+              <RefreshCw size={12} />
+              重新同步策略
+            </button>
+          </div>
+        )}
+
+        {activeRenderMode === "booting" ? (
+          <div className="boot-state-wrap">
+            <div className="panel boot-state-card">
+              <div className="boot-state-icon">
+                <Radar size={24} className="spin" />
+              </div>
+              <h2 className="boot-state-title">正在初始化 VPS 行情雷达</h2>
+              <p className="boot-state-desc">正在同步服务状态与运行模式，请稍候...</p>
+            </div>
+          </div>
+        ) : activeRenderMode === "blocked_disabled" || activeRenderMode === "blocked_admin_only" ? (
+          <div className="boot-state-wrap">
+            <div className="panel boot-state-card svc-blocked-card">
+              <div
+                className={`boot-state-icon ${
+                  activeRenderMode === "blocked_disabled" ? "error" : "warn"
+                }`}
+              >
+                {activeRenderMode === "blocked_disabled" ? <Ban size={24} /> : <Lock size={24} />}
+              </div>
+              <h2 className="boot-state-title">
+                {activeRenderMode === "blocked_disabled"
+                  ? `「${TAB_LABELS[activeTab]}」服务已被管理员临时停用`
+                  : `「${TAB_LABELS[activeTab]}」当前仅限管理员访问`}
+              </h2>
+              <p className="boot-state-desc">
+                {activeRenderMode === "blocked_disabled"
+                  ? "该服务模块已被管理员临时停用，相关接口已暂停响应。您可以切换到其他可用页面，或前往管理后台恢复启用。"
+                  : "该服务当前已被策略限制为仅管理员访问。请先前往管理后台登录管理员账号或配置访问令牌，或切换到其他可用页面。"}
+                {firstAvailableTab === null
+                  ? " 当前所有前台业务视图均不可用，您仍可前往管理后台调整服务开关与访问策略。"
+                  : ""}
+              </p>
+              <div className="svc-blocked-actions">
+                {firstAvailableTab !== null && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => handleSelectTab(firstAvailableTab)}
+                  >
+                    切换到可用页面（{TAB_LABELS[firstAvailableTab]}）
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={firstAvailableTab === null ? "btn btn-primary" : "btn"}
+                  onClick={() => handleSelectTab("admin")}
+                >
+                  <Settings size={14} />
+                  前往管理后台
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={refreshServicesStatus}>
                   <RefreshCw size={14} />
-                  重试加载
+                  刷新状态
                 </button>
               </div>
             </div>
-          ) : (
-            <div className="boot-state-wrap">
-              <div className="panel boot-state-card">
-                <div className="boot-state-icon">
-                  <Radar size={24} className="spin" />
-                </div>
-                <h2 className="boot-state-title">正在初始化 VPS 行情雷达</h2>
-                <p className="boot-state-desc">正在同步实时行情与运行模式，请稍候...</p>
-              </div>
-            </div>
-          )
+          </div>
         ) : (
           <>
             {activeTab === "overview" && (
@@ -866,6 +1086,11 @@ export default function App() {
                 mode={effectiveMode}
                 publicMode={publicMode}
                 overview={overview}
+                overviewLoading={overviewLoading}
+                overviewError={overviewError}
+                onRetryOverview={bumpAll}
+                alertsReadCap={alertsReadCap}
+                showDigest={digestCardVisible}
                 refreshKey={refreshKey}
                 prefsVersion={prefsVersion}
                 onNavigateSku={navigateToSku}
@@ -882,6 +1107,7 @@ export default function App() {
                     <TrendTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      watchlistCap={watchlistCap}
                       theme={theme}
                       initialVendor={trendVendor}
                       initialSkuKey={trendSku}
@@ -901,6 +1127,7 @@ export default function App() {
                     <TradersTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      watchlistCap={watchlistCap}
                       refreshKey={refreshKey}
                       prefsVersion={prefsVersion}
                       onWatchChanged={handlePrefsChanged}
@@ -913,11 +1140,13 @@ export default function App() {
                     <UserTimelineTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      watchlistCap={watchlistCap}
                       theme={theme}
                       selectedUser={selectedUser}
                       refreshKey={refreshKey}
                       onSelectUser={handleSelectUser}
                       onNavigateSku={navigateToSku}
+                      onWatchChanged={handlePrefsChanged}
                       onNotify={notify}
                     />
                   )}
@@ -926,6 +1155,8 @@ export default function App() {
                     <WatchlistTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      watchlistCap={watchlistCap}
+                      serviceRevision={servicesStatus?.revision ?? 0}
                       refreshKey={refreshKey}
                       prefsVersion={prefsVersion}
                       onPrefsChanged={handlePrefsChanged}
@@ -960,6 +1191,8 @@ export default function App() {
                       onClearSyncPending={handleClearSyncPending}
                       onSyncOpStateObserved={applyServerSyncState}
                       onDataChanged={bumpAll}
+                      onServicePolicyChanged={handleServicePolicyChanged}
+                      onAuthChanged={handleAuthChanged}
                       onNotify={notify}
                     />
                   )}
@@ -976,7 +1209,9 @@ export default function App() {
             数据源自 NodeSeek 官方公开 RSS，特征分与标签仅基于公开交易帖统计计算，仅供参考，不构成任何主观定性。
           </span>
           <span className="mono">
-            免登录开放访问 · 关注与已读状态保存于本机浏览器
+            {watchlistCap.use_server_storage && alertsReadCap.use_server_storage
+              ? "服务端持久化存储关注与已读状态"
+              : "免登录开放访问 · 关注与已读状态保存于本机浏览器"}
             {overview?.db_backend ? ` · DB: ${overview.db_backend}` : ""}
           </span>
         </div>

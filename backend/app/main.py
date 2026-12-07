@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Coroutine, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -20,7 +20,8 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy import and_, delete, desc, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -58,6 +59,7 @@ from app.admin_store import (
     RUNTIME_TIMEZONE_MAX_LEN,
     acquire_or_renew_scheduler_lease_with_generation,
     acquire_or_renew_web_scheduler_lease,
+    bump_alerts_read_revision_in_conn,
     bump_watchlist_revision_in_conn,
     create_admin_vendor,
     delete_admin_vendor,
@@ -70,6 +72,7 @@ from app.admin_store import (
     get_llm_usage_summary,
     get_non_vps_keywords_detail,
     get_ops_status,
+    get_persisted_alerts_read_revision,
     get_persisted_catalog_revision,
     get_persisted_digest_revision,
     get_persisted_watchlist_revision,
@@ -158,6 +161,24 @@ from app.db import (
 )
 from app.parser import close_llm_client, debug_parse_trade_post, load_vendor_catalog
 from app.seed import clear_demo_data, load_demo_data
+from app.service_access import (
+    AccessMode,
+    RouteAccessDecision,
+    can_read_watchlist_in_conn,
+    evaluate_route_access,
+    get_admin_services_snapshot,
+    get_public_services_status,
+    get_service_access_snapshot,
+    get_watchlist_server_storage_mode,
+    is_static_protected_route,
+    reset_service_access_policy,
+    resolve_alerts_read_view,
+    resolve_watchlist_read_view,
+    save_service_access_policy,
+    sync_discovered_routes,
+    update_module_enabled,
+    update_route_access,
+)
 
 configure_logging()
 logger = logging.getLogger("nodeseek.radar")
@@ -410,6 +431,24 @@ class AdminChangePasswordBody(BaseModel):
     current_password: str | None = Field(default=None, max_length=256)
     new_password: str = Field(..., min_length=1, max_length=256)
     new_username: str | None = Field(default=None, max_length=128)
+
+
+class ServiceModuleToggleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool = Field(...)
+
+
+class ServiceRouteAccessUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    method: StrictStr = Field(..., min_length=1, max_length=16)
+    path: StrictStr = Field(..., min_length=1, max_length=256)
+    access_mode: Literal["public", "admin_only", "disabled"] | None = Field(...)
+
+
+class ServiceAccessBulkUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    modules: dict[str, StrictBool] = Field(...)
+    routes: dict[str, Literal["public", "admin_only", "disabled"] | None] = Field(...)
 
 
 _CSRF_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -741,13 +780,71 @@ def _require_admin(
 require_admin = _require_admin
 
 
-def require_local_state_write() -> None:
-    """公开模式禁止修改服务端全局已读/关注状态，访客状态由浏览器 localStorage 独立保存。"""
-    if is_public_mode():
-        raise HTTPException(
-            status_code=403,
-            detail="公开模式不修改服务端全局状态，关注与已读状态仅保存在当前浏览器本地",
-        )
+def _is_request_admin_silent(request: Request) -> bool:
+    """
+    静默检测当前请求是否具备有效管理员身份：
+    - 绝不触发防爆破计数、绝不抛出 401/403/429；
+    - 供 GET /api/services/status 与 GET /api/watchlist 联动使用。
+    """
+    expected_token = get_admin_token()
+    token_configured = bool(expected_token)
+    try:
+        account = get_admin_account()
+    except (SQLAlchemyError, AdminStorageError):
+        return False
+    account_configured = account is not None
+
+    if not account_configured and not token_configured:
+        return not is_public_mode()
+
+    provided_token = _extract_admin_token(
+        request.headers.get("x-admin-token"),
+        request.headers.get("authorization"),
+    )
+    if provided_token and token_configured and _tokens_match(provided_token, expected_token):
+        return True
+
+    raw_cookie = (request.cookies.get(ADMIN_SESSION_COOKIE_NAME) or "").strip()
+    if account_configured and raw_cookie:
+        try:
+            valid_session = get_admin_session(raw_cookie)
+        except (SQLAlchemyError, AdminStorageError):
+            return False
+        if valid_session is not None and not valid_session.get("must_change_password"):
+            return True
+
+    return False
+
+
+def require_local_state_write(request: Request = None) -> None:  # type: ignore[assignment]
+    """
+    公开模式下本地状态写接口（预警已读 / 关注列表写操作）守卫：
+    - PUBLIC_MODE=0：默认放行；
+    - PUBLIC_MODE=1 且未在服务访问控制中心覆盖该路由：保持原有 403 行为（仅浏览器本地存储）；
+    - PUBLIC_MODE=1 且管理员显式覆盖为 'public'：放行服务端写入；
+    - PUBLIC_MODE=1 且管理员显式覆盖为 'admin_only'：ServiceAccessRoute 已完成管理员鉴权与 CSRF 校验，此处放行。
+    """
+    if not is_public_mode():
+        return
+
+    decision: RouteAccessDecision | None = (
+        getattr(request.state, "service_access_decision", None) if request is not None else None
+    )
+    if decision is not None and decision.override_access in ("public", "admin_only"):
+        if decision.override_access == "admin_only":
+            # 双重兜底：确保一定已通过管理员鉴权
+            if getattr(request.state, "admin_auth", None) is None:
+                _require_admin(
+                    request,
+                    request.headers.get("x-admin-token"),
+                    request.headers.get("authorization"),
+                )
+        return
+
+    raise HTTPException(
+        status_code=403,
+        detail="公开模式不修改服务端全局状态，关注与已读状态仅保存在当前浏览器本地",
+    )
 
 
 _SCHEDULER_SIGNAL_LOCK = threading.Lock()
@@ -1260,11 +1357,132 @@ async def lifespan(_app: FastAPI):
         dispose_all_engines()
 
 
+def _dependant_has_admin_guard(dependant: Any) -> bool:
+    if dependant is None:
+        return False
+    if getattr(dependant, "call", None) in (_require_admin, require_admin):
+        return True
+    for sub in getattr(dependant, "dependencies", ()) or ():
+        if _dependant_has_admin_guard(sub):
+            return True
+    return False
+
+
+def _parse_min_revision_query(request: Request) -> int | None:
+    raw = request.query_params.get("min_revision")
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not cleaned.isdigit():
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+class ServiceAccessRoute(APIRoute):
+    """
+    基于已匹配 FastAPI 路由模板（self.path）的动态服务访问控制拦截器：
+    - 规避路径参数编码/路径穿越绕过；
+    - 优先解析合法非负 min_revision 并刷新策略快照挂载到 request.state，确保守卫与业务处理共用同一份快照；
+    - 强制执行模块启停、单接口停用与动态 admin_only 鉴权；
+    - 原路由已挂 Depends(_require_admin) 时不重复执行鉴权，避免防爆破计数翻倍。
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_route_handler = super().get_route_handler()
+        route_path = self.path
+        has_native_admin_dep = _dependant_has_admin_guard(self.dependant)
+
+        async def custom_route_handler(request: Request) -> Response:
+            method = request.method.upper()
+            if method == "OPTIONS" or not route_path.startswith("/api/"):
+                return await original_route_handler(request)
+
+            min_rev = _parse_min_revision_query(request)
+
+            if is_static_protected_route(method, route_path):
+                if route_path == "/api/services/status" and min_rev is not None:
+                    snapshot = await run_in_threadpool(
+                        get_service_access_snapshot, min_revision=min_rev
+                    )
+                    if not snapshot.revision_known or snapshot.revision < min_rev:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "detail": "服务策略版本正在跨进程同步，请稍后重试",
+                                "error_code": "service_policy_revision_pending",
+                                "current_revision": snapshot.revision if snapshot.revision_known else 0,
+                                "required_revision": min_rev,
+                            },
+                            headers={"Cache-Control": "no-store", "Retry-After": "1"},
+                        )
+                    request.state.service_access_snapshot = snapshot
+                return await original_route_handler(request)
+
+            snapshot = await run_in_threadpool(
+                get_service_access_snapshot, min_revision=min_rev
+            )
+            if min_rev is not None and (not snapshot.revision_known or snapshot.revision < min_rev):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "服务策略版本正在跨进程同步，请稍后重试",
+                        "error_code": "service_policy_revision_pending",
+                        "current_revision": snapshot.revision if snapshot.revision_known else 0,
+                        "required_revision": min_rev,
+                    },
+                    headers={"Cache-Control": "no-store", "Retry-After": "1"},
+                )
+
+            request.state.service_access_snapshot = snapshot
+            decision = evaluate_route_access(method, route_path, snapshot=snapshot)
+            request.state.service_access_decision = decision
+
+            if decision.protected:
+                return await original_route_handler(request)
+
+            if not decision.module_enabled:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": f"服务模块「{decision.module_label}」已被管理员临时停用",
+                        "error_code": "service_module_disabled",
+                        "module_id": decision.module_id,
+                    },
+                )
+
+            if decision.effective_access == "disabled":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": f"接口「{decision.route_label}」已被管理员临时停用",
+                        "error_code": "service_route_disabled",
+                        "module_id": decision.module_id,
+                    },
+                )
+
+            if decision.effective_access == "admin_only" and not has_native_admin_dep:
+                await run_in_threadpool(
+                    _require_admin,
+                    request,
+                    request.headers.get("x-admin-token"),
+                    request.headers.get("authorization"),
+                )
+
+            return await original_route_handler(request)
+
+        return custom_route_handler
+
+
 app = FastAPI(
     title="VPS 行情雷达 API",
     version="0.2.0",
     lifespan=lifespan,
 )
+app.router.route_class = ServiceAccessRoute
 
 cors_origins = get_cors_origins()
 app.add_middleware(
@@ -1379,15 +1597,52 @@ def api_health():
     }
 
 
+@app.get("/api/services/status")
+def api_services_status(
+    request: Request,
+    response: Response,
+    min_revision: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
+    """
+    公开只读服务可用性探针（永久受保护不可停用）：
+    静默判定当前请求是否具备管理员身份，绝不在无效凭证时写防爆破计数或抛 401。
+    支持 min_revision 参数在跨 Worker 策略写入后强制直读最新数据库修订。
+    """
+    response.headers["Cache-Control"] = "no-store"
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    return get_public_services_status(
+        is_admin=is_admin,
+        min_revision=min_revision,
+        snapshot=snapshot,
+    )
+
+
 @app.get("/api/overview")
-def api_overview(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
+def api_overview(
+    request: Request,
+    response: Response,
+    mode: str = Query("all", pattern="^(all|real|demo)$"),
+) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_alerts, alerts_identity_sensitive = resolve_alerts_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if alerts_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
     cat_rev = get_persisted_catalog_revision()
+    alerts_rev = get_persisted_alerts_read_revision() if use_server_alerts else 0
     rt_cfg = get_effective_runtime_settings()
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
-    cache_key = f"overview:{effective_mode}:{public}:rev={cat_rev}:mw={mw_days}:tz={tz_name}"
+    cache_key = (
+        f"overview:{effective_mode}:{public}:sa={int(use_server_alerts)}:"
+        f"ar={alerts_rev}:rev={cat_rev}:mw={mw_days}:tz={tz_name}"
+    )
 
     def _load() -> dict[str, Any]:
         llm_cfg = get_effective_ai_config()
@@ -1395,7 +1650,7 @@ def api_overview(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[
             data = get_overview(
                 conn,
                 mode=effective_mode,
-                public_mode=public,
+                public_mode=not use_server_alerts,
                 runtime_settings=rt_cfg,
             )
         data["sync_meta"] = _sanitize_sync_meta(data.get("sync_meta"))
@@ -2077,6 +2332,65 @@ def api_admin_reset_runtime_settings() -> dict[str, Any]:
     return reset
 
 
+@app.get("/api/admin/settings/services", dependencies=[Depends(_require_admin)])
+def api_admin_get_service_access() -> dict[str, Any]:
+    return get_admin_services_snapshot(force_refresh=True)
+
+
+@app.put("/api/admin/settings/services", dependencies=[Depends(_require_admin)])
+def api_admin_save_service_access(body: ServiceAccessBulkUpdateBody) -> dict[str, Any]:
+    try:
+        return save_service_access_policy(modules=body.modules, routes=body.routes)
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.patch(
+    "/api/admin/settings/services/modules/{module_id}",
+    dependencies=[Depends(_require_admin)],
+)
+def api_admin_toggle_service_module(
+    module_id: str,
+    body: ServiceModuleToggleBody,
+) -> dict[str, Any]:
+    try:
+        return update_module_enabled(module_id, body.enabled)
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AdminNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.patch("/api/admin/settings/services/routes", dependencies=[Depends(_require_admin)])
+def api_admin_update_service_route(body: ServiceRouteAccessUpdateBody) -> dict[str, Any]:
+    try:
+        return update_route_access(body.method, body.path, body.access_mode)
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AdminNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post("/api/admin/settings/services/reset", dependencies=[Depends(_require_admin)])
+def api_admin_reset_service_access() -> dict[str, Any]:
+    try:
+        return reset_service_access_policy()
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 @app.post("/api/admin/digests/generate", dependencies=[Depends(_require_admin)])
 async def api_admin_generate_digest(body: DigestGenerateBody) -> dict[str, Any]:
     if body.is_demo is not None:
@@ -2239,18 +2553,31 @@ async def api_admin_reparse(
 
 @app.get("/api/skus")
 def api_skus(
+    request: Request,
+    response: Response,
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     vendor: str | None = Query(None, max_length=64),
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_wl, wl_identity_sensitive = resolve_watchlist_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if wl_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
     vendor_clean = vendor.strip() if vendor else None
     cat_rev = get_persisted_catalog_revision()
-    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
     rt_cfg = get_effective_runtime_settings()
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
-    cache_key = f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:cr={cat_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
+    cache_key = (
+        f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:sw={int(use_server_wl)}:"
+        f"cr={cat_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
+    )
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2258,7 +2585,7 @@ def api_skus(
                 conn,
                 mode=effective_mode,
                 vendor=vendor_clean,
-                public_mode=public,
+                public_mode=not use_server_wl,
                 runtime_settings=rt_cfg,
             )
         return {"items": items}
@@ -2284,6 +2611,8 @@ def _contains_forbidden_text(val: str, *, forbid_html_quotes: bool = False) -> b
 
 @app.get("/api/skus/compare", dependencies=[Depends(_RL_PUBLIC_COMPARE)])
 def api_skus_compare(
+    request: Request,
+    response: Response,
     skus: str = Query(..., min_length=1, max_length=600),
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     metric: str = Query("net_premium", pattern="^(net_premium|ask_price)$"),
@@ -2306,11 +2635,19 @@ def api_skus_compare(
 
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_wl, wl_identity_sensitive = resolve_watchlist_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if wl_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
     rt_cfg = get_effective_runtime_settings()
     tz_name = str(rt_cfg["display_timezone"])
     mw_days = int(rt_cfg["median_window_days"])
     skus_sorted = sorted(sku_list)
-    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2320,13 +2657,14 @@ def api_skus_compare(
                 mode=effective_mode,
                 metric=metric,
                 days=days,
-                public_mode=public,
+                public_mode=not use_server_wl,
                 runtime_settings=rt_cfg,
             )
 
     if days in (0, 7, 30, 90):
         cache_key = (
-            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:{tz_name}:mw={mw_days}:wr={wl_rev}"
+            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:"
+            f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}"
         )
         cached = api_cache.get_or_set(
             cache_key,
@@ -2351,6 +2689,8 @@ def api_skus_compare(
 
 @app.get("/api/skus/{sku_key:path}/trend")
 def api_sku_trend(
+    request: Request,
+    response: Response,
     sku_key: str,
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     metric: str = Query("net_premium", pattern="^(net_premium|ask_price)$"),
@@ -2359,11 +2699,22 @@ def api_sku_trend(
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_wl, wl_identity_sensitive = resolve_watchlist_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if wl_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
     rt_cfg = get_effective_runtime_settings()
     tz_name = str(rt_cfg["display_timezone"])
     mw_days = int(rt_cfg["median_window_days"])
-    wl_rev = 0 if public else get_persisted_watchlist_revision()
-    cache_key = f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:{tz_name}:mw={mw_days}:wr={wl_rev}"
+    wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
+    cache_key = (
+        f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:"
+        f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}"
+    )
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2374,7 +2725,7 @@ def api_sku_trend(
                 metric=metric,
                 days=days,
                 limit=limit,
-                public_mode=public,
+                public_mode=not use_server_wl,
                 runtime_settings=rt_cfg,
             )
 
@@ -2387,6 +2738,8 @@ def api_sku_trend(
 
 @app.get("/api/traders", dependencies=[Depends(_RL_PUBLIC_TRADERS)])
 def api_traders(
+    request: Request,
+    response: Response,
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     only_watched: bool = Query(False),
     q: str = Query("", max_length=120),
@@ -2399,7 +2752,15 @@ def api_traders(
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    server_only_watched = only_watched and not public
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_wl, wl_identity_sensitive = resolve_watchlist_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if wl_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
+    server_only_watched = only_watched and use_server_wl
 
     creator_list: list[str] | None = None
     if creator is not None or creators is not None:
@@ -2430,7 +2791,7 @@ def api_traders(
         creator_list = parsed_creators
 
     q_clean = q.strip()
-    wl_rev = 0 if public else get_persisted_watchlist_revision()
+    wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2438,7 +2799,7 @@ def api_traders(
                 conn,
                 mode=effective_mode,
                 only_watched=server_only_watched,
-                public_mode=public,
+                public_mode=not use_server_wl,
                 q=q_clean,
                 risk_level=risk_level,
                 sort=sort,
@@ -2458,7 +2819,7 @@ def api_traders(
 
     cache_key = (
         f"traders:{effective_mode}:{server_only_watched}:{risk_level}:{sort}:"
-        f"p={page}:ps={page_size}:{public}:wr={wl_rev}"
+        f"p={page}:ps={page_size}:{public}:sw={int(use_server_wl)}:wr={wl_rev}"
     )
     return api_cache.get_or_set(cache_key, _load)
 
@@ -2542,17 +2903,32 @@ def api_users_search(
 
 @app.get("/api/users/{creator}")
 def api_user_profile(
+    request: Request,
+    response: Response,
     creator: str,
     mode: str = Query("all", pattern="^(all|real|demo)$"),
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    wl_rev = 0 if public else get_persisted_watchlist_revision()
-    cache_key = f"user:{creator}:{effective_mode}:{public}:wr={wl_rev}"
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_wl, wl_identity_sensitive = resolve_watchlist_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if wl_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
+    wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
+    cache_key = f"user:{creator}:{effective_mode}:{public}:sw={int(use_server_wl)}:wr={wl_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
-            return get_user_profile(conn, creator=creator, mode=effective_mode, public_mode=public)
+            return get_user_profile(
+                conn,
+                creator=creator,
+                mode=effective_mode,
+                public_mode=not use_server_wl,
+            )
 
     return api_cache.get_or_set(
         cache_key,
@@ -2567,6 +2943,8 @@ def api_user_profile(
 
 @app.get("/api/alerts")
 def api_alerts(
+    request: Request,
+    response: Response,
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     alert_type: str | None = Query(
         None,
@@ -2578,9 +2956,21 @@ def api_alerts(
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
-    # 公开模式下由前端 localStorage 管理个人已读过滤，服务端不读取也不透出全局已读状态
-    server_is_read = None if public else is_read
-    cache_key = f"alerts:{effective_mode}:{alert_type or 'all'}:{severity or 'all'}:{server_is_read or 'all'}:{limit}:{public}"
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    use_server_alerts, alerts_identity_sensitive = resolve_alerts_read_view(
+        is_admin=is_admin,
+        snapshot=snapshot,
+    )
+    if alerts_identity_sensitive:
+        response.headers["Cache-Control"] = "no-store"
+    alerts_rev = get_persisted_alerts_read_revision() if use_server_alerts else 0
+    # 仅当当前调用方启用了服务端已读能力时，才读取与过滤服务端全局 is_read 状态
+    server_is_read = is_read if use_server_alerts else None
+    cache_key = (
+        f"alerts:{effective_mode}:{alert_type or 'all'}:{severity or 'all'}:"
+        f"{server_is_read or 'all'}:{limit}:{public}:sa={int(use_server_alerts)}:ar={alerts_rev}"
+    )
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2591,7 +2981,7 @@ def api_alerts(
                 severity=severity,
                 is_read=server_is_read,
                 limit=limit,
-                public_mode=public,
+                public_mode=not use_server_alerts,
             )
 
     return api_cache.get_or_set(cache_key, _load)
@@ -2600,25 +2990,39 @@ def api_alerts(
 @app.post("/api/alerts/{alert_id}/read", dependencies=[Depends(require_local_state_write)])
 def api_alert_mark_read(alert_id: int, body: ReadStatusBody | None = None) -> dict[str, Any]:
     val = True if body is None else body.is_read
-    with get_conn() as conn:
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
         updated = mark_alert_read(conn, alert_id=alert_id, is_read=val)
         if updated == 0:
             raise HTTPException(status_code=404, detail="预警不存在")
+        bump_alerts_read_revision_in_conn(conn)
     api_cache.clear()
     return {"status": "ok", "id": alert_id, "is_read": val}
 
 
 @app.post("/api/alerts/read-all", dependencies=[Depends(require_local_state_write)])
 def api_alerts_read_all(mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
-    with get_conn() as conn:
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
         updated = mark_all_alerts_read(conn, mode=mode)
+        bump_alerts_read_revision_in_conn(conn)
     api_cache.clear()
     return {"status": "ok", "updated": updated}
 
 
 @app.get("/api/watchlist")
-def api_watchlist_list() -> dict[str, Any]:
-    if is_public_mode():
+def api_watchlist_list(
+    request: Request,
+    response: Response,
+    min_revision: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    is_admin = _is_request_admin_silent(request)
+    snapshot = getattr(request.state, "service_access_snapshot", None)
+    storage_mode = get_watchlist_server_storage_mode(
+        is_admin=is_admin,
+        min_revision=min_revision,
+        snapshot=snapshot,
+    )
+    if storage_mode != "server":
         return {"items": [], "storage": "browser_local"}
     with get_conn() as conn:
         rows = conn.execute(select(watchlist).order_by(desc(watchlist.c.created_at))).mappings().all()
@@ -2652,7 +3056,12 @@ def api_watchlist_add(body: WatchlistCreateBody) -> dict[str, Any]:
 
 
 @app.post("/api/watchlist/import", dependencies=[Depends(require_local_state_write)])
-def api_watchlist_import(body: WatchlistImportBody) -> dict[str, Any]:
+def api_watchlist_import(
+    request: Request,
+    response: Response,
+    body: WatchlistImportBody,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     if body.mode == "replace" and (body.skus is None or body.users is None):
         raise HTTPException(
             status_code=422,
@@ -2702,6 +3111,8 @@ def api_watchlist_import(body: WatchlistImportBody) -> dict[str, Any]:
         for u in clean_users
     ]
 
+    is_admin = _is_request_admin_silent(request)
+
     with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
         if body.mode == "replace":
             conn.execute(delete(watchlist))
@@ -2715,11 +3126,18 @@ def api_watchlist_import(body: WatchlistImportBody) -> dict[str, Any]:
                 )
                 conn.execute(stmt)
         bump_watchlist_revision_in_conn(conn, now_iso)
-        rows = conn.execute(select(watchlist).order_by(desc(watchlist.c.created_at))).mappings().all()
+        # 在同一 ADVISORY_LOCK_ADMIN 写事务内直读最新策略，不依赖可能过期的进程内缓存
+        allow_read_items = can_read_watchlist_in_conn(conn, is_admin=is_admin)
+        rows = (
+            conn.execute(select(watchlist).order_by(desc(watchlist.c.created_at))).mappings().all()
+            if allow_read_items
+            else []
+        )
 
     api_cache.clear()
     return {
         "items": [dict(r) for r in rows],
+        "items_redacted": not allow_read_items,
         "storage": "server",
         "imported_skus": len(clean_skus),
         "imported_users": len(clean_users),
@@ -2834,3 +3252,6 @@ def serve_spa(full_path: str):
         "name": "VPS 行情雷达 API",
         "message": "前端尚未构建（frontend/dist 不存在），请运行 npm run build 或 docker compose up --build。",
     }
+
+
+sync_discovered_routes(app)

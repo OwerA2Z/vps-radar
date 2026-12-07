@@ -790,6 +790,7 @@ export type WatchlistImportMode = "merge" | "replace";
 
 export interface WatchlistImportResponse {
   items: WatchlistRecord[];
+  items_redacted?: boolean;
   storage: "server";
   imported_skus: number;
   imported_users: number;
@@ -1010,4 +1011,105 @@ export interface AdminRuntimeSettingsUpdatePayload {
   rss_url: string;
   display_timezone: string;
   session_ttl_hours: number;
+}
+
+// ==================== 服务模块与 API 接口访问控制中心 ====================
+
+export type ServiceAccessMode = "public" | "admin_only" | "disabled";
+export type ServiceMinAccessMode = "public" | "admin_only";
+
+export interface PublicServiceModuleStatus {
+  enabled: boolean;
+  frontend_tab: TabId | null;
+  label: string;
+  accessible: boolean;
+  effective_access: ServiceAccessMode;
+}
+
+export interface WatchlistCapability {
+  readable: boolean;
+  can_create: boolean;
+  can_import: boolean;
+  can_delete: boolean;
+  use_server_storage: boolean;
+}
+
+export interface AlertsReadCapability {
+  use_server_storage: boolean;
+  can_mark_read: boolean;
+  can_mark_all_read: boolean;
+}
+
+export interface ServiceCapabilities {
+  watchlist: WatchlistCapability;
+  alerts_read: AlertsReadCapability;
+  digest_card_visible: boolean;
+}
+
+export interface ServicesStatusResponse {
+  is_admin: boolean;
+  public_mode: boolean;
+  revision: number;
+  modules: Record<string, PublicServiceModuleStatus>;
+  capabilities?: ServiceCapabilities;
+}
+
+export interface AdminServiceModuleItem {
+  module_id: string;
+  label: string;
+  description: string;
+  category: "frontend" | "ops" | "core";
+  frontend_tab: TabId | null;
+  enabled: boolean;
+  default_enabled: boolean;
+  protected: boolean;
+  customized: boolean;
+  route_count: number;
+  customized_route_count: number;
+}
+
+export interface AdminServiceRouteItem {
+  key: string;
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | string;
+  path: string;
+  module_id: string;
+  module_label: string;
+  module_enabled: boolean;
+  label: string;
+  description: string;
+  default_access: ServiceMinAccessMode;
+  override_access: ServiceAccessMode | null;
+  effective_access: ServiceAccessMode;
+  min_access: ServiceMinAccessMode;
+  protected: boolean;
+  customized: boolean;
+  local_state_write: boolean;
+}
+
+export interface AdminServicesSummary {
+  total_modules: number;
+  disabled_modules: number;
+  total_routes: number;
+  customized_modules: number;
+  customized_routes: number;
+  customized_total: number;
+  disabled_routes: number;
+  admin_only_routes: number;
+  public_routes: number;
+}
+
+export interface AdminServicesResponse {
+  revision: number;
+  updated_at: string | null;
+  source: "default" | "db" | "error";
+  corrupted?: boolean;
+  public_mode: boolean;
+  summary: AdminServicesSummary;
+  modules: AdminServiceModuleItem[];
+  routes: AdminServiceRouteItem[];
+}
+
+export interface AdminServiceBulkUpdatePayload {
+  modules: Record<string, boolean>;
+  routes: Record<string, ServiceAccessMode | null>;
 }

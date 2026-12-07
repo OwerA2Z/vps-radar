@@ -7,6 +7,7 @@ from app.cache import api_cache
 from app.db import dispose_all_engines
 from app.parser import close_llm_client
 from app.rate_limit import reset_rate_limiter
+from app.service_access import invalidate_service_access_cache
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +51,7 @@ def _isolate_test_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("RADAR_DB_PATH", str(tmp_path / "isolated_default.db"))
     invalidate_vendor_catalog_cache()
     invalidate_fx_rates_cache()
+    invalidate_service_access_cache()
     dispose_all_engines()
     close_llm_client()
     api_cache.clear()

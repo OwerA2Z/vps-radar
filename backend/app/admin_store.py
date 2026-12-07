@@ -109,6 +109,7 @@ _SUB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VENDOR_SEEDED_KEY = "vendor_catalog_seeded"
 VENDOR_REVISION_KEY = "vendor_catalog_revision"
 WATCHLIST_REVISION_KEY = "watchlist_revision"
+ALERTS_READ_REVISION_KEY = "alerts_read_revision"
 OPS_STATE_KEY_PREFIX = "ops_state:"
 VALID_OP_NAMES = ("sync", "reparse")
 DEFAULT_OP_LEASE_SECONDS = 120
@@ -2146,6 +2147,11 @@ def get_persisted_watchlist_revision(db_path: Path | None = None) -> int:
     return _read_persisted_revision(WATCHLIST_REVISION_KEY, db_path=db_path)
 
 
+def get_persisted_alerts_read_revision(db_path: Path | None = None) -> int:
+    """轻量单值读取当前持久化的预警已读状态版本号（用于多进程 API 缓存键）。"""
+    return _read_persisted_revision(ALERTS_READ_REVISION_KEY, db_path=db_path)
+
+
 def get_persisted_digest_revision(db_path: Path | None = None) -> int:
     """轻量单值读取当前持久化的行情简报版本号（用于多进程 API 缓存键）。"""
     return _read_persisted_revision(DIGEST_REVISION_KEY, db_path=db_path)
@@ -2195,6 +2201,35 @@ def bump_watchlist_revision_in_conn(conn: Connection, now_iso: str | None = None
     next_rev = current + 1
     stmt = dialect_insert(conn, app_settings).values(
         key=WATCHLIST_REVISION_KEY,
+        value_json=str(next_rev),
+        updated_at=ts,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["key"],
+        set_={
+            "value_json": stmt.excluded.value_json,
+            "updated_at": stmt.excluded.updated_at,
+        },
+    )
+    conn.execute(stmt)
+    return next_rev
+
+
+def bump_alerts_read_revision_in_conn(conn: Connection, now_iso: str | None = None) -> int:
+    """在当前写事务内原子递增 app_settings['alerts_read_revision']。"""
+    ts = now_iso or _now_iso()
+    row = conn.execute(
+        select(app_settings.c.value_json).where(app_settings.c.key == ALERTS_READ_REVISION_KEY)
+    ).first()
+    current = 0
+    if row and row[0] is not None:
+        try:
+            current = int(json.loads(str(row[0])))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            current = 0
+    next_rev = current + 1
+    stmt = dialect_insert(conn, app_settings).values(
+        key=ALERTS_READ_REVISION_KEY,
         value_json=str(next_rev),
         updated_at=ts,
     )

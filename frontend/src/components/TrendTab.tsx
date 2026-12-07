@@ -23,6 +23,7 @@ import type {
   SkuTrendResponse,
   TrendDays,
   VendorMeta,
+  WatchlistCapability,
 } from "../types";
 import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
 import { EChartBox, type RadarChartOption } from "./EChartBox";
@@ -87,6 +88,7 @@ function createAxisDateFormatter(timeZone?: string): (value: number) => string {
 interface TrendTabProps {
   mode: DataMode;
   publicMode: boolean;
+  watchlistCap?: WatchlistCapability;
   theme: ThemeMode;
   initialVendor: string;
   initialSkuKey: string | null;
@@ -107,6 +109,7 @@ interface TrendTabProps {
 export function TrendTab({
   mode,
   publicMode,
+  watchlistCap,
   theme,
   initialVendor,
   initialSkuKey,
@@ -120,6 +123,15 @@ export function TrendTab({
   onWatchChanged,
   onNotify,
 }: TrendTabProps) {
+  const effectiveWatchlistCap: WatchlistCapability = watchlistCap ?? {
+    readable: true,
+    can_create: !publicMode,
+    can_import: !publicMode,
+    can_delete: !publicMode,
+    use_server_storage: !publicMode,
+  };
+  const useLocalWatchlist = !effectiveWatchlistCap.use_server_storage;
+
   const [vendors, setVendors] = useState<VendorMeta[]>([]);
   const [selectedVendor, setSelectedVendor] = useState<string>(initialVendor || "ALL");
   const [skus, setSkus] = useState<SkuSummary[]>([]);
@@ -413,17 +425,22 @@ export function TrendTab({
   );
 
   const isCurrentWatched = activeTrend
-    ? publicMode
+    ? useLocalWatchlist
       ? watchedSkus.has(activeTrend.sku.sku_key)
       : Boolean(activeTrend.sku.is_watched)
     : false;
+  const canToggleCurrentWatch = useLocalWatchlist
+    ? true
+    : isCurrentWatched
+      ? effectiveWatchlistCap.can_delete
+      : effectiveWatchlistCap.can_create;
 
   const toggleWatchSku = async () => {
     if (!activeTrend || watchBusy || loadingTrend) return;
     const skuKey = activeTrend.sku.sku_key;
     const skuLabel = activeTrend.sku.sku_label;
 
-    if (publicMode) {
+    if (useLocalWatchlist) {
       try {
         const nextWatched = localPrefs.toggleWatchedSku(skuKey);
         setWatchedSkus(localPrefs.getWatchedSkus());
@@ -436,6 +453,14 @@ export function TrendTab({
     }
 
     const nextWatched = !isCurrentWatched;
+    if (nextWatched && !effectiveWatchlistCap.can_create) {
+      onNotify("添加关注接口当前未开放写入权限", true);
+      return;
+    }
+    if (!nextWatched && !effectiveWatchlistCap.can_delete) {
+      onNotify("移除关注接口当前未开放写入权限", true);
+      return;
+    }
     setWatchBusy(true);
     try {
       if (nextWatched) {
@@ -573,7 +598,7 @@ export function TrendTab({
     const q = skuSearch.trim().toLowerCase();
     const filtered = skus.filter((sku) => {
       if (onlyWatchedSkus) {
-        const isWatched = publicMode ? watchedSkus.has(sku.sku_key) : Boolean(sku.is_watched);
+        const isWatched = useLocalWatchlist ? watchedSkus.has(sku.sku_key) : Boolean(sku.is_watched);
         if (!isWatched) return false;
       }
       if (!q) return true;
@@ -612,7 +637,7 @@ export function TrendTab({
       return a.sku_label.localeCompare(b.sku_label);
     });
     return sorted;
-  }, [skus, skuSearch, skuSort, onlyWatchedSkus, publicMode, watchedSkus]);
+  }, [skus, skuSearch, skuSort, onlyWatchedSkus, useLocalWatchlist, watchedSkus]);
 
   const chartPalette = useMemo(() => getChartThemePalette(theme), [theme]);
 
@@ -1068,7 +1093,9 @@ export function TrendTab({
         ) : (
           <div className="sku-list">
             {visibleSkus.map((sku) => {
-              const skuWatched = publicMode ? watchedSkus.has(sku.sku_key) : Boolean(sku.is_watched);
+              const skuWatched = useLocalWatchlist
+                ? watchedSkus.has(sku.sku_key)
+                : Boolean(sku.is_watched);
               const inCompare = compareSkus.includes(sku.sku_key);
               const isSelected = !compareMode && selectedSku === sku.sku_key;
               return (
@@ -1365,7 +1392,14 @@ export function TrendTab({
                 <button
                   className="btn btn-sm"
                   onClick={() => void toggleWatchSku()}
-                  disabled={watchBusy || loadingTrend || !isTrendMatched}
+                  disabled={watchBusy || loadingTrend || !isTrendMatched || !canToggleCurrentWatch}
+                  title={
+                    !canToggleCurrentWatch
+                      ? isCurrentWatched
+                        ? "移除关注接口当前未开放写入权限"
+                        : "添加关注接口当前未开放写入权限"
+                      : undefined
+                  }
                 >
                   <Star
                     size={13}
