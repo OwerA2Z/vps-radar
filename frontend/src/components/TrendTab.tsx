@@ -2,18 +2,30 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calculator,
   Check,
+  Edit3,
   ExternalLink,
   GitCompare,
   Plus,
   Search,
+  ShieldCheck,
   Star,
   TrendingUp,
   X,
 } from "lucide-react";
-import { api, formatCny, formatShortDate, isAbortError, priceModeLabel } from "../api";
+import {
+  api,
+  formatCny,
+  formatDateTime,
+  formatShortDate,
+  isAbortError,
+  priceModeLabel,
+} from "../api";
 import { localPrefs } from "../storage";
 import { getChartThemePalette, type ThemeMode } from "../theme";
 import type {
+  AdminTradeRecordDetail,
+  AdminTradeRecordResetResponse,
+  AdminTradeRecordUpdateResponse,
   CalculatorPrefill,
   DataMode,
   PriceMetric,
@@ -21,12 +33,16 @@ import type {
   SkuSortKey,
   SkuSummary,
   SkuTrendResponse,
+  TradeRecordItem,
   TrendDays,
   VendorMeta,
   WatchlistCapability,
 } from "../types";
 import { escapeHtml, safeHttpUrl } from "../utils/sanitize";
+import { formatManualBadgeTitle } from "../utils/tradeRecordEdit";
 import { EChartBox, type RadarChartOption } from "./EChartBox";
+import { ManualTradeRecordsModal } from "./ManualTradeRecordsModal";
+import { TradeRecordEditModal } from "./TradeRecordEditModal";
 
 const TREND_DAYS_OPTIONS: { value: TrendDays; label: string }[] = [
   { value: 7, label: "7D" },
@@ -85,9 +101,157 @@ function createAxisDateFormatter(timeZone?: string): (value: number) => string {
   };
 }
 
+export interface TrendRecordsTableProps {
+  records: TradeRecordItem[];
+  skuKey: string;
+  isAdmin: boolean;
+  onNavigateUser: (creator: string) => void;
+  onOpenCalculator?: (prefill: CalculatorPrefill) => void;
+  onEditRecord?: (record: TradeRecordItem) => void;
+}
+
+export function TrendRecordsTable({
+  records,
+  skuKey,
+  isAdmin,
+  onNavigateUser,
+  onOpenCalculator,
+  onEditRecord,
+}: TrendRecordsTableProps) {
+  const showActions = Boolean(onOpenCalculator || isAdmin);
+  return (
+    <div className="table-wrap">
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>方向</th>
+            <th>标题</th>
+            <th>作者</th>
+            <th>价格模式</th>
+            <th>净溢价</th>
+            <th>一口总价</th>
+            <th>到期日 / 交割</th>
+            {showActions && <th>操作</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {records.map((rec) => {
+            const safeHref = safeHttpUrl(rec.link);
+            const isClosed = rec.trade_status === "closed";
+            return (
+              <tr key={rec.post_id} className={isClosed ? "trade-row-closed" : undefined}>
+                <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
+                  {formatShortDate(rec.pub_date)}
+                </td>
+                <td>
+                  <div className="tag-row" style={{ flexWrap: "nowrap" }}>
+                    <span
+                      className={`badge ${
+                        rec.direction === "sell"
+                          ? "badge-sell"
+                          : rec.direction === "buy"
+                            ? "badge-buy"
+                            : "badge-neutral"
+                      }`}
+                    >
+                      {rec.direction === "sell" ? "出 Ask" : rec.direction === "buy" ? "收 Bid" : "未知"}
+                    </span>
+                    {isClosed && (
+                      <span className="badge badge-closed">
+                        {rec.direction === "buy" ? "已收" : rec.direction === "sell" ? "已出" : "已完结"}
+                      </span>
+                    )}
+                  </div>
+                </td>
+                <td style={{ maxWidth: 320 }}>
+                  <div className="trade-record-title-cell">
+                    {safeHref ? (
+                      <a
+                        href={safeHref}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {rec.title} <ExternalLink size={11} style={{ verticalAlign: "middle", opacity: 0.7 }} />
+                      </a>
+                    ) : (
+                      <span style={{ color: "var(--text-primary)" }}>{rec.title}</span>
+                    )}
+                    {isAdmin && rec.manual_override && (
+                      <span
+                        className="badge badge-manual"
+                        title={formatManualBadgeTitle(rec, formatDateTime)}
+                      >
+                        人工校准
+                      </span>
+                    )}
+                  </div>
+                </td>
+                <td>
+                  <button className="link-btn" onClick={() => onNavigateUser(rec.creator)}>
+                    {rec.creator}
+                  </button>
+                </td>
+                <td>
+                  <span className="badge badge-neutral">{priceModeLabel(rec.price_mode)}</span>
+                </td>
+                <td className="mono" style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
+                  {formatCny(rec.net_premium_cny, true)}
+                </td>
+                <td className="mono">{formatCny(rec.ask_price_cny)}</td>
+                <td style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                  {rec.expire_date || "—"} {rec.transfer_type ? `· ${rec.transfer_type}` : ""}
+                </td>
+                {showActions && (
+                  <td>
+                    <div className="tag-row" style={{ flexWrap: "nowrap" }}>
+                      {onOpenCalculator && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() =>
+                            onOpenCalculator({
+                              sku_key: skuKey,
+                              ask_price_cny: rec.ask_price_cny,
+                              expire_date: rec.expire_date,
+                              renew_price: rec.renew_price,
+                              renew_currency: rec.renew_currency,
+                              billing_cycle: rec.billing_cycle,
+                              title: rec.title,
+                            })
+                          }
+                        >
+                          <Calculator size={12} />
+                          算残值
+                        </button>
+                      )}
+                      {isAdmin && onEditRecord && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onEditRecord(rec)}
+                        >
+                          <Edit3 size={12} />
+                          修正
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 interface TrendTabProps {
   mode: DataMode;
   publicMode: boolean;
+  isAdmin?: boolean;
   watchlistCap?: WatchlistCapability;
   theme: ThemeMode;
   initialVendor: string;
@@ -103,12 +267,14 @@ interface TrendTabProps {
   onNavigateUser: (creator: string) => void;
   onOpenCalculator?: (prefill: CalculatorPrefill) => void;
   onWatchChanged?: () => void;
+  onDataChanged?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export function TrendTab({
   mode,
   publicMode,
+  isAdmin = false,
   watchlistCap,
   theme,
   initialVendor,
@@ -121,6 +287,7 @@ export function TrendTab({
   onNavigateUser,
   onOpenCalculator,
   onWatchChanged,
+  onDataChanged,
   onNotify,
 }: TrendTabProps) {
   const effectiveWatchlistCap: WatchlistCapability = watchlistCap ?? {
@@ -151,6 +318,14 @@ export function TrendTab({
   const [loadingTrend, setLoadingTrend] = useState(false);
   const [trendError, setTrendError] = useState<string | null>(null);
   const [watchBusy, setWatchBusy] = useState(false);
+  const [editingTarget, setEditingTarget] = useState<{
+    record: TradeRecordItem;
+    skuKey: string;
+    skuLabel: string;
+    vendor: string;
+  } | null>(null);
+  const [showManualModal, setShowManualModal] = useState(false);
+  const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   const [compareSkus, setCompareSkus] = useState<string[]>(() => initialCompareSkus.slice(0, 4));
   const [compareMode, setCompareMode] = useState<boolean>(() => initialCompareSkus.length >= 2);
@@ -315,7 +490,7 @@ export function TrendTab({
     return () => {
       controller.abort();
     };
-  }, [mode, selectedVendor, refreshKey, onNotify]);
+  }, [mode, selectedVendor, refreshKey, localRefreshTick, onNotify]);
 
   useEffect(() => {
     if (compareMode || !selectedSku) {
@@ -354,7 +529,7 @@ export function TrendTab({
     return () => {
       controller.abort();
     };
-  }, [compareMode, selectedSku, mode, metric, days, refreshKey, onNotify]);
+  }, [compareMode, selectedSku, mode, metric, days, refreshKey, localRefreshTick, onNotify]);
 
   const compareRequestKey =
     compareMode && compareSkus.length >= 2
@@ -393,7 +568,7 @@ export function TrendTab({
     return () => {
       controller.abort();
     };
-  }, [compareMode, compareSkus, mode, metric, days, refreshKey, onNotify]);
+  }, [compareMode, compareSkus, mode, metric, days, refreshKey, localRefreshTick, onNotify]);
 
   const activeCompare =
     compareMode && compareData && compareRequestKey && compareLoadedKey === compareRequestKey
@@ -967,6 +1142,66 @@ export function TrendTab({
   const primaryVendors = vendors.filter((v) => v.priority === 1);
   const otherVendors = vendors.filter((v) => v.priority !== 1);
 
+  const handleRecordEditSaved = useCallback(
+    (res: AdminTradeRecordUpdateResponse, movedAway: boolean) => {
+      setEditingTarget(null);
+      if (movedAway) {
+        if (res.record.asset_type === "non_vps") {
+          onNotify("已标记为非 VPS 交易并移出当前机型走势，可在「已校准记录」中随时恢复。");
+        } else if (res.record.sku_key === "unknown") {
+          onNotify("已解除机型关联并移出当前机型走势，可在「已校准记录」中随时恢复。");
+        } else {
+          onNotify(`已改绑至「${res.record.sku_label}」，走势与统计已同步更新。`);
+        }
+      } else {
+        onNotify("交易记录人工校准已保存，走势与中位数已同步刷新。");
+      }
+      setLocalRefreshTick((t) => t + 1);
+      onDataChanged?.();
+    },
+    [onNotify, onDataChanged]
+  );
+
+  const handleRecordEditReset = useCallback(
+    (res: AdminTradeRecordResetResponse, movedAway: boolean) => {
+      setEditingTarget(null);
+      if (res.deleted) {
+        onNotify("已恢复自动解析：该帖按当前规则判定为非交易帖，已从交易记录移除。");
+      } else if (movedAway && res.record) {
+        onNotify(`已恢复自动解析，记录已归属至「${res.record.sku_label}」。`);
+      } else {
+        onNotify("已恢复自动解析并撤销人工锁定。");
+      }
+      setLocalRefreshTick((t) => t + 1);
+      onDataChanged?.();
+    },
+    [onNotify, onDataChanged]
+  );
+
+  const handleManualModalReset = useCallback(
+    (res: AdminTradeRecordResetResponse, _item: AdminTradeRecordDetail) => {
+      if (res.deleted) {
+        onNotify("已恢复自动解析：该帖按当前规则判定为非交易帖，已从交易记录移除。");
+      } else if (res.record) {
+        onNotify(`已恢复自动解析，记录当前归属至「${res.record.sku_label}」。`);
+      } else {
+        onNotify("已恢复自动解析并撤销人工锁定。");
+      }
+      setLocalRefreshTick((t) => t + 1);
+      onDataChanged?.();
+    },
+    [onNotify, onDataChanged]
+  );
+
+  const handleEditFromManualModal = useCallback((item: AdminTradeRecordDetail) => {
+    setEditingTarget({
+      record: item,
+      skuKey: item.sku_key,
+      skuLabel: item.sku_label,
+      vendor: item.vendor,
+    });
+  }, []);
+
   return (
     <div className="trend-layout">
       {/* 左侧商家与 SKU 选择器 */}
@@ -1494,14 +1729,27 @@ export function TrendTab({
                 <span className="badge badge-closed mono">已完结 {closedRecordsCount} 条</span>
               )}
             </div>
-            <label className="admin-checkbox-line" style={{ margin: 0 }}>
-              <input
-                type="checkbox"
-                checked={hideClosedRecords}
-                onChange={(e) => setHideClosedRecords(e.target.checked)}
-              />
-              <span>仅在明细中隐藏已完结</span>
-            </label>
+            <div className="filter-row">
+              <label className="admin-checkbox-line" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={hideClosedRecords}
+                  onChange={(e) => setHideClosedRecords(e.target.checked)}
+                />
+                <span>仅在明细中隐藏已完结</span>
+              </label>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowManualModal(true)}
+                  title="查看并管理所有已人工校准的交易记录（含未归类与非 VPS 记录）"
+                >
+                  <ShieldCheck size={13} color="var(--accent-violet)" />
+                  已校准记录
+                </button>
+              )}
+            </div>
           </div>
 
           {activeTrend?.truncated && (
@@ -1527,112 +1775,49 @@ export function TrendTab({
                 : "暂无记录"}
             </div>
           ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>方向</th>
-                    <th>标题</th>
-                    <th>作者</th>
-                    <th>价格模式</th>
-                    <th>净溢价</th>
-                    <th>一口总价</th>
-                    <th>到期日 / 交割</th>
-                    {onOpenCalculator && <th>操作</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleRecords.map((rec) => {
-                    const safeHref = safeHttpUrl(rec.link);
-                    const isClosed = rec.trade_status === "closed";
-                    return (
-                      <tr key={rec.post_id} className={isClosed ? "trade-row-closed" : undefined}>
-                        <td className="mono" style={{ whiteSpace: "nowrap", fontSize: 12 }}>
-                          {formatShortDate(rec.pub_date)}
-                        </td>
-                        <td>
-                          <div className="tag-row" style={{ flexWrap: "nowrap" }}>
-                            <span
-                              className={`badge ${
-                                rec.direction === "sell"
-                                  ? "badge-sell"
-                                  : rec.direction === "buy"
-                                    ? "badge-buy"
-                                    : "badge-neutral"
-                              }`}
-                            >
-                              {rec.direction === "sell" ? "出 Ask" : rec.direction === "buy" ? "收 Bid" : "未知"}
-                            </span>
-                            {isClosed && (
-                              <span className="badge badge-closed">
-                                {rec.direction === "buy" ? "已收" : rec.direction === "sell" ? "已出" : "已完结"}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td style={{ maxWidth: 320 }}>
-                          {safeHref ? (
-                            <a
-                              href={safeHref}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                              style={{ color: "var(--text-primary)" }}
-                            >
-                              {rec.title} <ExternalLink size={11} style={{ verticalAlign: "middle", opacity: 0.7 }} />
-                            </a>
-                          ) : (
-                            <span style={{ color: "var(--text-primary)" }}>{rec.title}</span>
-                          )}
-                        </td>
-                        <td>
-                          <button className="link-btn" onClick={() => onNavigateUser(rec.creator)}>
-                            {rec.creator}
-                          </button>
-                        </td>
-                        <td>
-                          <span className="badge badge-neutral">{priceModeLabel(rec.price_mode)}</span>
-                        </td>
-                        <td className="mono" style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
-                          {formatCny(rec.net_premium_cny, true)}
-                        </td>
-                        <td className="mono">{formatCny(rec.ask_price_cny)}</td>
-                        <td style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
-                          {rec.expire_date || "—"} {rec.transfer_type ? `· ${rec.transfer_type}` : ""}
-                        </td>
-                        {onOpenCalculator && (
-                          <td>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              onClick={() =>
-                                onOpenCalculator({
-                                  sku_key: activeTrend.sku.sku_key,
-                                  ask_price_cny: rec.ask_price_cny,
-                                  expire_date: rec.expire_date,
-                                  renew_price: rec.renew_price,
-                                  renew_currency: rec.renew_currency,
-                                  billing_cycle: rec.billing_cycle,
-                                  title: rec.title,
-                                })
-                              }
-                            >
-                              <Calculator size={12} />
-                              算残值
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <TrendRecordsTable
+              records={visibleRecords}
+              skuKey={activeTrend.sku.sku_key}
+              isAdmin={isAdmin}
+              onNavigateUser={onNavigateUser}
+              onOpenCalculator={onOpenCalculator}
+              onEditRecord={(rec) =>
+                setEditingTarget({
+                  record: rec,
+                  skuKey: activeTrend.sku.sku_key,
+                  skuLabel: activeTrend.sku.sku_label,
+                  vendor: activeTrend.sku.vendor,
+                })
+              }
+            />
           )}
         </div>
           </>
         )}
       </div>
+
+      {isAdmin && showManualModal && (
+        <ManualTradeRecordsModal
+          mode={mode}
+          refreshTick={refreshKey + localRefreshTick}
+          suspendEscape={editingTarget !== null}
+          onClose={() => setShowManualModal(false)}
+          onEditItem={handleEditFromManualModal}
+          onRecordReset={handleManualModalReset}
+        />
+      )}
+
+      {isAdmin && editingTarget && (
+        <TradeRecordEditModal
+          record={editingTarget.record}
+          currentSkuKey={editingTarget.skuKey}
+          currentSkuLabel={editingTarget.skuLabel}
+          currentVendor={editingTarget.vendor}
+          onClose={() => setEditingTarget(null)}
+          onSaved={handleRecordEditSaved}
+          onReset={handleRecordEditReset}
+        />
+      )}
     </div>
   );
 }

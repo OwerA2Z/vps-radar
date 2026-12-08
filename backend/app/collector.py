@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 import logging
+import math
 import re
 import threading
 import time
@@ -16,14 +18,17 @@ from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from app.admin_store import (
+    AdminNotFoundError,
     AdminValidationError,
     DEFAULT_RSS_URL,
     RUNTIME_RSS_URL_MAX_LEN,
     active_db_path,
+    bump_trade_records_revision_in_conn,
+    get_catalog_from_conn,
     get_effective_ai_config,
     get_effective_rss_url,
     get_vendor_catalog_revision_from_conn,
@@ -37,7 +42,7 @@ from app.admin_store import (
     resolve_and_verify_rss_host,
     validate_rss_url,
 )
-from app.analyzer import _is_within_window, classify_trade_sku, recompute_analytics
+from app.analyzer import _escape_like, _is_within_window, classify_trade_sku, recompute_analytics
 from app.cache import api_cache
 from app.config import get_notify_allow_private_urls, get_rss_use_system_proxy
 from app.db import (
@@ -52,13 +57,27 @@ from app.db import (
     get_engine,
     get_write_conn,
     http_fetch_state,
+    mode_condition,
     raw_posts,
     sync_meta,
     trade_records,
 )
-from app.parser import PARSER_VERSION, _try_parse_iso_datetime, llm_round_budget, parse_trade_post
+from app.parser import (
+    PARSER_VERSION,
+    _detect_trade_status,
+    _try_parse_iso_datetime,
+    llm_round_budget,
+    parse_trade_post,
+    strip_html,
+)
 
 VALID_REPARSE_SCOPES = ("all", "unknown", "general", "low_confidence", "missing_price")
+VALID_MANUAL_ASSOCIATION_ACTIONS = ("keep", "rebind", "unlink", "mark_non_vps")
+VALID_MANUAL_PRICE_MODES = ("premium", "residual_plus", "total", "unknown")
+VALID_MANUAL_DIRECTIONS = ("sell", "buy", "unknown")
+VALID_MANUAL_TRADE_STATUSES = ("active", "closed")
+MAX_MANUAL_NOTE_LEN = 300
+MAX_MANUAL_PRICE_ABS = 1_000_000.0
 
 logger = logging.getLogger(__name__)
 
@@ -974,6 +993,599 @@ def _call_recompute_analytics(
     return recompute_analytics(conn, is_demo=is_demo)
 
 
+def _parse_manual_fields(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        items = raw
+    else:
+        try:
+            items = json.loads(str(raw))
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+    return out
+
+
+def _fetch_manual_trade_records(conn: Connection, post_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """批量查询处于人工校准保护（manual_override = 1）的 trade_records 记录。"""
+    unique_ids = list(dict.fromkeys(post_ids))
+    if not unique_ids:
+        return {}
+    manual_rows: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(unique_ids), 500):
+        chunk = unique_ids[i : i + 500]
+        rows = conn.execute(
+            select(
+                trade_records.c.post_id,
+                trade_records.c.creator,
+                trade_records.c.pub_date,
+                trade_records.c.trade_status,
+                trade_records.c.manual_override,
+                trade_records.c.manual_fields_json,
+            ).where(
+                and_(
+                    trade_records.c.post_id.in_(chunk),
+                    trade_records.c.manual_override == 1,
+                )
+            )
+        ).mappings().all()
+        for r in rows:
+            manual_rows[str(r["post_id"])] = dict(r)
+    return manual_rows
+
+
+def _serialize_admin_trade_record(row: Any, raw_row: Any | None = None) -> dict[str, Any]:
+    title_val = ""
+    link_val = ""
+    if raw_row is not None:
+        title_val = str(raw_row["title"] or "") if "title" in raw_row else str(raw_row.get("raw_title") or "")
+        link_val = str(raw_row["link"] or "") if "link" in raw_row else str(raw_row.get("raw_link") or "")
+    return {
+        "post_id": str(row["post_id"]),
+        "title": title_val,
+        "link": link_val,
+        "creator": str(row["creator"]),
+        "direction": str(row["direction"]),
+        "trade_status": str(row.get("trade_status") or "active"),
+        "asset_type": str(row["asset_type"]),
+        "vendor": str(row["vendor"]),
+        "sku_key": str(row["sku_key"]),
+        "sku_label": str(row["sku_label"]),
+        "region": str(row["region"] or ""),
+        "price_mode": str(row["price_mode"]),
+        "ask_price_cny": row["ask_price_cny"],
+        "net_premium_cny": row["net_premium_cny"],
+        "residual_value_cny": row["residual_value_cny"],
+        "renew_price": row["renew_price"],
+        "renew_currency": row["renew_currency"],
+        "billing_cycle": row["billing_cycle"],
+        "expire_date": row["expire_date"],
+        "transfer_type": str(row["transfer_type"] or ""),
+        "parse_source": str(row["parse_source"]),
+        "confidence": float(row["confidence"]),
+        "pub_date": str(row["pub_date"]),
+        "is_demo": bool(row["is_demo"]),
+        "manual_override": bool(row.get("manual_override")),
+        "manual_fields": _parse_manual_fields(row.get("manual_fields_json")),
+        "manual_note": row.get("manual_note"),
+        "manual_edited_by": row.get("manual_edited_by"),
+        "manual_edited_at": row.get("manual_edited_at"),
+    }
+
+
+VALID_MANUAL_CATEGORIES = ("all", "vps", "unknown", "non_vps")
+
+
+def list_manual_trade_records(
+    conn: Connection,
+    *,
+    mode: str = "all",
+    limit: int = 50,
+    offset: int = 0,
+    category: str = "all",
+    q: str | None = None,
+) -> dict[str, Any]:
+    """分页与条件筛选查询已人工校准（manual_override = 1）的交易记录，按修改时间倒序。"""
+    eff_limit = max(1, min(int(limit), 200))
+    eff_offset = max(0, int(offset))
+    norm_category = (category or "all").strip().lower()
+    if norm_category not in VALID_MANUAL_CATEGORIES:
+        raise AdminValidationError(f"不支持的分类筛选：{category}")
+
+    conds: list[Any] = [
+        mode_condition(mode, trade_records.c.is_demo),
+        trade_records.c.manual_override == 1,
+    ]
+    if norm_category == "non_vps":
+        conds.append(
+            or_(
+                trade_records.c.asset_type == "non_vps",
+                trade_records.c.sku_key == "non_vps",
+            )
+        )
+    elif norm_category == "unknown":
+        conds.append(
+            and_(
+                trade_records.c.asset_type != "non_vps",
+                trade_records.c.sku_key == "unknown",
+            )
+        )
+    elif norm_category == "vps":
+        conds.append(
+            and_(
+                trade_records.c.asset_type != "non_vps",
+                trade_records.c.sku_key != "non_vps",
+                trade_records.c.sku_key != "unknown",
+            )
+        )
+
+    q_clean = (q or "").strip()
+    if q_clean:
+        escaped_q = _escape_like(q_clean)
+        pattern = f"%{escaped_q}%"
+        conds.append(
+            or_(
+                trade_records.c.post_id.ilike(pattern, escape="\\"),
+                raw_posts.c.title.ilike(pattern, escape="\\"),
+                trade_records.c.creator.ilike(pattern, escape="\\"),
+                raw_posts.c.creator.ilike(pattern, escape="\\"),
+                trade_records.c.vendor.ilike(pattern, escape="\\"),
+                trade_records.c.sku_key.ilike(pattern, escape="\\"),
+                trade_records.c.sku_label.ilike(pattern, escape="\\"),
+                trade_records.c.manual_note.ilike(pattern, escape="\\"),
+            )
+        )
+
+    join_from = trade_records.outerjoin(raw_posts, raw_posts.c.post_id == trade_records.c.post_id)
+    where_cond = and_(*conds)
+
+    total = int(
+        conn.execute(select(func.count()).select_from(join_from).where(where_cond)).scalar_one()
+    )
+    rows = conn.execute(
+        select(
+            trade_records,
+            raw_posts.c.title.label("raw_title"),
+            raw_posts.c.link.label("raw_link"),
+        )
+        .select_from(join_from)
+        .where(where_cond)
+        .order_by(
+            desc(trade_records.c.manual_edited_at),
+            desc(trade_records.c.pub_date),
+            desc(trade_records.c.post_id),
+        )
+        .offset(eff_offset)
+        .limit(eff_limit)
+    ).mappings().all()
+    items = [_serialize_admin_trade_record(r, r) for r in rows]
+    return {
+        "total": total,
+        "limit": eff_limit,
+        "offset": eff_offset,
+        "has_more": (eff_offset + len(items)) < total,
+        "items": items,
+    }
+
+
+def _validate_manual_price_value(val: Any, field_name: str, *, allow_negative: bool) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise AdminValidationError(f"{field_name} 必须是有效数字或 null")
+    try:
+        fval = float(val)
+    except OverflowError:
+        raise AdminValidationError(f"{field_name} 超出合理数值范围") from None
+    if not math.isfinite(fval):
+        raise AdminValidationError(f"{field_name} 不能为 NaN 或无穷大")
+    if not allow_negative and fval < 0:
+        raise AdminValidationError(f"{field_name} 不能小于 0")
+    if abs(fval) > MAX_MANUAL_PRICE_ABS:
+        raise AdminValidationError(f"{field_name} 超出合理数值范围")
+    return round(fval, 2)
+
+
+def _float_values_equal(a: Any, b: Any) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        return abs(float(a) - float(b)) < 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_manual_sku_target(
+    conn: Connection,
+    *,
+    association_action: str,
+    sku_key: str | None,
+) -> dict[str, str] | None:
+    if association_action == "keep":
+        return None
+    if association_action == "unlink":
+        return {
+            "asset_type": "vps",
+            "vendor": "Unknown",
+            "sku_key": "unknown",
+            "sku_label": "未知机型",
+            "region": "",
+        }
+    if association_action == "mark_non_vps":
+        return {
+            "asset_type": "non_vps",
+            "vendor": "NonVPS",
+            "sku_key": "non_vps",
+            "sku_label": "非 VPS 交易",
+            "region": "",
+        }
+    if association_action != "rebind":
+        raise AdminValidationError(f"不支持的关联操作类型：{association_action}")
+
+    cleaned_sku = (sku_key or "").strip()
+    if not cleaned_sku:
+        raise AdminValidationError("改绑机型时必须提供有效的 sku_key")
+
+    catalog = get_catalog_from_conn(conn, include_disabled=False)
+    for vendor_item in catalog.get("vendors", []):
+        vid = str(vendor_item.get("id") or "").strip()
+        vname = str(vendor_item.get("name") or "").strip()
+        if not vid or not vname:
+            continue
+        if cleaned_sku == f"{vid}:general":
+            return {
+                "asset_type": "vps",
+                "vendor": vname,
+                "sku_key": f"{vid}:general",
+                "sku_label": f"{vname} 通用机型",
+                "region": "",
+            }
+        for sku_item in vendor_item.get("skus", []):
+            sk = str(sku_item.get("sku_key") or "").strip()
+            if sk == cleaned_sku:
+                return {
+                    "asset_type": "vps",
+                    "vendor": vname,
+                    "sku_key": sk,
+                    "sku_label": str(sku_item.get("label") or sk).strip(),
+                    "region": str(sku_item.get("region") or "").strip(),
+                }
+
+    raise AdminValidationError(f"目标机型不存在或所属厂家未启用：{cleaned_sku}")
+
+
+def admin_update_trade_record(
+    post_id: str,
+    *,
+    association_action: str = "keep",
+    sku_key: str | None = None,
+    fields_set: set[str] | None = None,
+    price_mode: str | None = None,
+    net_premium_cny: float | None = None,
+    ask_price_cny: float | None = None,
+    residual_value_cny: float | None = None,
+    direction: str | None = None,
+    trade_status: str | None = None,
+    manual_note: str | None = None,
+    edited_by: str = "admin",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    管理员主动修正单条交易记录（关联机型、价格口径与交易属性），写入 manual_override 防自动覆盖标记，
+    并在写锁事务内同步重算分析表与递增 trade_records_revision。
+    """
+    pid = str(post_id or "")
+    if not pid.strip():
+        raise AdminValidationError("post_id 不能为空")
+
+    if association_action not in VALID_MANUAL_ASSOCIATION_ACTIONS:
+        raise AdminValidationError(f"不支持的 association_action：{association_action}")
+
+    provided_fields = set(fields_set or ())
+
+    if "price_mode" in provided_fields:
+        if price_mode not in VALID_MANUAL_PRICE_MODES:
+            raise AdminValidationError("price_mode 必须为 premium / residual_plus / total / unknown")
+    if "direction" in provided_fields:
+        if direction not in VALID_MANUAL_DIRECTIONS:
+            raise AdminValidationError("direction 必须为 sell / buy / unknown")
+    if "trade_status" in provided_fields:
+        if trade_status not in VALID_MANUAL_TRADE_STATUSES:
+            raise AdminValidationError("trade_status 必须为 active / closed")
+
+    val_net_premium = (
+        _validate_manual_price_value(net_premium_cny, "net_premium_cny", allow_negative=True)
+        if "net_premium_cny" in provided_fields
+        else None
+    )
+    val_ask_price = (
+        _validate_manual_price_value(ask_price_cny, "ask_price_cny", allow_negative=False)
+        if "ask_price_cny" in provided_fields
+        else None
+    )
+    val_residual_value = (
+        _validate_manual_price_value(residual_value_cny, "residual_value_cny", allow_negative=False)
+        if "residual_value_cny" in provided_fields
+        else None
+    )
+
+    cleaned_note: str | None = None
+    if "manual_note" in provided_fields:
+        if manual_note is not None:
+            if not isinstance(manual_note, str):
+                raise AdminValidationError("manual_note 必须是字符串或 null")
+            if "\x00" in manual_note or any(
+                (ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) == 127 or (0xD800 <= ord(ch) <= 0xDFFF)
+                for ch in manual_note
+            ):
+                raise AdminValidationError("manual_note 包含非法控制字符")
+            trimmed_note = manual_note.strip()
+            if len(trimmed_note) > MAX_MANUAL_NOTE_LEN:
+                raise AdminValidationError(f"manual_note 长度不能超过 {MAX_MANUAL_NOTE_LEN} 个字符")
+            cleaned_note = trimmed_note or None
+        else:
+            cleaned_note = None
+
+    engine = get_engine(db_path=db_path)
+    with engine.connect() as rconn:
+        preview = rconn.execute(
+            select(trade_records.c.post_id, trade_records.c.is_demo).where(trade_records.c.post_id == pid)
+        ).mappings().first()
+    if preview is None:
+        raise AdminNotFoundError("未找到指定交易记录")
+    target_demo = int(preview["is_demo"])
+
+    now_iso = _now_iso()
+    editor = (edited_by or "admin").strip()[:120] or "admin"
+
+    with get_write_conn(
+        db_path=db_path,
+        lock_id=ADVISORY_LOCK_ADMIN,
+        extra_lock_ids=(analytics_lock_id(target_demo),),
+    ) as conn:
+        current = conn.execute(
+            select(trade_records).where(trade_records.c.post_id == pid)
+        ).mappings().first()
+        if current is None:
+            raise AdminNotFoundError("未找到指定交易记录")
+
+        current_demo = int(current["is_demo"])
+        updates: dict[str, Any] = {}
+        changed_lock_fields: list[str] = []
+        has_any_change = False
+
+        assoc_target = _resolve_manual_sku_target(
+            conn,
+            association_action=association_action,
+            sku_key=sku_key,
+        )
+        if assoc_target is not None:
+            assoc_changed = any(
+                str(current[k] or "") != str(assoc_target[k] or "")
+                for k in ("asset_type", "vendor", "sku_key", "sku_label", "region")
+            )
+            if assoc_changed:
+                updates.update(assoc_target)
+                changed_lock_fields.append("sku")
+                has_any_change = True
+
+        if "price_mode" in provided_fields and price_mode is not None:
+            if str(current["price_mode"]) != price_mode:
+                updates["price_mode"] = price_mode
+                changed_lock_fields.append("price_mode")
+                has_any_change = True
+
+        if "net_premium_cny" in provided_fields:
+            if not _float_values_equal(current["net_premium_cny"], val_net_premium):
+                updates["net_premium_cny"] = val_net_premium
+                changed_lock_fields.append("net_premium_cny")
+                has_any_change = True
+
+        if "ask_price_cny" in provided_fields:
+            if not _float_values_equal(current["ask_price_cny"], val_ask_price):
+                updates["ask_price_cny"] = val_ask_price
+                changed_lock_fields.append("ask_price_cny")
+                has_any_change = True
+
+        if "residual_value_cny" in provided_fields:
+            if not _float_values_equal(current["residual_value_cny"], val_residual_value):
+                updates["residual_value_cny"] = val_residual_value
+                changed_lock_fields.append("residual_value_cny")
+                has_any_change = True
+
+        if "direction" in provided_fields and direction is not None:
+            if str(current["direction"]) != direction:
+                updates["direction"] = direction
+                changed_lock_fields.append("direction")
+                has_any_change = True
+
+        if "trade_status" in provided_fields and trade_status is not None:
+            if str(current.get("trade_status") or "active") != trade_status:
+                updates["trade_status"] = trade_status
+                changed_lock_fields.append("trade_status")
+                has_any_change = True
+
+        if "manual_note" in provided_fields:
+            existing_note = current.get("manual_note")
+            if (existing_note or None) != cleaned_note:
+                updates["manual_note"] = cleaned_note
+                has_any_change = True
+
+        if not has_any_change:
+            raise AdminValidationError("未检测到任何需要修改的字段")
+
+        merged_fields = _parse_manual_fields(current.get("manual_fields_json"))
+        for fname in changed_lock_fields:
+            if fname not in merged_fields:
+                merged_fields.append(fname)
+
+        updates["manual_override"] = 1
+        updates["manual_fields_json"] = json.dumps(merged_fields, ensure_ascii=False)
+        updates["manual_edited_by"] = editor
+        updates["manual_edited_at"] = now_iso
+
+        conn.execute(
+            update(trade_records)
+            .where(trade_records.c.post_id == pid)
+            .values(**updates)
+        )
+
+        recompute_analytics(conn, is_demo=current_demo, collect_new_alerts=None)
+        bump_trade_records_revision_in_conn(conn, now_iso)
+
+        updated_row = conn.execute(
+            select(trade_records).where(trade_records.c.post_id == pid)
+        ).mappings().first()
+        raw_row = conn.execute(
+            select(raw_posts.c.title, raw_posts.c.link).where(raw_posts.c.post_id == pid)
+        ).mappings().first()
+
+    api_cache.clear()
+    return {
+        "status": "ok",
+        "record": _serialize_admin_trade_record(updated_row, raw_row),
+    }
+
+
+def admin_reset_trade_record(
+    post_id: str,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    撤销单条交易记录的人工校准，按当前启用厂家词典与规则重新解析（不触发阻塞性外部 LLM），
+    并在写锁事务内覆盖恢复或删除非交易帖、重算分析表并递增 trade_records_revision。
+    """
+    pid = str(post_id or "")
+    if not pid.strip():
+        raise AdminValidationError("post_id 不能为空")
+
+    engine = get_engine(db_path=db_path)
+    with engine.connect() as rconn:
+        tr_preview = rconn.execute(
+            select(trade_records.c.post_id, trade_records.c.is_demo).where(trade_records.c.post_id == pid)
+        ).mappings().first()
+        if tr_preview is None:
+            raise AdminNotFoundError("未找到指定交易记录")
+        raw_preview = rconn.execute(
+            select(
+                raw_posts.c.post_id,
+                raw_posts.c.title,
+                raw_posts.c.description,
+                raw_posts.c.category,
+                raw_posts.c.creator,
+                raw_posts.c.link,
+                raw_posts.c.pub_date,
+                raw_posts.c.fetched_at,
+                raw_posts.c.is_demo,
+            ).where(raw_posts.c.post_id == pid)
+        ).mappings().first()
+        if raw_preview is None:
+            raise AdminNotFoundError("原帖记录缺失，无法恢复自动解析")
+        catalog_revision, catalog_snapshot = read_vendor_catalog_with_revision_from_conn(
+            rconn, include_disabled=False
+        )
+
+    target_demo = int(tr_preview["is_demo"])
+    now_iso = _now_iso()
+    raw_item = dict(raw_preview)
+    snap_sig = _parse_sig(_normalize_post_fields(raw_item, now_iso))
+
+    with active_db_path(db_path), pinned_vendor_catalog(catalog_snapshot):
+        reparsed = _call_parse_trade_post(
+            raw_item,
+            allow_llm=False,
+            fetched_at=str(raw_item.get("fetched_at") or ""),
+        )
+
+    deleted = False
+    result_record: dict[str, Any] | None = None
+
+    with get_write_conn(
+        db_path=db_path,
+        lock_id=ADVISORY_LOCK_ADMIN,
+        extra_lock_ids=(analytics_lock_id(target_demo),),
+    ) as conn:
+        current_tr = conn.execute(
+            select(trade_records.c.post_id, trade_records.c.is_demo).where(trade_records.c.post_id == pid)
+        ).mappings().first()
+        if current_tr is None:
+            raise AdminNotFoundError("未找到指定交易记录")
+        current_raw = conn.execute(
+            select(
+                raw_posts.c.post_id,
+                raw_posts.c.title,
+                raw_posts.c.description,
+                raw_posts.c.category,
+                raw_posts.c.creator,
+                raw_posts.c.link,
+                raw_posts.c.pub_date,
+                raw_posts.c.fetched_at,
+                raw_posts.c.is_demo,
+            ).where(raw_posts.c.post_id == pid)
+        ).mappings().first()
+        if current_raw is None:
+            raise AdminNotFoundError("原帖记录缺失，无法恢复自动解析")
+
+        current_demo = int(current_tr["is_demo"])
+        cur_raw_dict = dict(current_raw)
+        cur_norm = _normalize_post_fields(cur_raw_dict, now_iso)
+        cur_rev = get_vendor_catalog_revision_from_conn(conn)
+        if cur_rev != catalog_revision or _parse_sig(cur_norm) != snap_sig:
+            fresh_catalog = get_catalog_from_conn(conn, include_disabled=False)
+            with active_db_path(db_path), pinned_vendor_catalog(fresh_catalog):
+                reparsed = _call_parse_trade_post(
+                    cur_raw_dict,
+                    allow_llm=False,
+                    fetched_at=str(cur_raw_dict.get("fetched_at") or ""),
+                )
+
+        if reparsed is not None:
+            rec_to_write = {**reparsed, "creator": cur_norm["creator"]}
+            _upsert_trade_record(conn, rec_to_write)
+            conn.execute(
+                update(trade_records)
+                .where(trade_records.c.post_id == pid)
+                .values(
+                    manual_override=0,
+                    manual_fields_json="[]",
+                    manual_note=None,
+                    manual_edited_by=None,
+                    manual_edited_at=None,
+                )
+            )
+            updated_row = conn.execute(
+                select(trade_records).where(trade_records.c.post_id == pid)
+            ).mappings().first()
+            result_record = _serialize_admin_trade_record(updated_row, cur_raw_dict)
+        else:
+            conn.execute(delete(trade_records).where(trade_records.c.post_id == pid))
+            deleted = True
+
+        recompute_analytics(conn, is_demo=current_demo, collect_new_alerts=None)
+        bump_trade_records_revision_in_conn(conn, now_iso)
+
+    api_cache.clear()
+    return {
+        "status": "ok",
+        "post_id": pid,
+        "deleted": deleted,
+        "record": result_record,
+    }
+
+
 def upsert_posts_and_analyze(
     conn: Connection,
     posts: list[dict[str, Any]],
@@ -1006,12 +1618,14 @@ def upsert_posts_and_analyze(
             if existing_rows is not None
             else _fetch_existing_post_rows(conn, post_ids)
         )
+        manual_overrides = _fetch_manual_trade_records(conn, post_ids)
 
         added = 0
         updated = 0
         metadata_updated = 0
         skipped_unchanged = 0
         parsed_trades = 0
+        skipped_manual = 0
 
         for item in normalized_posts:
             norm = _normalize_post_fields(item, now_iso)
@@ -1064,41 +1678,76 @@ def upsert_posts_and_analyze(
             conn.execute(raw_stmt)
 
             if needs_reparse:
-                if preparsed_records is not None and post_id in preparsed_records:
-                    record = preparsed_records[post_id]
-                else:
-                    # 当来自 sync_rss_once（allow_in_tx_llm=False）时，写事务内严禁回退发起 LLM 请求
-                    effective_llm = allow_llm and allow_in_tx_llm
-                    with active_db_path(effective_db_path):
-                        record = parse_trade_post({**norm, "is_demo": is_demo}, allow_llm=effective_llm)
-
-                if record is not None:
-                    parsed_trades += 1
-                    _upsert_trade_record(conn, record)
-                    rec_status = str(record.get("trade_status") or "active").strip().lower()
+                manual_row = manual_overrides.get(post_id)
+                if manual_row is not None:
+                    skipped_manual += 1
+                    manual_fields = set(_parse_manual_fields(manual_row.get("manual_fields_json")))
+                    safe_updates: dict[str, Any] = {}
+                    if norm["creator"] != str(manual_row.get("creator") or ""):
+                        safe_updates["creator"] = norm["creator"]
+                    if norm["pub_date"] and norm["pub_date"] != str(manual_row.get("pub_date") or ""):
+                        safe_updates["pub_date"] = norm["pub_date"]
                     if (
-                        collect_new_trades is not None
-                        and record.get("asset_type") == "vps"
-                        and rec_status != "closed"
+                        "trade_status" not in manual_fields
+                        and str(manual_row.get("trade_status") or "active") != "closed"
                     ):
-                        collect_new_trades.append(
-                            {
-                                "post_id": post_id,
-                                "sku_key": record.get("sku_key"),
-                                "vendor": record.get("vendor"),
-                                "sku_label": record.get("sku_label"),
-                                "direction": record.get("direction"),
-                                "trade_status": rec_status,
-                                "net_premium_cny": record.get("net_premium_cny"),
-                                "ask_price_cny": record.get("ask_price_cny"),
-                                "title": norm["title"],
-                                "creator": norm["creator"],
-                                "link": norm["link"],
-                                "pub_date": norm["pub_date"],
-                            }
+                        detected_closed = False
+                        if preparsed_records is not None and post_id in preparsed_records:
+                            pre_rec = preparsed_records[post_id]
+                            if (
+                                pre_rec is not None
+                                and str(pre_rec.get("trade_status") or "").strip().lower() == "closed"
+                            ):
+                                detected_closed = True
+                        if not detected_closed:
+                            det_status, _det_reason = _detect_trade_status(
+                                norm["title"], strip_html(norm["description"])
+                            )
+                            detected_closed = det_status == "closed"
+                        if detected_closed:
+                            safe_updates["trade_status"] = "closed"
+                    if safe_updates:
+                        conn.execute(
+                            update(trade_records)
+                            .where(trade_records.c.post_id == post_id)
+                            .values(**safe_updates)
                         )
-                elif prev is not None:
-                    conn.execute(delete(trade_records).where(trade_records.c.post_id == post_id))
+                else:
+                    if preparsed_records is not None and post_id in preparsed_records:
+                        record = preparsed_records[post_id]
+                    else:
+                        # 当来自 sync_rss_once（allow_in_tx_llm=False）时，写事务内严禁回退发起 LLM 请求
+                        effective_llm = allow_llm and allow_in_tx_llm
+                        with active_db_path(effective_db_path):
+                            record = parse_trade_post({**norm, "is_demo": is_demo}, allow_llm=effective_llm)
+
+                    if record is not None:
+                        parsed_trades += 1
+                        _upsert_trade_record(conn, record)
+                        rec_status = str(record.get("trade_status") or "active").strip().lower()
+                        if (
+                            collect_new_trades is not None
+                            and record.get("asset_type") == "vps"
+                            and rec_status != "closed"
+                        ):
+                            collect_new_trades.append(
+                                {
+                                    "post_id": post_id,
+                                    "sku_key": record.get("sku_key"),
+                                    "vendor": record.get("vendor"),
+                                    "sku_label": record.get("sku_label"),
+                                    "direction": record.get("direction"),
+                                    "trade_status": rec_status,
+                                    "net_premium_cny": record.get("net_premium_cny"),
+                                    "ask_price_cny": record.get("ask_price_cny"),
+                                    "title": norm["title"],
+                                    "creator": norm["creator"],
+                                    "link": norm["link"],
+                                    "pub_date": norm["pub_date"],
+                                }
+                            )
+                    elif prev is not None:
+                        conn.execute(delete(trade_records).where(trade_records.c.post_id == post_id))
             else:
                 # 仅元数据（creator / link）变化：无需重解析，若 creator 变化同步更新 trade_records.creator
                 if prev is not None and prev["creator"] != norm["creator"]:
@@ -1116,6 +1765,7 @@ def upsert_posts_and_analyze(
                 is_demo=is_demo,
                 collect_new_alerts=collect_new_alerts if not force_recompute else None,
             )
+            bump_trade_records_revision_in_conn(conn, now_iso)
             if clear_cache:
                 api_cache.clear()
             recomputed = 1
@@ -1139,6 +1789,7 @@ def upsert_posts_and_analyze(
         "updated": updated,
         "metadata_updated": metadata_updated,
         "skipped_unchanged": skipped_unchanged,
+        "skipped_manual": skipped_manual,
         "parsed_trades": parsed_trades,
         "flip_pairs": analytics["flip_pairs"],
         "alerts": analytics["alerts"],
@@ -1179,6 +1830,7 @@ def reparse_existing_posts(
         or eff_limit > 0
     )
 
+    skipped_manual = 0
     with engine.connect() as rconn:
         catalog_revision, catalog_snapshot = read_vendor_catalog_with_revision_from_conn(
             rconn, include_disabled=False
@@ -1187,7 +1839,7 @@ def reparse_existing_posts(
             conds = [raw_posts.c.is_demo == is_demo]
             if post_ids:
                 conds.append(raw_posts.c.post_id.in_([str(pid) for pid in post_ids]))
-            rows = rconn.execute(
+            raw_all_rows = rconn.execute(
                 select(
                     raw_posts.c.post_id,
                     raw_posts.c.title,
@@ -1198,8 +1850,17 @@ def reparse_existing_posts(
                     raw_posts.c.pub_date,
                     raw_posts.c.fetched_at,
                     raw_posts.c.is_demo,
-                ).where(and_(*conds))
+                    trade_records.c.manual_override.label("tr_manual_override"),
+                )
+                .select_from(raw_posts.outerjoin(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
+                .where(and_(*conds))
             ).mappings().all()
+            rows = []
+            for rr in raw_all_rows:
+                if bool(rr["tr_manual_override"]):
+                    skipped_manual += 1
+                    continue
+                rows.append(rr)
         else:
             conds = [raw_posts.c.is_demo == is_demo]
             if post_ids:
@@ -1307,6 +1968,7 @@ def reparse_existing_posts(
                         trade_records.c.post_id.label("tr_post_id"),
                         trade_records.c.sku_key.label("tr_sku_key"),
                         trade_records.c.vendor.label("tr_vendor"),
+                        trade_records.c.manual_override.label("tr_manual_override"),
                     )
                     .select_from(raw_posts.outerjoin(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
                     .where(and_(*conds))
@@ -1315,6 +1977,9 @@ def reparse_existing_posts(
                 epoch_min = datetime.min.replace(tzinfo=timezone.utc)
                 paired: list[tuple[datetime | None, Any]] = []
                 for cand in raw_candidates:
+                    if bool(cand["tr_manual_override"]):
+                        skipped_manual += 1
+                        continue
                     if norm_scope == "unknown" and cand["tr_post_id"] is not None:
                         if (
                             classify_trade_sku(
@@ -1425,7 +2090,13 @@ def reparse_existing_posts(
                     for cr in cur:
                         current_rows[str(cr["post_id"])] = dict(cr)
 
+                manual_locked_ids = set(_fetch_manual_trade_records(conn, target_ids).keys())
+
                 for pid, (snap_sig, rec) in snapshots.items():
+                    if pid in manual_locked_ids:
+                        # 锁外解析期间该记录被管理员设为人工校准，严禁覆盖或删除
+                        skipped_manual += 1
+                        continue
                     cur_row = current_rows.get(pid)
                     if cur_row is None:
                         # 锁外解析期间原帖已被删除（如并发 clear_demo_data），严禁写回过期快照
@@ -1449,6 +2120,7 @@ def reparse_existing_posts(
 
                 if applied > 0:
                     analytics = recompute_analytics(conn, is_demo=is_demo)
+                    bump_trade_records_revision_in_conn(conn, now_iso)
                 else:
                     flip_cnt = int(
                         conn.execute(
@@ -1475,6 +2147,7 @@ def reparse_existing_posts(
         "applied": applied,
         "updated_trades": parsed_trades,
         "skipped_stale": skipped_stale,
+        "skipped_manual": skipped_manual,
         "stale_catalog": stale_catalog,
         "lease_lost": lease_lost,
         "catalog_revision": catalog_revision,
@@ -1703,6 +2376,7 @@ def sync_rss_once(
         post_ids = [str(item["post_id"]) for item in deduped_posts]
         with engine.connect() as rconn:
             existing_rows = _fetch_existing_post_rows(rconn, post_ids)
+            manual_override_ids = set(_fetch_manual_trade_records(rconn, post_ids).keys())
 
         preparsed_records: dict[str, dict[str, Any] | None] = {}
         max_calls_per_round = int(get_effective_ai_config(db_path=db_path).get("max_calls_per_round", 20))
@@ -1712,6 +2386,9 @@ def sync_rss_once(
                 pid = norm["post_id"]
                 prev = existing_rows.get(pid)
                 if prev is not None and _parse_sig(prev) == _parse_sig(norm):
+                    continue
+                if pid in manual_override_ids:
+                    # 人工校准记录在事务内受防覆盖保护，仅做纯规则轻量检测（省去 LLM 消耗）
                     continue
                 preparsed_records[pid] = parse_trade_post({**norm, "is_demo": 0}, allow_llm=True)
 

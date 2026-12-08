@@ -88,6 +88,11 @@ trade_records = Table(
     Column("confidence", Float, nullable=False, server_default="0.0"),
     Column("pub_date", String(64), nullable=False),
     Column("is_demo", Integer, nullable=False, server_default="0"),
+    Column("manual_override", Integer, nullable=False, server_default="0", default=0),
+    Column("manual_fields_json", Text, nullable=False, server_default="'[]'", default="[]"),
+    Column("manual_note", Text, nullable=True),
+    Column("manual_edited_by", String(120), nullable=True),
+    Column("manual_edited_at", String(64), nullable=True),
     Index("idx_trade_sku_demo_pub", "sku_key", "is_demo", "pub_date"),
     Index("idx_trade_creator_demo_pub", "creator", "is_demo", "pub_date"),
     Index("idx_trade_vendor_demo", "vendor", "is_demo"),
@@ -552,10 +557,21 @@ def _ensure_trade_records_columns(conn: Connection) -> bool:
     from sqlalchemy import inspect as sa_inspect
 
     existing_cols = {c["name"] for c in sa_inspect(conn).get_columns("trade_records")}
-    if "trade_status" not in existing_cols:
-        conn.execute(text("ALTER TABLE trade_records ADD COLUMN trade_status VARCHAR(16) NOT NULL DEFAULT 'active'"))
-        return True
-    return False
+    added_trade_status = False
+    migrations = [
+        ("trade_status", "VARCHAR(16) NOT NULL DEFAULT 'active'"),
+        ("manual_override", "INTEGER NOT NULL DEFAULT 0"),
+        ("manual_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("manual_note", "TEXT"),
+        ("manual_edited_by", "VARCHAR(120)"),
+        ("manual_edited_at", "VARCHAR(64)"),
+    ]
+    for col_name, col_ddl in migrations:
+        if col_name not in existing_cols:
+            conn.execute(text(f"ALTER TABLE trade_records ADD COLUMN {col_name} {col_ddl}"))
+            if col_name == "trade_status":
+                added_trade_status = True
+    return added_trade_status
 
 
 def _backfill_legacy_trade_status(

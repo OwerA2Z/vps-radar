@@ -131,6 +131,62 @@ export interface TradeRecordItem {
   confidence: number;
   pub_date: string;
   is_demo: boolean;
+  manual_override?: boolean;
+  manual_fields?: string[];
+  manual_note?: string | null;
+  manual_edited_by?: string | null;
+  manual_edited_at?: string | null;
+}
+
+export type TradeRecordAssociationAction = "keep" | "rebind" | "unlink" | "mark_non_vps";
+export type TradeRecordPriceMode = "premium" | "residual_plus" | "total" | "unknown";
+export type TradeRecordDirection = "sell" | "buy" | "unknown";
+
+export interface AdminTradeRecordUpdatePayload {
+  association_action?: TradeRecordAssociationAction;
+  sku_key?: string | null;
+  price_mode?: TradeRecordPriceMode;
+  net_premium_cny?: number | null;
+  ask_price_cny?: number | null;
+  residual_value_cny?: number | null;
+  direction?: TradeRecordDirection;
+  trade_status?: TradeStatus;
+  manual_note?: string | null;
+}
+
+export interface AdminTradeRecordDetail extends TradeRecordItem {
+  asset_type: string;
+  vendor: string;
+  sku_key: string;
+  sku_label: string;
+  region: string;
+  manual_override: boolean;
+  manual_fields: string[];
+  manual_note: string | null;
+  manual_edited_by: string | null;
+  manual_edited_at: string | null;
+}
+
+export interface AdminTradeRecordUpdateResponse {
+  status: string;
+  record: AdminTradeRecordDetail;
+}
+
+export interface AdminTradeRecordResetResponse {
+  status: string;
+  post_id: string;
+  deleted: boolean;
+  record: AdminTradeRecordDetail | null;
+}
+
+export type ManualRecordCategoryFilter = "all" | "vps" | "unknown" | "non_vps";
+
+export interface AdminManualTradeRecordsResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  items: AdminTradeRecordDetail[];
 }
 
 export interface SkuTrendResponse {

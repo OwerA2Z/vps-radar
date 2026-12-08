@@ -1389,6 +1389,28 @@ def _midday_iso_for_day(day_str: str, tz: tzinfo) -> str:
     return datetime(year, month, day, 12, 0, 0, tzinfo=tz).isoformat()
 
 
+def _parse_manual_fields_json(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw if isinstance(x, str) and x.strip()]
+    try:
+        parsed = json.loads(str(raw))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+    return out
+
+
 def get_sku_trend(
     conn: Connection,
     sku_key: str,
@@ -1399,6 +1421,7 @@ def get_sku_trend(
     public_mode: bool = False,
     *,
     runtime_settings: dict[str, Any] | None = None,
+    include_manual_meta: bool = False,
 ) -> dict[str, Any]:
     rt_cfg = (
         runtime_settings
@@ -1533,29 +1556,34 @@ def get_sku_trend(
 
     for r, dt_utc in limited_pairs:
         tr_status = str(r.get("trade_status") or "active")
-        records.append(
-            {
-                "post_id": r["post_id"],
-                "title": r["title"],
-                "link": r["link"],
-                "creator": r["creator"],
-                "direction": r["direction"],
-                "trade_status": tr_status,
-                "price_mode": r["price_mode"],
-                "ask_price_cny": r["ask_price_cny"],
-                "net_premium_cny": r["net_premium_cny"],
-                "residual_value_cny": r["residual_value_cny"],
-                "renew_price": r["renew_price"],
-                "renew_currency": r["renew_currency"],
-                "billing_cycle": r["billing_cycle"],
-                "expire_date": r["expire_date"],
-                "transfer_type": r["transfer_type"],
-                "parse_source": r["parse_source"],
-                "confidence": r["confidence"],
-                "pub_date": r["pub_date"],
-                "is_demo": bool(r["is_demo"]),
-            }
-        )
+        rec_item: dict[str, Any] = {
+            "post_id": r["post_id"],
+            "title": r["title"],
+            "link": r["link"],
+            "creator": r["creator"],
+            "direction": r["direction"],
+            "trade_status": tr_status,
+            "price_mode": r["price_mode"],
+            "ask_price_cny": r["ask_price_cny"],
+            "net_premium_cny": r["net_premium_cny"],
+            "residual_value_cny": r["residual_value_cny"],
+            "renew_price": r["renew_price"],
+            "renew_currency": r["renew_currency"],
+            "billing_cycle": r["billing_cycle"],
+            "expire_date": r["expire_date"],
+            "transfer_type": r["transfer_type"],
+            "parse_source": r["parse_source"],
+            "confidence": r["confidence"],
+            "pub_date": r["pub_date"],
+            "is_demo": bool(r["is_demo"]),
+        }
+        if include_manual_meta:
+            rec_item["manual_override"] = bool(r.get("manual_override"))
+            rec_item["manual_fields"] = _parse_manual_fields_json(r.get("manual_fields_json"))
+            rec_item["manual_note"] = r.get("manual_note")
+            rec_item["manual_edited_by"] = r.get("manual_edited_by")
+            rec_item["manual_edited_at"] = r.get("manual_edited_at")
+        records.append(rec_item)
         val = r[value_col]
         if val is None or dt_utc is None:
             continue

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 from sqlalchemy import and_, delete, desc, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -75,6 +76,7 @@ from app.admin_store import (
     get_persisted_alerts_read_revision,
     get_persisted_catalog_revision,
     get_persisted_digest_revision,
+    get_persisted_trade_records_revision,
     get_persisted_watchlist_revision,
     get_public_ai_settings,
     get_public_notify_settings,
@@ -122,7 +124,13 @@ from app.analyzer import (
     query_alerts,
 )
 from app.cache import api_cache
-from app.collector import reparse_existing_posts, sync_rss_once
+from app.collector import (
+    admin_reset_trade_record,
+    admin_update_trade_record,
+    list_manual_trade_records,
+    reparse_existing_posts,
+    sync_rss_once,
+)
 from app.digest import (
     generate_market_digest,
     get_latest_market_digest,
@@ -449,6 +457,59 @@ class ServiceAccessBulkUpdateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     modules: dict[str, StrictBool] = Field(...)
     routes: dict[str, Literal["public", "admin_only", "disabled"] | None] = Field(...)
+
+
+class AdminTradeRecordUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    post_id: StrictStr = Field(..., min_length=1, max_length=120)
+    association_action: Literal["keep", "rebind", "unlink", "mark_non_vps"] = "keep"
+    sku_key: str | None = Field(default=None, max_length=128)
+    price_mode: Literal["premium", "residual_plus", "total", "unknown"] | None = None
+    net_premium_cny: float | None = None
+    ask_price_cny: float | None = None
+    residual_value_cny: float | None = None
+    direction: Literal["sell", "buy", "unknown"] | None = None
+    trade_status: Literal["active", "closed"] | None = None
+    manual_note: str | None = Field(default=None, max_length=300)
+
+    @field_validator("post_id")
+    @classmethod
+    def _validate_post_id_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("post_id 不能为空白字符")
+        return v
+
+    @field_validator("net_premium_cny", "ask_price_cny", "residual_value_cny", mode="before")
+    @classmethod
+    def _reject_bool_or_non_finite(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            raise ValueError("数值字段不能为布尔值")
+        if isinstance(v, str):
+            raise ValueError("数值字段必须是数字或 null")
+        if isinstance(v, (int, float)):
+            try:
+                fval = float(v)
+            except OverflowError:
+                raise ValueError("数值字段超出合法数值范围") from None
+            if not math.isfinite(fval):
+                raise ValueError("数值字段不能为 NaN 或无穷大")
+            if abs(fval) > 1_000_000.0:
+                raise ValueError("数值字段超出合理范围")
+        return v
+
+
+class AdminTradeRecordResetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    post_id: StrictStr = Field(..., min_length=1, max_length=120)
+
+    @field_validator("post_id")
+    @classmethod
+    def _validate_post_id_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("post_id 不能为空白字符")
+        return v
 
 
 _CSRF_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -1499,7 +1560,7 @@ async def _sanitized_validation_exception_handler(
     request: Request,
     exc: RequestValidationError,
 ):
-    """对 /api/admin/auth/* 的 422 校验错误脱敏，严禁回显密码原文或敏感 input/ctx。"""
+    """对 /api/admin/auth/* 的 422 校验错误脱敏，并防止 input 含 NaN/Inf 时 Starlette JSONResponse 抛 500。"""
     if request.url.path.startswith("/api/admin/auth/"):
         sanitized_errors = [
             {
@@ -1514,7 +1575,18 @@ async def _sanitized_validation_exception_handler(
             content={"detail": sanitized_errors},
             headers={"Cache-Control": "no-store"},
         )
-    return await request_validation_exception_handler(request, exc)
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except ValueError:
+        sanitized_errors = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "参数校验失败")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 @app.middleware("http")
@@ -1635,13 +1707,14 @@ def api_overview(
     if alerts_identity_sensitive:
         response.headers["Cache-Control"] = "no-store"
     cat_rev = get_persisted_catalog_revision()
+    tr_rev = get_persisted_trade_records_revision()
     alerts_rev = get_persisted_alerts_read_revision() if use_server_alerts else 0
     rt_cfg = get_effective_runtime_settings()
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
     cache_key = (
         f"overview:{effective_mode}:{public}:sa={int(use_server_alerts)}:"
-        f"ar={alerts_rev}:rev={cat_rev}:mw={mw_days}:tz={tz_name}"
+        f"ar={alerts_rev}:rev={cat_rev}:tr={tr_rev}:mw={mw_days}:tz={tz_name}"
     )
 
     def _load() -> dict[str, Any]:
@@ -2551,6 +2624,82 @@ async def api_admin_reparse(
         )
 
 
+@app.get(
+    "/api/admin/trade-records/manual",
+    dependencies=[Depends(_require_admin)],
+)
+def api_admin_list_manual_trade_records(
+    response: Response,
+    mode: str = Query("all", pattern="^(all|real|demo)$"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    category: Literal["all", "vps", "unknown", "non_vps"] = Query("all"),
+    q: str | None = Query(default=None, max_length=200),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    effective_mode = "real" if is_public_mode() and mode == "all" else mode
+    try:
+        with get_conn() as conn:
+            return list_manual_trade_records(
+                conn,
+                mode=effective_mode,
+                limit=limit,
+                offset=offset,
+                category=category,
+                q=q,
+            )
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.patch(
+    "/api/admin/trade-records/override",
+    dependencies=[Depends(_require_admin)],
+)
+def api_admin_update_trade_record(
+    body: AdminTradeRecordUpdateBody,
+    request: Request,
+) -> dict[str, Any]:
+    auth_ctx = getattr(request.state, "admin_auth", {}) or {}
+    edited_by = str(auth_ctx.get("username") or auth_ctx.get("auth_method") or "admin")
+    try:
+        return admin_update_trade_record(
+            body.post_id,
+            association_action=body.association_action,
+            sku_key=body.sku_key,
+            fields_set=set(body.model_fields_set),
+            price_mode=body.price_mode,
+            net_premium_cny=body.net_premium_cny,
+            ask_price_cny=body.ask_price_cny,
+            residual_value_cny=body.residual_value_cny,
+            direction=body.direction,
+            trade_status=body.trade_status,
+            manual_note=body.manual_note,
+            edited_by=edited_by,
+        )
+    except AdminNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@app.post(
+    "/api/admin/trade-records/reset",
+    dependencies=[Depends(_require_admin)],
+)
+def api_admin_reset_trade_record(body: AdminTradeRecordResetBody) -> dict[str, Any]:
+    try:
+        return admin_reset_trade_record(body.post_id)
+    except AdminNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 @app.get("/api/skus")
 def api_skus(
     request: Request,
@@ -2570,13 +2719,14 @@ def api_skus(
         response.headers["Cache-Control"] = "no-store"
     vendor_clean = vendor.strip() if vendor else None
     cat_rev = get_persisted_catalog_revision()
+    tr_rev = get_persisted_trade_records_revision()
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
     rt_cfg = get_effective_runtime_settings()
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
     cache_key = (
         f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:sw={int(use_server_wl)}:"
-        f"cr={cat_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
+        f"cr={cat_rev}:tr={tr_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
     )
 
     def _load() -> dict[str, Any]:
@@ -2648,6 +2798,7 @@ def api_skus_compare(
     mw_days = int(rt_cfg["median_window_days"])
     skus_sorted = sorted(sku_list)
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
+    tr_rev = get_persisted_trade_records_revision()
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2664,7 +2815,7 @@ def api_skus_compare(
     if days in (0, 7, 30, 90):
         cache_key = (
             f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:"
-            f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}"
+            f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}:tr={tr_rev}"
         )
         cached = api_cache.get_or_set(
             cache_key,
@@ -2705,15 +2856,17 @@ def api_sku_trend(
         is_admin=is_admin,
         snapshot=snapshot,
     )
-    if wl_identity_sensitive:
+    response.headers["Vary"] = "Authorization, Cookie"
+    if wl_identity_sensitive or is_admin:
         response.headers["Cache-Control"] = "no-store"
     rt_cfg = get_effective_runtime_settings()
     tz_name = str(rt_cfg["display_timezone"])
     mw_days = int(rt_cfg["median_window_days"])
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
+    tr_rev = get_persisted_trade_records_revision()
     cache_key = (
         f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:"
-        f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}"
+        f"sw={int(use_server_wl)}:adm={1 if is_admin else 0}:{tz_name}:mw={mw_days}:wr={wl_rev}:tr={tr_rev}"
     )
 
     def _load() -> dict[str, Any]:
@@ -2727,6 +2880,7 @@ def api_sku_trend(
                 limit=limit,
                 public_mode=not use_server_wl,
                 runtime_settings=rt_cfg,
+                include_manual_meta=is_admin,
             )
 
     return api_cache.get_or_set(
@@ -2792,6 +2946,7 @@ def api_traders(
 
     q_clean = q.strip()
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
+    tr_rev = get_persisted_trade_records_revision()
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2819,7 +2974,7 @@ def api_traders(
 
     cache_key = (
         f"traders:{effective_mode}:{server_only_watched}:{risk_level}:{sort}:"
-        f"p={page}:ps={page_size}:{public}:sw={int(use_server_wl)}:wr={wl_rev}"
+        f"p={page}:ps={page_size}:{public}:sw={int(use_server_wl)}:wr={wl_rev}:tr={tr_rev}"
     )
     return api_cache.get_or_set(cache_key, _load)
 
@@ -2919,7 +3074,8 @@ def api_user_profile(
     if wl_identity_sensitive:
         response.headers["Cache-Control"] = "no-store"
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
-    cache_key = f"user:{creator}:{effective_mode}:{public}:sw={int(use_server_wl)}:wr={wl_rev}"
+    tr_rev = get_persisted_trade_records_revision()
+    cache_key = f"user:{creator}:{effective_mode}:{public}:sw={int(use_server_wl)}:wr={wl_rev}:tr={tr_rev}"
 
     def _load() -> dict[str, Any]:
         with get_conn() as conn:
@@ -2965,11 +3121,12 @@ def api_alerts(
     if alerts_identity_sensitive:
         response.headers["Cache-Control"] = "no-store"
     alerts_rev = get_persisted_alerts_read_revision() if use_server_alerts else 0
+    tr_rev = get_persisted_trade_records_revision()
     # 仅当当前调用方启用了服务端已读能力时，才读取与过滤服务端全局 is_read 状态
     server_is_read = is_read if use_server_alerts else None
     cache_key = (
         f"alerts:{effective_mode}:{alert_type or 'all'}:{severity or 'all'}:"
-        f"{server_is_read or 'all'}:{limit}:{public}:sa={int(use_server_alerts)}:ar={alerts_rev}"
+        f"{server_is_read or 'all'}:{limit}:{public}:sa={int(use_server_alerts)}:ar={alerts_rev}:tr={tr_rev}"
     )
 
     def _load() -> dict[str, Any]:

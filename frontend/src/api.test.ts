@@ -394,4 +394,60 @@ describe("api auth requests, credentials and CSRF headers", () => {
     const [wlMinUrl] = fetchMock.mock.calls[6] as [string, RequestInit];
     expect(wlMinUrl).toBe("/api/watchlist?min_revision=5");
   });
+
+  it("calls fixed admin trade record endpoints with raw post_id in JSON body and CSRF headers", async () => {
+    setAdminToken("trade-ops-token");
+
+    await api.getAdminManualTradeRecords({
+      mode: "real",
+      limit: 50,
+      offset: 200,
+      category: "non_vps",
+      q: "manual-old-001",
+    });
+    const [listUrl, listInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(listUrl).toBe(
+      "/api/admin/trade-records/manual?mode=real&limit=50&offset=200&category=non_vps&q=manual-old-001"
+    );
+    expect((listInit.headers as Headers).get("Authorization")).toBe("Bearer trade-ops-token");
+    expect((listInit.headers as Headers).get("X-Requested-With")).toBeNull();
+
+    const specialIds = ["10001/../10002", "foo/./bar", "raw%2Fid", "10001/reset"];
+    for (const pid of specialIds) {
+      fetchMock.mockClear();
+      await api.updateAdminTradeRecord(pid, {
+        association_action: "rebind",
+        sku_key: "dmit:lax-pro-malibu",
+        net_premium_cny: 120,
+        ask_price_cny: null,
+        manual_note: "人工核对",
+      });
+      const [patchUrl, patchInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(patchUrl).toBe("/api/admin/trade-records/override");
+      expect(patchInit.method).toBe("PATCH");
+      expect(patchInit.credentials).toBe("same-origin");
+      expect((patchInit.headers as Headers).get("Authorization")).toBe("Bearer trade-ops-token");
+      expect((patchInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+      expect((patchInit.headers as Headers).get("Content-Type")).toBe("application/json");
+      expect(patchInit.body).toBe(
+        JSON.stringify({
+          post_id: pid,
+          association_action: "rebind",
+          sku_key: "dmit:lax-pro-malibu",
+          net_premium_cny: 120,
+          ask_price_cny: null,
+          manual_note: "人工核对",
+        })
+      );
+
+      await api.resetAdminTradeRecord(pid);
+      const [resetUrl, resetInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(resetUrl).toBe("/api/admin/trade-records/reset");
+      expect(resetInit.method).toBe("POST");
+      expect(resetInit.credentials).toBe("same-origin");
+      expect((resetInit.headers as Headers).get("Authorization")).toBe("Bearer trade-ops-token");
+      expect((resetInit.headers as Headers).get("X-Requested-With")).toBe("XMLHttpRequest");
+      expect(resetInit.body).toBe(JSON.stringify({ post_id: pid }));
+    }
+  });
 });

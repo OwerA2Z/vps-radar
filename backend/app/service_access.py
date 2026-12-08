@@ -275,6 +275,9 @@ BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     RouteDef("GET", "/api/skus/compare", "trends", "多机型走势对比", "同时对比 2~4 个 SKU 的历史走势曲线", "public", "public"),
     RouteDef("GET", "/api/skus/{sku_key:path}/trend", "trends", "获取单机型走势", "获取指定 SKU 的历史交易点与日级中位数走势", "public", "public"),
     RouteDef("GET", "/api/vendors", "trends", "获取启用厂家列表", "获取前台可见的厂家元信息列表", "public", "public"),
+    RouteDef("GET", "/api/admin/trade-records/manual", "trends", "查询已人工校准交易记录", "获取所有已人工校准的交易记录清单（含已解除关联与标记非 VPS 记录）", "admin_only", "admin_only"),
+    RouteDef("PATCH", "/api/admin/trade-records/override", "trends", "人工修正交易记录", "管理员主动修正单条交易记录的归属机型、价格与状态并防自动覆盖", "admin_only", "admin_only"),
+    RouteDef("POST", "/api/admin/trade-records/reset", "trends", "恢复交易记录自动解析", "撤销单条交易记录的人工校准并按当前规则重新解析", "admin_only", "admin_only"),
     # --- traders ---
     RouteDef("GET", "/api/traders", "traders", "查询倒手雷达榜", "分页查询与筛选高频交易特征评分榜", "public", "public"),
     # --- timeline ---

@@ -3,12 +3,16 @@ import type {
   AdminChangePasswordPayload,
   AdminChangePasswordResponse,
   AdminFxSettingsResponse,
+  AdminManualTradeRecordsResponse,
   AdminNonVpsKeywordsResponse,
   AdminOpsStatusResponse,
   AdminRuntimeSettingsResponse,
   AdminRuntimeSettingsUpdatePayload,
   AdminServiceBulkUpdatePayload,
   AdminServicesResponse,
+  AdminTradeRecordResetResponse,
+  AdminTradeRecordUpdatePayload,
+  AdminTradeRecordUpdateResponse,
   AdminVendorConfig,
   AdminVendorCreatePayload,
   AdminVendorUpdatePayload,
@@ -24,6 +28,7 @@ import type {
   DigestPushResponse,
   DigestSettingsResponse,
   DigestSettingsUpdatePayload,
+  ManualRecordCategoryFilter,
   MarketDigestItem,
   NotifyLogItem,
   NotifySettingsResponse,
@@ -1049,6 +1054,54 @@ export const api = {
   resetAdminServices(): Promise<AdminServicesResponse> {
     return requestJson("/api/admin/settings/services/reset", {
       method: "POST",
+    });
+  },
+
+  getAdminManualTradeRecords(
+    options: {
+      mode?: DataMode;
+      limit?: number;
+      offset?: number;
+      category?: ManualRecordCategoryFilter;
+      q?: string;
+      signal?: AbortSignal;
+    } = {}
+  ): Promise<AdminManualTradeRecordsResponse> {
+    const {
+      mode = "all",
+      limit = 50,
+      offset = 0,
+      category = "all",
+      q,
+      signal,
+    } = options;
+    const qs = new URLSearchParams({
+      mode,
+      limit: String(limit),
+      offset: String(Math.max(0, Math.floor(offset))),
+      category,
+    });
+    const cleanedQ = (q || "").trim();
+    if (cleanedQ) {
+      qs.set("q", cleanedQ);
+    }
+    return requestJson(`/api/admin/trade-records/manual?${qs.toString()}`, { signal });
+  },
+
+  updateAdminTradeRecord(
+    postId: string,
+    payload: AdminTradeRecordUpdatePayload
+  ): Promise<AdminTradeRecordUpdateResponse> {
+    return requestJson("/api/admin/trade-records/override", {
+      method: "PATCH",
+      body: JSON.stringify({ post_id: postId, ...payload }),
+    });
+  },
+
+  resetAdminTradeRecord(postId: string): Promise<AdminTradeRecordResetResponse> {
+    return requestJson("/api/admin/trade-records/reset", {
+      method: "POST",
+      body: JSON.stringify({ post_id: postId }),
     });
   },
 };

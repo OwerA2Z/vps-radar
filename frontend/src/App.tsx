@@ -1107,6 +1107,7 @@ export default function App() {
                     <TrendTab
                       mode={effectiveMode}
                       publicMode={publicMode}
+                      isAdmin={Boolean(servicesStatus?.is_admin)}
                       watchlistCap={watchlistCap}
                       theme={theme}
                       initialVendor={trendVendor}
@@ -1119,6 +1120,7 @@ export default function App() {
                       onNavigateUser={navigateToUser}
                       onOpenCalculator={handleOpenCalculator}
                       onWatchChanged={handlePrefsChanged}
+                      onDataChanged={bumpAll}
                       onNotify={notify}
                     />
                   )}

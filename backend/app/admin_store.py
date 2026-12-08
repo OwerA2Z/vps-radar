@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from sqlalchemy import delete, func, literal, select, update
+from sqlalchemy import Integer, Text, cast, delete, func, literal, select, update
 from sqlalchemy.engine import Connection, URL, make_url
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -110,6 +110,7 @@ VENDOR_SEEDED_KEY = "vendor_catalog_seeded"
 VENDOR_REVISION_KEY = "vendor_catalog_revision"
 WATCHLIST_REVISION_KEY = "watchlist_revision"
 ALERTS_READ_REVISION_KEY = "alerts_read_revision"
+TRADE_RECORDS_REVISION_KEY = "trade_records_revision"
 OPS_STATE_KEY_PREFIX = "ops_state:"
 VALID_OP_NAMES = ("sync", "reparse")
 DEFAULT_OP_LEASE_SECONDS = 120
@@ -2155,6 +2156,38 @@ def get_persisted_alerts_read_revision(db_path: Path | None = None) -> int:
 def get_persisted_digest_revision(db_path: Path | None = None) -> int:
     """轻量单值读取当前持久化的行情简报版本号（用于多进程 API 缓存键）。"""
     return _read_persisted_revision(DIGEST_REVISION_KEY, db_path=db_path)
+
+
+def get_persisted_trade_records_revision(db_path: Path | None = None) -> int:
+    """轻量单值读取当前持久化的交易记录版本号（用于多进程 API 缓存键）。"""
+    return _read_persisted_revision(TRADE_RECORDS_REVISION_KEY, db_path=db_path)
+
+
+def bump_trade_records_revision_in_conn(conn: Connection, now_iso: str | None = None) -> int:
+    """在当前写事务内通过单条原子 UPSERT 递增 app_settings['trade_records_revision']（SQLite / PostgreSQL 通用）。"""
+    ts = now_iso or _now_iso()
+    stmt = dialect_insert(conn, app_settings).values(
+        key=TRADE_RECORDS_REVISION_KEY,
+        value_json="1",
+        updated_at=ts,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["key"],
+        set_={
+            "value_json": cast(cast(app_settings.c.value_json, Integer) + 1, Text),
+            "updated_at": stmt.excluded.updated_at,
+        },
+    )
+    conn.execute(stmt)
+    row = conn.execute(
+        select(app_settings.c.value_json).where(app_settings.c.key == TRADE_RECORDS_REVISION_KEY)
+    ).first()
+    if row and row[0] is not None:
+        try:
+            return int(str(row[0]))
+        except (ValueError, TypeError):
+            return 1
+    return 1
 
 
 def bump_digest_revision_in_conn(conn: Connection, now_iso: str | None = None) -> int:

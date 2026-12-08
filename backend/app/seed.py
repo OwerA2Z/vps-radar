@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import delete
 
+from app.admin_store import bump_trade_records_revision_in_conn
 from app.cache import api_cache
 from app.collector import upsert_posts_and_analyze
 from app.db import (
@@ -575,6 +576,8 @@ def clear_demo_data(db_path: Path | None = None) -> dict[str, int]:
         c_flips = int(conn.execute(delete(flip_pairs).where(flip_pairs.c.is_demo == 1)).rowcount or 0)
         c_scores = int(conn.execute(delete(trader_scores).where(trader_scores.c.is_demo == 1)).rowcount or 0)
         c_alerts = int(conn.execute(delete(alerts).where(alerts.c.is_demo == 1)).rowcount or 0)
+        if c_trades > 0 or c_posts > 0:
+            bump_trade_records_revision_in_conn(conn)
     api_cache.clear()
     return {
         "deleted_posts": c_posts,
