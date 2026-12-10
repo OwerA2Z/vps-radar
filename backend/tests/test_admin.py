@@ -81,7 +81,7 @@ def test_admin_auth_matrix_local_token_and_non_ascii_token(tmp_path, monkeypatch
         # 1. 公开模式未配置 ADMIN_TOKEN 且关闭自动初始化：状态可读，全部受保护接口统一 403
         st = client.get("/api/admin/auth/status")
         assert st.status_code == 200
-        assert st.headers.get("cache-control") == "no-store"
+        assert st.headers.get("cache-control") == "private, no-store"
         assert st.json() == {
             "public_mode": True,
             "admin_token_configured": False,
@@ -2073,7 +2073,7 @@ def test_admin_account_bootstrap_env_rules_and_no_overwrite(tmp_path, monkeypatc
     with TestClient(app) as client:
         st = client.get("/api/admin/auth/status")
         assert st.status_code == 200
-        assert st.headers.get("cache-control") == "no-store"
+        assert st.headers.get("cache-control") == "private, no-store"
         data = st.json()
         assert data == {
             "public_mode": True,
@@ -2124,7 +2124,7 @@ def test_admin_account_setup_anti_hijack_and_local_auto_session(tmp_path, monkey
             json={"username": "hacker", "password": "StrongPassword!1"},
         )
         assert r_hijack.status_code == 403
-        assert r_hijack.headers.get("cache-control") == "no-store"
+        assert r_hijack.headers.get("cache-control") == "private, no-store"
 
         # 2. 切为本地模式免登录直通：can_setup_account=True，调用 /setup 创建账号并立即签发 HttpOnly Cookie
         monkeypatch.setenv("PUBLIC_MODE", "0")
@@ -2139,7 +2139,7 @@ def test_admin_account_setup_anti_hijack_and_local_auto_session(tmp_path, monkey
             json={"username": "local_boss", "password": "LocalSecret!2026"},
         )
         assert r_setup.status_code == 200
-        assert r_setup.headers.get("cache-control") == "no-store"
+        assert r_setup.headers.get("cache-control") == "private, no-store"
         set_cookie_hdr = r_setup.headers.get("set-cookie", "")
         assert f"{ADMIN_SESSION_COOKIE_NAME}=" in set_cookie_hdr
         assert "httponly" in set_cookie_hdr.lower()
@@ -2201,7 +2201,7 @@ def test_admin_session_login_logout_expiry_change_password_and_rate_limit(tmp_pa
             json={"username": "admin", "password": "AnyPassword!123"},
         )
         assert r_no_acc.status_code == 400
-        assert r_no_acc.headers.get("cache-control") == "no-store"
+        assert r_no_acc.headers.get("cache-control") == "private, no-store"
 
     # 创建单管理员账号
     create_initial_admin("admin_user", "OldPass#2026!", db_path=db_path)
@@ -2213,7 +2213,7 @@ def test_admin_session_login_logout_expiry_change_password_and_rate_limit(tmp_pa
             json={"username": "admin_user", "password": "OldPass#2026!"},
         )
         assert r_l1.status_code == 200
-        assert r_l1.headers.get("cache-control") == "no-store"
+        assert r_l1.headers.get("cache-control") == "private, no-store"
         assert r_l1.json()["auth_method"] == "session"
         assert r_l1.json()["username"] == "admin_user"
         tok1 = dev1.cookies.get(ADMIN_SESSION_COOKIE_NAME)
@@ -2240,7 +2240,7 @@ def test_admin_session_login_logout_expiry_change_password_and_rate_limit(tmp_pa
             json={"current_password": "WrongOldPassword!", "new_password": "NewPass#2026!"},
         )
         assert r_bad_old.status_code == 401
-        assert r_bad_old.headers.get("cache-control") == "no-store"
+        assert r_bad_old.headers.get("cache-control") == "private, no-store"
         assert dev1.get("/api/admin/settings/ai").status_code == 200
 
         r_chg = dev1.post(
@@ -2356,7 +2356,7 @@ def test_admin_session_login_logout_expiry_change_password_and_rate_limit(tmp_pa
         )
         assert r_blk.status_code == 429
         assert int(r_blk.headers["Retry-After"]) >= 1
-        assert r_blk.headers.get("cache-control") == "no-store"
+        assert r_blk.headers.get("cache-control") == "private, no-store"
 
 
 def test_admin_cookie_csrf_and_secure_flag_proxy_matrix(tmp_path, monkeypatch):
@@ -2870,7 +2870,7 @@ def test_admin_auth_422_redacts_password_and_500_sets_no_store(tmp_path, monkeyp
         ):
             resp = client.post(path, headers=headers, json=payload)
             assert resp.status_code == 422
-            assert resp.headers.get("cache-control") == "no-store"
+            assert resp.headers.get("cache-control") == "private, no-store"
             assert "SUPER_SECRET_PASSWORD_LEAK_CHECK_" not in resp.text
             body = resp.json()
             assert isinstance(body.get("detail"), list) and len(body["detail"]) >= 1
@@ -2886,7 +2886,7 @@ def test_admin_auth_422_redacts_password_and_500_sets_no_store(tmp_path, monkeyp
         monkeypatch.setattr(main_mod, "get_admin_account", _boom)
         r_500 = client.get("/api/admin/auth/status")
         assert r_500.status_code == 500
-        assert r_500.headers.get("cache-control") == "no-store"
+        assert r_500.headers.get("cache-control") == "private, no-store"
         assert "internal-db-secret-dsn-failure" not in r_500.text
 
 

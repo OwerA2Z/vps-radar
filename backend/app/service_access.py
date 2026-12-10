@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import posixpath
 import threading
 import time
 from typing import Any, Literal
@@ -14,6 +16,7 @@ from fastapi.routing import APIRoute
 from sqlalchemy import select
 from sqlalchemy.engine import Connection, URL
 from sqlalchemy.exc import SQLAlchemyError
+from starlette._utils import get_route_path as _starlette_get_route_path
 
 from app.admin_store import (
     AdminConflictError,
@@ -61,6 +64,12 @@ ALERTS_READ_WRITE_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
+_FORCE_ADMIN_PREFIXES: tuple[str, ...] = (
+    "/api/admin",
+    "/api/sync",
+    "/api/demo",
+)
+
 _FORCE_ADMIN_NON_ADMIN_PREFIX_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("POST", "/api/sync"),
@@ -89,6 +98,75 @@ _PUBLIC_AUTH_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/admin/auth/logout"),
     }
 )
+
+PUBLIC_MODE_DISABLED_DOC_PATHS: frozenset[str] = frozenset(
+    {
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+        "/openapi.json",
+    }
+)
+
+
+def get_app_relative_path(scope: Mapping[str, Any]) -> str:
+    """
+    提取与 FastAPI/Starlette 路由器逐字节一致的应用相对路径。
+    直接复用 Starlette 内部 get_route_path(scope)，保留 ASGI root_path 原值语义（不裁剪尾斜杠）。
+    """
+    return _starlette_get_route_path(scope)  # type: ignore[arg-type]
+
+
+def normalize_security_path(raw_path: str) -> str:
+    """规范化用于安全范围判定的路径：先折叠前导多斜杠，再执行 posixpath.normpath。"""
+    collapsed = "/" + raw_path.lstrip("/")
+    return posixpath.normpath(collapsed)
+
+
+def _matches_path_prefix(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def is_forced_admin_path(app_rel_path: str, method: str | None = None) -> bool:
+    """
+    判断应用相对路径是否属于统一强制管理员受管范围（/api/admin*、/api/sync*、/api/demo* 等）。
+    同时检查原始路径与规范化路径的段边界匹配，防范双斜杠、路径穿越及兄弟前缀误伤。
+    """
+    normalized = normalize_security_path(app_rel_path)
+    for prefix in _FORCE_ADMIN_PREFIXES:
+        if _matches_path_prefix(app_rel_path, prefix) or _matches_path_prefix(normalized, prefix):
+            return True
+    if method is not None:
+        m = method.strip().upper()
+        if (m, app_rel_path) in _FORCE_ADMIN_NON_ADMIN_PREFIX_ROUTES or (
+            m,
+            normalized,
+        ) in _FORCE_ADMIN_NON_ADMIN_PREFIX_ROUTES:
+            return True
+    else:
+        if any(
+            route_path in (app_rel_path, normalized)
+            for _, route_path in _FORCE_ADMIN_NON_ADMIN_PREFIX_ROUTES
+        ):
+            return True
+    return False
+
+
+def is_public_admin_auth_route(method: str, app_rel_path: str) -> bool:
+    """严格原始精确匹配允许匿名访问的 3 条管理认证接口（不做 normpath、不剥尾斜杠、不做 HEAD->GET 映射）。"""
+    return (method.upper(), app_rel_path) in _PUBLIC_AUTH_ROUTES
+
+
+def is_forced_admin_request(method: str, app_rel_path: str) -> bool:
+    """判断请求是否必须执行统一管理员鉴权（不豁免 OPTIONS，仅排除精确 3 条匿名认证白名单）。"""
+    if is_public_admin_auth_route(method, app_rel_path):
+        return False
+    return is_forced_admin_path(app_rel_path, method=method)
+
+
+def is_public_mode_disabled_doc_path(app_rel_path: str) -> bool:
+    """判断路径是否属于 PUBLIC_MODE=1 时默认禁用的 API 文档入口（兼容尾斜杠与多斜杠变体）。"""
+    return normalize_security_path(app_rel_path) in PUBLIC_MODE_DISABLED_DOC_PATHS
 
 
 @dataclass(frozen=True)
@@ -370,7 +448,10 @@ def _is_protected_path(path: str) -> bool:
 
 
 def is_static_protected_route(method: str, path: str) -> bool:
-    """快速判断路由是否属于静态受保护核心接口，供路由拦截层零查库直接短路放行。"""
+    """
+    快速判断路由是否属于静态受保护核心接口。
+    仅用于服务访问控制防误停用锁死保护（跳过模块启停与单路由停用检查），绝不用于跳过管理员鉴权。
+    """
     m = method.strip().upper()
     if m == "HEAD":
         m = "GET"
@@ -391,7 +472,7 @@ def _infer_route_def(method: str, path: str) -> RouteDef:
         return existing
 
     if _is_protected_path(p):
-        is_pub_auth = (m, p) in _PUBLIC_AUTH_ROUTES or p in _PROTECTED_EXACT_PATHS
+        is_pub_auth = is_public_admin_auth_route(m, p) or p in _PROTECTED_EXACT_PATHS
         min_acc: MinAccessMode = "public" if is_pub_auth else "admin_only"
         return RouteDef(
             method=m,
@@ -404,7 +485,7 @@ def _infer_route_def(method: str, path: str) -> RouteDef:
             protected=True,
         )
 
-    requires_admin = p.startswith("/api/admin/") or (m, p) in _FORCE_ADMIN_NON_ADMIN_PREFIX_ROUTES
+    requires_admin = is_forced_admin_path(p, method=m) and not is_public_admin_auth_route(m, p)
     min_acc = "admin_only" if requires_admin else "public"
     return RouteDef(
         method=m,

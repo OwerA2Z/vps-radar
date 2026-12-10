@@ -294,7 +294,7 @@ def test_rebind_unlink_mark_non_vps_and_manual_list_recovery(tmp_path, monkeypat
         # 5. 即使原 SKU 已清空，管理员仍可通过 GET /api/admin/trade-records/manual 查到全部已校准记录（按修改时间倒序）
         r_manual = client.get("/api/admin/trade-records/manual?mode=real")
         assert r_manual.status_code == 200
-        assert r_manual.headers.get("cache-control") == "no-store"
+        assert r_manual.headers.get("cache-control") == "private, no-store"
         manual_data = r_manual.json()
         assert manual_data["total"] == 3
         manual_ids = [item["post_id"] for item in manual_data["items"]]

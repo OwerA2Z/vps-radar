@@ -25,6 +25,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 from sqlalchemy import and_, delete, desc, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.requests import ClientDisconnect
 
 from app.admin_auth import (
     ADMIN_SESSION_COOKIE_NAME,
@@ -175,9 +176,13 @@ from app.service_access import (
     can_read_watchlist_in_conn,
     evaluate_route_access,
     get_admin_services_snapshot,
+    get_app_relative_path,
     get_public_services_status,
     get_service_access_snapshot,
     get_watchlist_server_storage_mode,
+    is_forced_admin_path,
+    is_forced_admin_request,
+    is_public_mode_disabled_doc_path,
     is_static_protected_route,
     reset_service_access_policy,
     resolve_alerts_read_view,
@@ -746,6 +751,9 @@ def _require_admin(
     3. 未建管理员账号 + 无 ADMIN_TOKEN + PUBLIC_MODE=1：返回 403 禁用管理操作。
     4. 未建管理员账号 + 无 ADMIN_TOKEN + PUBLIC_MODE=0：本地免登录直通。
     """
+    if request is not None and getattr(request.state, "admin_auth", None) is not None:
+        return
+
     expected_token = get_admin_token()
     token_configured = bool(expected_token)
     account = _safe_get_admin_account()
@@ -770,7 +778,8 @@ def _require_admin(
         if request is not None
         else ""
     )
-    is_verify_endpoint = request is not None and request.url.path == "/api/admin/auth/verify"
+    app_path = get_app_relative_path(request.scope) if request is not None else ""
+    is_verify_endpoint = request is not None and app_path == "/api/admin/auth/verify"
 
     # /api/admin/auth/verify 专用于验证 ADMIN_TOKEN：
     # - 未传令牌但携带强制改密 Session Cookie 时，统一返回 403（不计入失败桶）；
@@ -812,7 +821,7 @@ def _require_admin(
         if (
             valid_session.get("must_change_password")
             and request is not None
-            and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWED_PATHS
+            and app_path not in _MUST_CHANGE_PASSWORD_ALLOWED_PATHS
         ):
             raise HTTPException(status_code=403, detail="首次登录必须先修改初始密码")
         if request is not None:
@@ -1418,17 +1427,6 @@ async def lifespan(_app: FastAPI):
         dispose_all_engines()
 
 
-def _dependant_has_admin_guard(dependant: Any) -> bool:
-    if dependant is None:
-        return False
-    if getattr(dependant, "call", None) in (_require_admin, require_admin):
-        return True
-    for sub in getattr(dependant, "dependencies", ()) or ():
-        if _dependant_has_admin_guard(sub):
-            return True
-    return False
-
-
 def _parse_min_revision_query(request: Request) -> int | None:
     raw = request.query_params.get("min_revision")
     if raw is None:
@@ -1448,18 +1446,22 @@ class ServiceAccessRoute(APIRoute):
     基于已匹配 FastAPI 路由模板（self.path）的动态服务访问控制拦截器：
     - 规避路径参数编码/路径穿越绕过；
     - 优先解析合法非负 min_revision 并刷新策略快照挂载到 request.state，确保守卫与业务处理共用同一份快照；
-    - 强制执行模块启停、单接口停用与动态 admin_only 鉴权；
-    - 原路由已挂 Depends(_require_admin) 时不重复执行鉴权，避免防爆破计数翻倍。
+    - 强制执行模块启停、单接口停用与动态 admin_only 鉴权，并作为强管路由的纵深鉴权兜底；
+    - protected 语义仅跳过模块/单路由停用策略，绝不跳过管理员鉴权；
+    - 依托 request.state.admin_auth 与内层中间件及 Depends(_require_admin) 幂等协同，避免防爆破计数翻倍。
     """
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         original_route_handler = super().get_route_handler()
         route_path = self.path
-        has_native_admin_dep = _dependant_has_admin_guard(self.dependant)
 
         async def custom_route_handler(request: Request) -> Response:
             method = request.method.upper()
-            if method == "OPTIONS" or not route_path.startswith("/api/"):
+            if not route_path.startswith("/api/"):
+                return await original_route_handler(request)
+
+            is_forced_admin = is_forced_admin_request(method, route_path)
+            if method == "OPTIONS" and not is_forced_admin:
                 return await original_route_handler(request)
 
             min_rev = _parse_min_revision_query(request)
@@ -1481,6 +1483,13 @@ class ServiceAccessRoute(APIRoute):
                             headers={"Cache-Control": "no-store", "Retry-After": "1"},
                         )
                     request.state.service_access_snapshot = snapshot
+                if is_forced_admin and getattr(request.state, "admin_auth", None) is None:
+                    await run_in_threadpool(
+                        _require_admin,
+                        request,
+                        request.headers.get("x-admin-token"),
+                        request.headers.get("authorization"),
+                    )
                 return await original_route_handler(request)
 
             snapshot = await run_in_threadpool(
@@ -1503,6 +1512,15 @@ class ServiceAccessRoute(APIRoute):
             request.state.service_access_decision = decision
 
             if decision.protected:
+                if (
+                    decision.effective_access == "admin_only" or is_forced_admin
+                ) and getattr(request.state, "admin_auth", None) is None:
+                    await run_in_threadpool(
+                        _require_admin,
+                        request,
+                        request.headers.get("x-admin-token"),
+                        request.headers.get("authorization"),
+                    )
                 return await original_route_handler(request)
 
             if not decision.module_enabled:
@@ -1525,7 +1543,9 @@ class ServiceAccessRoute(APIRoute):
                     },
                 )
 
-            if decision.effective_access == "admin_only" and not has_native_admin_dep:
+            if (
+                decision.effective_access == "admin_only" or is_forced_admin
+            ) and getattr(request.state, "admin_auth", None) is None:
                 await run_in_threadpool(
                     _require_admin,
                     request,
@@ -1538,12 +1558,94 @@ class ServiceAccessRoute(APIRoute):
         return custom_route_handler
 
 
+def _build_fastapi_doc_kwargs(public_mode: bool | None = None) -> dict[str, str | None]:
+    effective_public = is_public_mode() if public_mode is None else bool(public_mode)
+    if effective_public:
+        return {
+            "docs_url": None,
+            "redoc_url": None,
+            "openapi_url": None,
+        }
+    return {
+        "docs_url": "/docs",
+        "redoc_url": "/redoc",
+        "openapi_url": "/openapi.json",
+    }
+
+
 app = FastAPI(
     title="VPS 行情雷达 API",
     version="0.2.0",
     lifespan=lifespan,
+    **_build_fastapi_doc_kwargs(),
 )
 app.router.route_class = ServiceAccessRoute
+
+
+# Starlette 中间件按注册顺序 LIFO 包裹请求：
+# 注册顺序为：内层守卫 -> 中层 CORSMiddleware -> 外层管理响应头；
+# 运行时顺序为：外层管理响应头 -> 中层 CORSMiddleware -> 内层守卫 -> Router。
+@app.middleware("http")
+async def _admin_fail_closed_guard_middleware(request: Request, call_next):
+    app_rel_path = get_app_relative_path(request.scope)
+
+    if is_public_mode() and is_public_mode_disabled_doc_path(app_rel_path):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+    is_admin_scope = is_forced_admin_path(app_rel_path)
+
+    if is_forced_admin_request(request.method, app_rel_path):
+        try:
+            await run_in_threadpool(
+                _require_admin,
+                request,
+                request.headers.get("x-admin-token"),
+                request.headers.get("authorization"),
+            )
+            auth_ctx = getattr(request.state, "admin_auth", None)
+            if (
+                request.method.upper() in _CSRF_UNSAFE_METHODS
+                and isinstance(auth_ctx, dict)
+                and auth_ctx.get("auth_method") == "session"
+            ):
+                # 完整接收请求体后在进入路由与业务逻辑前重新核验 Session 有效性，
+                # 避免慢请求体接收窗口内会话被吊销或过期后复用旧 Cookie 授权执行写操作。
+                await request.body()
+                request.state.admin_auth = None
+                await run_in_threadpool(
+                    _require_admin,
+                    request,
+                    request.headers.get("x-admin-token"),
+                    request.headers.get("authorization"),
+                )
+        except ClientDisconnect:
+            return Response(status_code=499)
+        except HTTPException as exc:
+            headers = dict(exc.headers) if exc.headers else None
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=headers,
+            )
+        except Exception:
+            logger.exception("管理员统一鉴权守卫发生未捕获异常: %s %s", request.method, app_rel_path)
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "管理服务内部异常，请稍后重试"},
+            )
+
+    if not is_admin_scope:
+        return await call_next(request)
+
+    try:
+        return await call_next(request)
+    except Exception:
+        logger.exception("管理接口发生未捕获异常: %s %s", request.method, app_rel_path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "管理服务内部异常，请稍后重试"},
+        )
+
 
 cors_origins = get_cors_origins()
 app.add_middleware(
@@ -1561,7 +1663,7 @@ async def _sanitized_validation_exception_handler(
     exc: RequestValidationError,
 ):
     """对 /api/admin/auth/* 的 422 校验错误脱敏，并防止 input 含 NaN/Inf 时 Starlette JSONResponse 抛 500。"""
-    if request.url.path.startswith("/api/admin/auth/"):
+    if get_app_relative_path(request.scope).startswith("/api/admin/auth/"):
         sanitized_errors = [
             {
                 "loc": list(err.get("loc", ())),
@@ -1573,7 +1675,7 @@ async def _sanitized_validation_exception_handler(
         return JSONResponse(
             status_code=422,
             content={"detail": sanitized_errors},
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "private, no-store"},
         )
     try:
         return await request_validation_exception_handler(request, exc)
@@ -1590,19 +1692,20 @@ async def _sanitized_validation_exception_handler(
 
 
 @app.middleware("http")
-async def _admin_auth_no_store_middleware(request: Request, call_next):
-    if not request.url.path.startswith("/api/admin/auth/"):
+async def _admin_no_store_middleware(request: Request, call_next):
+    app_rel_path = get_app_relative_path(request.scope)
+    if not is_forced_admin_path(app_rel_path):
         return await call_next(request)
     try:
         response = await call_next(request)
     except Exception:
-        logger.exception("管理认证接口发生未捕获异常: %s %s", request.method, request.url.path)
+        logger.exception("管理接口响应管道发生未捕获异常: %s %s", request.method, app_rel_path)
         return JSONResponse(
             status_code=500,
-            content={"detail": "认证服务内部异常，请稍后重试"},
-            headers={"Cache-Control": "no-store"},
+            content={"detail": "管理服务内部异常，请稍后重试"},
+            headers={"Cache-Control": "private, no-store"},
         )
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "private, no-store"
     return response
 
 
@@ -2636,7 +2739,7 @@ def api_admin_list_manual_trade_records(
     category: Literal["all", "vps", "unknown", "non_vps"] = Query("all"),
     q: str | None = Query(default=None, max_length=200),
 ) -> dict[str, Any]:
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "private, no-store"
     effective_mode = "real" if is_public_mode() and mode == "all" else mode
     try:
         with get_conn() as conn:
@@ -3378,6 +3481,8 @@ def serve_asset(asset_path: str):
 def serve_spa(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
+    if is_public_mode() and is_public_mode_disabled_doc_path(f"/{full_path}"):
+        raise HTTPException(status_code=404, detail="Not Found")
     dist_root = _resolve_dist_root()
     if dist_root is not None:
         index_html, index_err = _resolve_within(dist_root, dist_root / "index.html", strict=True)
