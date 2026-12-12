@@ -696,6 +696,14 @@ def _try_parse_iso_datetime(value: str | None) -> datetime | None:
         return None
 
 
+def is_open_trade(row: Any, now: datetime | None = None) -> bool:
+    """与残值计算统一按 UTC 零点到期。未注明到期日的帖子仍按原帖状态判断。"""
+    if str(row.get("trade_status") or "active").strip().lower() != "active":
+        return False
+    expiry = row.get("expire_date")
+    return not expiry or str(expiry) > (now or datetime.now(timezone.utc)).date().isoformat()
+
+
 def parse_iso_datetime(value: str | None) -> datetime:
     dt = _try_parse_iso_datetime(value)
     return dt if dt is not None else datetime.now(timezone.utc)

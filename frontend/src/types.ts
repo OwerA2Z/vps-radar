@@ -151,6 +151,7 @@ export interface DailyMedianPoint {
 }
 
 export interface TradeRecordItem {
+  open?: boolean;
   quote_history?: {at: string; before: number; after: number}[];
   previous_quote_cny?: number | null;
   local_day?: string;
@@ -860,14 +861,17 @@ export interface CalculatorMetaResponse {
 }
 
 export interface MarketOffer extends CalculatorPrefill {
+  open: boolean;
   sku_key: string; sku_label: string; vendor: string; region: string;
   creator: string; post_id: string; pub_date: string; link: string; title: string;
   net_premium_cny: number; trade_status: string; is_demo: number;
 }
 export interface Deal extends MarketOffer {
+  updated: string;
   median: number; gap: number; count: number; discount: number | null; timestamp: number;
 }
 export interface EstimateBand {
+  prices: number[];
   demo: boolean; count: number; low: number | null; median: number | null;
   high: number | null; refs: MarketOffer[];
 }

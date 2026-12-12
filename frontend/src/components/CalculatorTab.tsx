@@ -8,7 +8,6 @@ import type {
   CalculatorPrefill,
   DataMode,
   EstimateBand,
-  SkuSummary,
 } from "../types";
 import {
   buildListingCopyText,
@@ -33,15 +32,26 @@ function fxSourceBadgeText(source: CalculatorMetaResponse["fx_source"] | undefin
   return "默认汇率";
 }
 
-function formatBaselineLabel(summary: SkuSummary | null): string {
-  if (!summary) return "市场基准";
-  if (summary.baseline_fallback === "ineligible") return "非标准机型";
-  if (summary.baseline_window_days && summary.baseline_window_days > 0) {
-    return summary.baseline_fallback === "90d"
-      ? `${summary.baseline_window_days} 天参考价（扩大范围）`
-      : `${summary.baseline_window_days} 天参考价`;
-  }
-  return summary.baseline_fallback === "all" ? "全部历史（扩大范围）" : "全部历史";
+// 同价按中秩计算，避免所有卖家同价时显示为历史极值。
+export function PricePosition({band, premium}: {band: EstimateBand; premium: number | null}) {
+  if (band.low == null || band.high == null || band.median == null) return null;
+  const prices = band.prices;
+  const rank = premium == null ? null : Math.round(100 * prices.reduce((n,p) =>
+    n + (p < premium ? 1 : p === premium ? 0.5 : 0), 0) / prices.length);
+  const diff = premium == null ? null : Math.round((band.median - premium) * 100) / 100;
+  return <div className="price-position">
+    <div className="quote-head">
+      <span>净溢价中位数 <b>{formatCny(band.median,true)}</b></span>
+      <span>样本可信度 · {band.count >= 10 ? "较高" : band.count >= 5 ? "中等" : "有限"}</span>
+    </div>
+    <div className="price-track" aria-label="近90天净溢价分布">
+      {rank != null && <i style={{left:rank+"%"}} />}
+    </div>
+    <div className="price-labels"><span>偏低</span><span>常见区间</span><span>偏高</span></div>
+    {rank != null && diff != null ? <p>当前报价 · 第 {rank} 百分位 · <b>{diff === 0 ? "与中位数持平" :
+      (diff > 0 ? "比中位数省 " : "高于中位数 ") + formatCny(Math.abs(diff))}</b></p> :
+      <p>填写卖家总价及续费信息，查看报价在同款中的位置。</p>}
+  </div>;
 }
 
 export function CalculatorTab({
@@ -52,7 +62,6 @@ export function CalculatorTab({
   onNotify,
 }: CalculatorTabProps) {
   const [meta, setMeta] = useState<CalculatorMetaResponse | null>(null);
-  const [skus, setSkus] = useState<SkuSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -76,14 +85,9 @@ export function CalculatorTab({
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    Promise.all([
-      api.getCalculatorMeta(controller.signal),
-      api.getSkus(mode, "ALL", controller.signal),
-    ])
-      .then(([metaRes, skusRes]) => {
-        if (controller.signal.aborted) return;
-        setMeta(metaRes);
-        setSkus(skusRes.items);
+    api.getCalculatorMeta(controller.signal)
+      .then(metaRes => {
+        if (!controller.signal.aborted) setMeta(metaRes);
       })
       .catch((err) => {
         if (isAbortError(err)) return;
@@ -169,11 +173,6 @@ export function CalculatorTab({
     [presets, selectedSkuKey]
   );
 
-  const marketSummary = useMemo(
-    () => (selectedSkuKey ? skus.find((s) => s.sku_key === selectedSkuKey) ?? null : null),
-    [skus, selectedSkuKey]
-  );
-
   const handleSelectPreset = (skuKey: string) => {
     setNowMs(Date.now());
     setSelectedSkuKey(skuKey);
@@ -223,90 +222,6 @@ export function CalculatorTab({
     }).catch(() => { if (!controller.signal.aborted) setEstimateError(true); });
     return () => controller.abort();
   }, [selectedSkuKey, estimateMode, source?.post_id, refreshKey, retryEstimate]);
-  const baselineLabel = formatBaselineLabel(marketSummary);
-
-  // 对比市场基准中位数评估（参数缺失时不强行给评级）
-  const verdict = useMemo(() => {
-    const med = marketSummary?.median_ask_premium_cny;
-    const sampleCnt = marketSummary?.baseline_sample_count ?? 0;
-
-    if (calc.isInvalidDate) {
-      return {
-        label: "日期无效",
-        badgeClass: "badge-high",
-        desc: "到期日期不是有效的日历日期（例如 2 月 30 日不存在），请修正后再进行残值评估。",
-        diff: null as number | null,
-        marketMedian: med ?? null,
-        sampleCnt,
-      };
-    }
-
-    if (calc.residualCny === null) {
-      return {
-        label: "待补全参数",
-        badgeClass: "badge-neutral",
-        desc: "请先完整填写有效的官方续费价与未过期到期日期，系统将按 UTC 精确折算剩余价值。",
-        diff: null as number | null,
-        marketMedian: med ?? null,
-        sampleCnt,
-      };
-    }
-
-    if (!selectedSkuKey || med === null || med === undefined || sampleCnt < 2) {
-      return {
-        label: "样本不足",
-        badgeClass: "badge-neutral",
-        desc: selectedSkuKey
-          ? `该机型当前（${baselineLabel}）挂单不足 2 条，暂时无法比较。`
-          : "选择机型并填写卖家一口价，即可与同款挂单的净溢价中位数对比。",
-        diff: null as number | null,
-        marketMedian: med ?? null,
-        sampleCnt,
-      };
-    }
-    if (calc.netPremiumCny === null) {
-      return {
-        label: "待填一口价",
-        badgeClass: "badge-info",
-        desc: `当前市场（${baselineLabel}）卖盘净溢价中位数为 ${formatCny(med, true)}（${sampleCnt} 样本），输入卖家一口总价后即时给出溢价评级。`,
-        diff: null as number | null,
-        marketMedian: med,
-        sampleCnt,
-      };
-    }
-    const diff = Math.round((calc.netPremiumCny - med) * 100) / 100;
-    const isBargain = diff <= -30 || (med > 0 && diff / med <= -0.25);
-    const isHigh = diff >= 50 || (med > 0 && diff / med >= 0.4);
-    if (isBargain) {
-      return {
-        label: "捡漏",
-        badgeClass: "badge-low",
-        desc: `低于市场中位数（${baselineLabel}）${formatCny(Math.abs(diff))}，具备较高性价比，建议核验交割方式与线路状态。`,
-        diff,
-        marketMedian: med,
-        sampleCnt,
-      };
-    }
-    if (isHigh) {
-      return {
-        label: "偏高",
-        badgeClass: "badge-high",
-        desc: `高于市场中位数（${baselineLabel}）${formatCny(diff, true)}，溢价偏高，建议结合近期趋势图谨慎评估。`,
-        diff,
-        marketMedian: med,
-        sampleCnt,
-      };
-    }
-    return {
-      label: "合理",
-      badgeClass: "badge-info",
-      desc: `与市场中位数（${baselineLabel}）偏差 ${formatCny(diff, true)}，处于当前合理行情区间。`,
-      diff,
-      marketMedian: med,
-      sampleCnt,
-    };
-  }, [selectedSkuKey, marketSummary, baselineLabel, calc.residualCny, calc.netPremiumCny]);
-
   // 标准挂单文案：原生兼容后端 parser.py 的 nodeseek_calculator / 续费 / 到期 / 明盘一口价规则
   const listingCopyText = useMemo(() => {
     const skuText = selectedPreset
@@ -565,7 +480,13 @@ export function CalculatorTab({
         </div>
 
         <section className="panel estimate" aria-label="智能估价">
-          <h2 className="panel-title">智能估价</h2>
+          <div className="quote-head">
+            <h2 className="panel-title">智能估价</h2>
+            {selectedPreset && <button type="button" className="btn btn-sm"
+              onClick={() => onNavigateSku(selectedPreset.vendor, selectedPreset.sku_key)}>
+              <TrendingUp size={13} /> 看历史趋势
+            </button>}
+          </div>
           {!selectedSkuKey ? <p>选择机型后，按近期同款挂单估算买入和挂牌总价。</p> :
             estimateError ? <button className="btn btn-sm" onClick={() => setRetryEstimate(n => n+1)}>行情加载失败 · 重试</button> :
             !bands ? <p>正在核对同款报价…</p> : !bands.length ? <p>近 90 天暂无可参考的其他卖家挂单。</p> :
@@ -579,6 +500,7 @@ export function CalculatorTab({
                     <span>参考买入总价<b>{residual != null && residual + band.low > 0 ? formatCny(residual + band.low) : "—"}</b></span>
                     <span>参考挂牌总价<b>{residual != null && residual + band.median > 0 ? formatCny(residual + band.median) : "—"}</b></span>
                   </div>
+                  <PricePosition band={band} premium={calc.netPremiumCny} />
                   <p>常见净溢价 {formatCny(band.low,true)} ～ {formatCny(band.high,true)}（中间 50%）</p>
                   <p>{residual == null ? "请填写有效续费金额、周期和到期日以计算总价。" :
                     "买入按残值加下四分位溢价，挂牌按残值加中位溢价。参考挂单，非成交价。"}</p>
@@ -586,7 +508,7 @@ export function CalculatorTab({
                 {band.refs.map(ref => {
                   const link = safeHttpUrl(ref.link);
                   return <div className="estimate-ref" key={ref.post_id}>
-                    <small>{formatShortDate(ref.pub_date)} · {ref.trade_status === "active" ? "在售" : "已完结"}</small>
+                    <small>{formatShortDate(ref.pub_date)} · {ref.open ? "在售" : ref.trade_status === "closed" ? "已完结" : "已到期"}</small>
                     {link ? <a href={link} target="_blank" rel="noopener noreferrer">{ref.title} ↗</a> : <span>{ref.title}</span>}
                     <b>{formatCny(ref.net_premium_cny,true)}</b>
                   </div>;
@@ -595,67 +517,6 @@ export function CalculatorTab({
             })}
         </section>
 
-        {/* 市场对标徽章卡 */}
-        <div className="panel">
-          <div className="panel-header" style={{ marginBottom: 10 }}>
-            <div className="panel-title">
-              市场行情对标评估
-              <span className={`badge ${verdict.badgeClass}`}>{verdict.label}</span>
-              {marketSummary && (
-                <span className="badge badge-neutral mono">{baselineLabel}</span>
-              )}
-            </div>
-            {selectedPreset && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onNavigateSku(selectedPreset.vendor, selectedPreset.sku_key)}
-              >
-                <TrendingUp size={13} />
-                看历史趋势
-              </button>
-            )}
-          </div>
-
-          <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--text-secondary)" }}>
-            {verdict.desc}
-          </p>
-
-          {marketSummary && (
-            <div className="stat-strip" style={{ marginBottom: 0 }}>
-              <div className="stat-mini">
-                <div className="stat-mini-label">挂单净溢价中位数（{baselineLabel}）</div>
-                <div className="stat-mini-value mono" style={{ color: "var(--accent-cyan)" }}>
-                  {formatCny(marketSummary.median_ask_premium_cny, true)}
-                </div>
-              </div>
-              <div className="stat-mini">
-                <div className="stat-mini-label">相对市场偏差</div>
-                <div
-                  className="stat-mini-value mono"
-                  style={{
-                    color:
-                      verdict.diff !== null
-                        ? verdict.diff < 0
-                          ? "var(--status-ok-text)"
-                          : verdict.diff > 0
-                            ? "var(--status-ask-text)"
-                            : undefined
-                        : undefined,
-                  }}
-                >
-                  {formatCny(verdict.diff, true)}
-                </div>
-              </div>
-              <div className="stat-mini">
-                <div className="stat-mini-label">参考挂单数</div>
-                <div className="stat-mini-value mono">
-                  {marketSummary.baseline_sample_count ?? 0} 条
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
       </div>
     </div>
   );

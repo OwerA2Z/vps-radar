@@ -105,7 +105,7 @@ function createAxisDateFormatter(timeZone?: string): (value: number) => string {
 export function filterTrades(records: TradeRecordItem[], direction: string, order: string, hideClosed: boolean, metric: PriceMetric) {
   const price = metric === "ask_price" ? "ask_price_cny" : "net_premium_cny";
   const rows = records.filter(r => (!hideClosed || r.trade_status !== "closed") &&
-    (direction === "all" || (direction === "sell" ? r.direction === "sell" && r.trade_status === "active" : r.direction === "buy")));
+    (direction === "all" || (direction === "sell" ? r.direction === "sell" && r.trade_status === "active" && r.open !== false : r.direction === "buy")));
   return rows.sort((a, b) => {
     // 缺价固定排在最后，价格相同时优先展示新帖。
     if (order === "asc" || order === "desc") {
@@ -171,6 +171,7 @@ export function TrendRecordsTable({
                     >
                       {rec.direction === "sell" ? "挂单" : rec.direction === "buy" ? "求购" : "未知"}
                     </span>
+                    {!isClosed && rec.open === false && <span className="badge badge-closed">已到期</span>}
                     {isClosed && (
                       <span className="badge badge-closed">
                         {rec.direction === "buy" ? "已收" : rec.direction === "sell" ? "已出" : "已完结"}

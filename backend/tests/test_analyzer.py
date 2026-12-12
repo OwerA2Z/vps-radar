@@ -1941,3 +1941,17 @@ def test_market_offers_independent_sellers_and_modes(tmp_path, monkeypatch):
         assert [r["creator"] for r in band["refs"]] == ["a", "b", "c"]
         demo, = market_offers(conn, "demo", "test:plan")["estimates"]
         assert demo["count"] == 1 and demo["median"] is None
+        assert band["prices"] == [100, 120, 140]
+        conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(
+            price_mode="premium", renew_price=365, renew_currency="CNY", billing_cycle="yearly",
+            ask_price_cny=999, expire_date=(now + timedelta(days=10)).date().isoformat()))
+        recalculated, = market_offers(conn, "real", fx_rates={"CNY": 1})["items"]
+        assert 69 <= recalculated["ask_price_cny"] <= 70
+        for price, expected in [(119, 0), (109, 0), (108, 1)]:
+            conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(net_premium_cny=price))
+            assert len(market_offers(conn, "real")["items"]) == expected
+        conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(
+            expire_date=now.date().isoformat()))
+        assert not market_offers(conn, "real")["items"]
+        assert list_skus(conn, mode="real")[0]["active_low"] is None
+        assert not _market_pulse(conn, "real", timezone.utc, now, {"test:plan":{"vendor":"Test"}})["latest"]

@@ -2476,7 +2476,7 @@ def test_historical_low_and_same_post_drop(tmp_path):
     with get_conn(path) as conn:
         for i in range(4):
             conn.execute(trade_records.insert().values(
-                **{**tr, "post_id": str(i), "pub_date": "2026-05-01T00:00:00+00:00",
+                **{**tr, "creator": f"seller{i}", "post_id": str(i), "pub_date": "2026-05-01T00:00:00+00:00",
                    "net_premium_cny": 1 if i == 3 else 90 + i, "is_demo": int(i == 3)}
             ))
         for price in (120, 90):
@@ -2496,6 +2496,11 @@ def test_historical_low_and_same_post_drop(tmp_path):
         assert not notifier._refresh_subscription(conn, item, {"custom_subscriptions": []})
     assert notifier._valid_history([-1000, 100, 105, 110, 120]) == [100, 105, 110, 120]
     assert len(notifier._match_custom_subscriptions([tr], rules, db_path=path)) == 1
+    assert not notifier._match_custom_subscriptions([{**tr, "expire_date": "2000-01-01"}], rules, db_path=path)
+    assert not notifier._match_custom_subscriptions([{**tr, "creator": "seller1"}], rules, db_path=path)
+    with get_conn(path) as conn:
+        conn.execute(trade_records.update().where(trade_records.c.post_id == "1").values(creator="seller0"))
+    assert not notifier._match_custom_subscriptions([tr], rules, db_path=path)
     assert not notifier._match_custom_subscriptions([{**tr, "net_premium_cny": 91}], rules, db_path=path)
     assert not notifier._match_custom_subscriptions([{**tr, "pub_date": "2026-04-01T00:00:00Z"}], rules, db_path=path)
 

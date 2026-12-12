@@ -148,7 +148,7 @@ function parseUrlState(search: string): UrlRouteState {
   const rawCalcSku = (params.get("calc_sku") || "").trim();
   return {
     tab,
-    source: tab === "trends" && (source === "real" || source === "demo") ? source : "all",
+    source: ["deals","calculator","trends"].includes(tab) && (source === "real" || source === "demo") ? source : "all",
     metric: tab === "trends" && params.get("market_metric") === "ask_price" ? "ask_price" : "net_premium",
     vendor: tab === "trends" && rawVendor ? rawVendor : "ALL",
     sku: tab === "trends" && rawSku ? rawSku : null,
@@ -168,8 +168,9 @@ function buildUrlForState(state: UrlRouteState): string {
   if (state.tab !== "overview") {
     params.set("tab", state.tab);
   }
+  if (["trends","calculator","deals"].includes(state.tab) && state.source !== "all")
+    params.set("market_source", state.source);
   if (state.tab === "trends") {
-    if (state.source !== "all") params.set("market_source", state.source);
     if (state.metric !== "net_premium") params.set("market_metric", state.metric);
     if (state.vendor && state.vendor !== "ALL") {
       params.set("vendor", state.vendor);
@@ -204,11 +205,17 @@ function syncBrowserUrl(state: UrlRouteState, historyMode: "push" | "replace"): 
     if (historyMode === "push") {
       window.history.pushState(null, "", nextUrl);
     } else {
-      window.history.replaceState(null, "", nextUrl);
+      window.history.replaceState(window.history.state, "", nextUrl);
     }
   } catch {
     // 忽略受限环境下的 History API 异常
   }
+}
+
+// 原帖参数只跟随当前历史条目，不把卖家信息或用户输入拼进分享链接。
+function calculatorSource(sku: string | null): CalculatorPrefill | null {
+  const saved = window.history.state?.offer;
+  return !sku ? null : saved?.sku_key === sku ? saved : { sku_key: sku };
 }
 
 export default function App() {
@@ -248,7 +255,7 @@ export default function App() {
   const [trendCompareSkus, setTrendCompareSkus] = useState<string[]>(initialRouteRef.current.compare);
   const [selectedUser, setSelectedUser] = useState<string>(initialRouteRef.current.user);
   const [calcPrefill, setCalcPrefill] = useState<CalculatorPrefill | null>(
-    initialRouteRef.current.calcSku ? { sku_key: initialRouteRef.current.calcSku } : null
+    calculatorSource(initialRouteRef.current.calcSku)
   );
 
   const [syncing, setSyncing] = useState(false);
@@ -334,13 +341,13 @@ export default function App() {
       setTrendVendor(parsed.vendor);
       setTrendSku(parsed.sku);
       setTrendDays(parsed.days);
+      if (["deals","calculator","trends"].includes(parsed.tab)) setMode(parsed.source);
       if (parsed.tab === "trends") {
-        setMode(parsed.source);
         setTrendMetric(parsed.metric);
       }
       setTrendCompareSkus(parsed.compare);
       setSelectedUser(parsed.user);
-      setCalcPrefill(parsed.calcSku ? { sku_key: parsed.calcSku } : null);
+      setCalcPrefill(calculatorSource(parsed.calcSku));
     };
 
     window.addEventListener("popstate", onPopState);
@@ -706,7 +713,7 @@ export default function App() {
   function updateMarket(source: DataMode, metric: PriceMetric) {
     setMode(source);
     setTrendMetric(metric);
-    if (activeTab === "trends" && (source !== effectiveMode || metric !== trendMetric)) {
+    if (["deals","calculator","trends"].includes(activeTab) && (source !== effectiveMode || metric !== trendMetric)) {
       syncBrowserUrl(buildCurrentRoute({source, metric}), "push");
     }
   }
@@ -809,6 +816,8 @@ export default function App() {
       calcSkuRef.current = nextSku;
       setActiveTab("calculator");
       syncBrowserUrl(buildCurrentRoute({ tab: "calculator", calcSku: nextSku }), "push");
+      try { history.replaceState({ ...history.state, offer: prefill }, ""); }
+      catch { /* 浏览器限制历史状态时仍可正常使用本次估价。 */ }
     },
     [buildCurrentRoute]
   );
@@ -1189,6 +1198,9 @@ export default function App() {
                 onRetryOverview={bumpAll}
                 alertsReadCap={alertsReadCap}
                 showDigest={digestCardVisible}
+                localWatch={!watchlistCap.use_server_storage}
+                onOpenDeals={resolveTabAccessState("deals", servicesStatus) === "ok" ? () => handleSelectTab("deals") : undefined}
+                onOpenWatch={resolveTabAccessState("watchlist", servicesStatus) === "ok" ? () => handleSelectTab("watchlist") : undefined}
                 refreshKey={refreshKey}
                 prefsVersion={prefsVersion}
                 onNavigateSku={navigateToSku}
@@ -1202,6 +1214,7 @@ export default function App() {
               <TabErrorBoundary resetKey={activeTab}>
                 <Suspense fallback={<LoadingRows />}>
                   {activeTab === "deals" && <DealsTab key={effectiveMode} mode={effectiveMode} refreshKey={refreshKey}
+                    watchCap={watchlistCap} onNotify={notify} onWatch={() => setPrefsVersion(v => v + 1)}
                     onSku={navigateToSku} onUser={navigateToUser} onEstimate={handleOpenCalculator} />}
                   {activeTab === "trends" && (
                     <TrendTab

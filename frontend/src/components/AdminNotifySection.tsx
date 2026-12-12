@@ -1153,7 +1153,7 @@ export function AdminNotifySection({
                         {sub.direction === "sell" && <>
                           <label><input type="checkbox" checked={sub.historical_low}
                             onChange={e => updateSub(idx, { historical_low: e.target.checked })} /> 仅历史低价</label>
-                          <div className="admin-field-hint">净溢价不高于此前同款最低值，至少 3 条有效卖单。满 5 条后过滤异常报价。</div>
+                          <div className="admin-field-hint">净溢价不高于此前同款最低值，至少 3 位其他卖家，每人取最低价，满 5 位后过滤异常报价。</div>
                         </>}
                       </div>
                       <div className="admin-field">

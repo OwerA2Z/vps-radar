@@ -81,6 +81,7 @@ from app.admin_store import (
     get_persisted_watchlist_revision,
     get_public_ai_settings,
     get_public_notify_settings,
+    get_effective_fx_rates,
     get_rss_sync_settings,
     get_scheduler_runtime_status,
     is_external_worker_alive,
@@ -2856,8 +2857,9 @@ def api_market_offers(mode: str = Query("all", pattern="^(all|real|demo)$"),
                       exclude: str | None = Query(None, max_length=120)) -> dict[str, Any]:
     effective = "real" if is_public_mode() and mode == "all" else mode
     def load():
+        rates = get_effective_fx_rates() if not sku else None
         with get_conn() as conn:
-            return market_offers(conn, effective, sku, exclude if sku else None)
+            return market_offers(conn, effective, sku, exclude if sku else None, fx_rates=rates)
 
     # 带入具体原帖的估价需排除自身，不缓存任意查询组合。
     if sku:

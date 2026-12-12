@@ -6,6 +6,7 @@ import {
   ManualTradeRecordsList,
 } from "./ManualTradeRecordsModal";
 import { TradeRecordEditModal } from "./TradeRecordEditModal";
+import { PricePosition } from "./CalculatorTab";
 import { newPosts } from "./WatchlistTab";
 import { filterTrades, TrendRecordsTable, TrendTab } from "./TrendTab";
 
@@ -48,6 +49,7 @@ it("在售过滤已完结，按价格排序始终将缺价置后", () => {
     {...baseRecord, post_id: "b", direction: "buy", net_premium_cny: null},
     {...baseRecord, post_id: "c", trade_status: "closed", net_premium_cny: -15},
   ];
+  expect(filterTrades([{...baseRecord,open:false}], "sell", "latest", false, "net_premium")).toEqual([]);
   expect(filterTrades(rows, "sell", "latest", false, "net_premium")).toEqual([baseRecord]);
   expect(filterTrades(rows, "all", "asc", false, "net_premium").map(x => x.post_id)).toEqual(["c", "10001", "b"]);
   expect(filterTrades(rows, "all", "desc", true, "net_premium").map(x => x.post_id)).toEqual(["10001", "b"]);
@@ -235,5 +237,20 @@ describe("TradeRecordEditModal, ManualTradeRecordsModal & TrendTab admin visibil
     expect(html).toContain("确认恢复");
     expect(html).toContain("恢复自动解析");
     expect(html).toContain("加载更多（当前显示 2 / 共 205 条）");
+  });
+});
+
+describe("估价位置", () => {
+  const band = {demo:false, count:4, prices:[80,100,100,120], low:95, median:100, high:105, refs:[]};
+  it("同价取中秩，差价与挂牌使用同一中位数", () => {
+    const same = renderToStaticMarkup(<PricePosition band={band} premium={100} />);
+    expect(same).toContain("第 50 百分位");
+    expect(same).toContain("与中位数持平");
+    const below = renderToStaticMarkup(<PricePosition band={band} premium={90} />);
+    expect(below).toContain("第 25 百分位");
+    expect(below).toContain("比中位数省 ¥10");
+  });
+  it("样本不足时不展示报价定位", () => {
+    expect(renderToStaticMarkup(<PricePosition band={{...band, median:null}} premium={100} />)).toBe("");
   });
 });

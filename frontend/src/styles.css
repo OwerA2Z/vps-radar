@@ -4333,3 +4333,41 @@ body:has(.trend-fullscreen[open]) { overflow:hidden; }
   .estimate-ref { grid-template-columns:minmax(0,1fr) auto; gap:4px; }
   .estimate-ref small { grid-column:1/-1; }
 }
+
+/* 关注摘要优先，折叠控制和卡片内的跳转分开。 */
+.home-block + .home-block { margin-top:22px; }
+.home-fold, .focus-heading, .focus-item {
+  display:flex; width:100%; align-items:center; justify-content:space-between;
+  text-align:left; gap:10px; padding:0; background:none; color:var(--text-primary); border:0; font:inherit;
+}
+.home-fold, button.focus-heading, .focus-item { cursor:pointer; }
+.home-fold { font-size:17px; font-weight:700; margin-bottom:10px; }
+.home-fold span, .home-focus p, .focus-item b { color:var(--text-secondary); font-size:12px; font-weight:500; }
+.home-focus { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:14px; }
+.home-focus .panel { min-width:0; padding:16px; }
+.focus-heading { font-size:14px; font-weight:700; margin-bottom:8px; }
+.focus-heading svg, .focus-item:hover, .home-fold:hover span { color:var(--accent-cyan); }
+.focus-item { font-size:13px; min-height:37px; border-top:1px solid var(--border-subtle); }
+.focus-item span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.focus-item b { white-space:nowrap; }
+.focus-item b.status-text-ok { color:var(--status-ok-text); }
+.home-block .pulse { margin-top:0; }
+.deal-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; margin-top:14px; }
+.deal-filters .select-input, .deal-filters .text-input { width:135px; max-width:100%; min-width:0; }
+.deal-filters label { display:flex; gap:5px; align-items:center; }
+.price-position { margin:14px 0; font-size:12px; color:var(--text-secondary); }
+.price-position .quote-head { flex-wrap:wrap; gap:6px; }
+.price-position b { color:var(--text-primary); }
+.price-track { position:relative; height:8px; margin:15px 4px 8px; border-radius:5px;
+  background:linear-gradient(to right,#159d80 25%,#90acbf 25% 75%,#e39344 75%); }
+.price-track i { position:absolute; top:50%; transform:translate(-50%,-50%); width:15px; height:15px;
+  border-radius:50%; background:var(--text-primary); border:2px solid var(--bg-surface); }
+.price-labels { display:flex; justify-content:space-between; }
+@media(max-width:640px) {
+  .deal-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .deal-filters .select-input, .deal-filters .text-input { width:100%; }
+  .deal-actions { grid-column:1/-1; }
+  .deal-row > div:nth-child(4) { grid-column:1/-1; display:flex; align-items:center; gap:8px; }
+  .home-focus { gap:8px; }
+  .home-focus .panel { padding:12px; }
+}

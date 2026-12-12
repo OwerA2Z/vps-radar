@@ -30,6 +30,7 @@ from app.admin_store import (
     validate_notify_url,
 )
 from app.config import get_notify_allow_private_urls
+from app.parser import is_open_trade
 from app.db import (
     ADVISORY_LOCK_ANALYTICS_REAL,
     ADVISORY_LOCK_NOTIFY,
@@ -745,22 +746,26 @@ def _historical_lows(trades: list[dict[str, Any]], db_path: Path | None, conn=No
     c = trade_records.c
     history = {}
     with (nullcontext(conn) if conn is not None else get_engine(db_path=db_path).connect()) as conn:
-        for key, pid, published, price in conn.execute(
-            select(c.sku_key, c.post_id, c.pub_date, c.net_premium_cny).where(
+        for key, pid, published, price, seller in conn.execute(
+            select(c.sku_key, c.post_id, c.pub_date, c.net_premium_cny, c.creator).where(
                 c.is_demo == 0, c.asset_type == "vps", c.direction == "sell",
                 c.sku_key.in_(keys), c.net_premium_cny.is_not(None))
         ):
             dt = _parse_utc_iso(published)
             if dt:
-                history.setdefault(key, []).append((pid, dt, price))
+                history.setdefault(key, []).append((pid, dt, price, seller.casefold()))
     lows = {}
     for tr in trades:
         published = _parse_utc_iso(tr.get("pub_date"))
         if not published or not tr.get("post_id"):
             continue
-        prices = [price for pid, dt, price in history.get(tr.get("sku_key"), [])
-                  if dt < published and pid != tr["post_id"]]
-        prices = _valid_history(prices)
+        # 每位其他卖家仅保留此前最低价，避免重复发帖凑够三个参考样本。
+        sellers = {}
+        owner = str(tr.get("creator") or "").casefold()
+        for pid, dt, price, seller in history.get(tr.get("sku_key"), []):
+            if dt < published and pid != tr["post_id"] and seller != owner and seller not in ("", "unknown"):
+                sellers[seller] = min(price, sellers.get(seller, price))
+        prices = _valid_history(list(sellers.values()))
         if len(prices) >= 3:
             lows[tr["post_id"]] = min(prices)
     return lows
@@ -800,7 +805,7 @@ def _match_custom_subscriptions(
         min_disc = sub.get("min_discount_below_median_cny")
 
         for tr in new_trades:
-            if str(tr.get("trade_status") or "active").strip().lower() == "closed":
+            if not is_open_trade(tr):
                 continue
             sku_key = str(tr.get("sku_key") or "")
             if not sku_key or sku_key == "unknown":
@@ -976,10 +981,10 @@ def _check_retry_item_cancellation_reason(
         return None
 
     tr_row = rconn.execute(
-        select(trade_records.c.trade_status).where(trade_records.c.post_id == post_id)
+        select(trade_records.c.trade_status, trade_records.c.expire_date).where(trade_records.c.post_id == post_id)
     ).mappings().first()
     if tr_row is not None:
-        if str(tr_row["trade_status"] or "active").strip().lower() == "closed":
+        if not is_open_trade(tr_row):
             return CLOSED_POST_CANCEL_ERROR_MESSAGE
         if is_price_alert:
             akey = str(item.get("alert_key") or "").strip()

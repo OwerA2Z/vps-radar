@@ -16,7 +16,7 @@ import {
 import { api, formatCny, formatShortDate, isAbortError } from "../api";
 import { ALERT_TYPE_LABELS, SEVERITY_LABELS } from "../constants";
 import { localPrefs } from "../storage";
-import type { AlertItem, AlertsReadCapability, DataMode, OverviewResponse, TrendDays } from "../types";
+import type { Deal, SkuSummary, AlertItem, AlertsReadCapability, DataMode, OverviewResponse, TrendDays } from "../types";
 import { MarketInsights } from "./MarketInsights";
 import { MarketDigestCard } from "./MarketDigestCard";
 
@@ -29,6 +29,9 @@ interface OverviewTabProps {
   onRetryOverview?: () => void;
   alertsReadCap?: AlertsReadCapability;
   showDigest?: boolean;
+  localWatch: boolean;
+  onOpenDeals?: () => void;
+  onOpenWatch?: () => void;
   refreshKey: number;
   prefsVersion?: number;
   onNavigateSku: (vendor: string, skuKey?: string, days?: TrendDays) => void;
@@ -38,6 +41,70 @@ interface OverviewTabProps {
 }
 
 const PAGE_SIZE = 10;
+
+// 折叠状态仅保存布局偏好；收起后保留内部筛选及已加载的分页。
+function HomeBlock({title, children}: {title:string; children:React.ReactNode}) {
+  const key = "radar.home.fold." + title;
+  const [folded, setFolded] = useState(() => {
+    try { return localStorage.getItem(key) === "1"; } catch { return false; }
+  });
+  return <section className="home-block">
+    <button className="home-fold" aria-expanded={!folded} onClick={() => {
+      setFolded(!folded);
+      try { localStorage.setItem(key, folded ? "0" : "1"); } catch { /* 本次仍可折叠 */ }
+    }}>{title}<span>{folded ? "展开 ＋" : "收起 −"}</span></button>
+    <div hidden={folded}>{children}</div>
+  </section>;
+}
+
+function HomeFocus({mode, refreshKey, localWatch, onOpenDeals, onOpenWatch, onNavigateSku, onAlert}:
+  Pick<OverviewTabProps,"mode"|"refreshKey"|"localWatch"|"onOpenDeals"|"onOpenWatch"|"onNavigateSku"> &
+  {onAlert:(item:AlertItem)=>void}) {
+  const [deals, setDeals] = useState<Deal[] | null>();
+  const [watch, setWatch] = useState<SkuSummary[] | null>();
+  const [alerts, setAlerts] = useState<AlertItem[] | null>();
+  const showDeals = !!onOpenDeals, showWatch = !!onOpenWatch;
+  useEffect(() => {
+    const c = new AbortController();
+    if (showDeals) api.getOffers(mode,c.signal).then(res => {
+      if (!c.signal.aborted) setDeals(res.items.sort((a,b)=>b.timestamp-a.timestamp).slice(0,3));
+    }).catch(() => { if (!c.signal.aborted) setDeals(null); });
+    if (showWatch) api.getSkus(mode,"ALL",c.signal).then(res => {
+      const keys = localWatch ? localPrefs.getWatchedSkus() : null;
+      if (!c.signal.aborted) setWatch(res.items.filter(s => keys ? keys.has(s.sku_key) : s.is_watched)
+        .sort((a,b)=>Date.parse(b.latest_pub_date)-Date.parse(a.latest_pub_date)).slice(0,3));
+    }).catch(() => { if (!c.signal.aborted) setWatch(null); });
+    api.getAlerts(mode,{severity:"high",limit:3},c.signal).then(res => {
+      if (!c.signal.aborted) setAlerts(res.items);
+    }).catch(() => { if (!c.signal.aborted) setAlerts(null); });
+    return () => c.abort();
+  },[mode,refreshKey,localWatch,showDeals,showWatch]);
+  const empty = (data: unknown[] | null | undefined, text:string) => !data?.length &&
+    <p>{data === undefined ? "加载中…" : data === null ? "暂时无法加载" : text}</p>;
+  return <div className="home-focus">
+    {onOpenDeals && <section className="panel">
+      <button className="focus-heading" onClick={onOpenDeals}>最新捡漏 <ArrowRight size={15}/></button>
+      {empty(deals,"暂无符合条件的挂单")}
+      {deals?.map(d => <button className="focus-item" key={d.post_id} onClick={()=>onNavigateSku(d.vendor,d.sku_key)}>
+        <span>{d.is_demo ? "演示 · " : ""}{d.sku_label}</span><b className="status-text-ok">低 {formatCny(d.gap)}</b>
+      </button>)}
+    </section>}
+    {onOpenWatch && <section className="panel">
+      <button className="focus-heading" onClick={onOpenWatch}>关注动态 <ArrowRight size={15}/></button>
+      {empty(watch,"关注机型后，在这里查看近 7 天动态")}
+      {watch?.map(s => <button key={s.sku_key} className="focus-item" onClick={()=>onNavigateSku(s.vendor,s.sku_key,7)}>
+        <span>{s.sku_label}</span><b>7 天 {s.week_posts ?? 0} 帖</b>
+      </button>)}
+    </section>}
+    <section className="panel">
+      <div className="focus-heading">重要预警 <AlertTriangle size={15} color="var(--accent-amber)"/></div>
+      {empty(alerts,"暂无高危预警")}
+      {alerts?.map(a => <button key={a.id} className="focus-item" title={a.title} onClick={()=>onAlert(a)}>
+        <span>{a.title}</span><b>{formatShortDate(a.created_at)}</b>
+      </button>)}
+    </section>
+  </div>;
+}
 
 function getAlertKey(item: AlertItem): string {
   return item.alert_key || String(item.id);
@@ -51,7 +118,7 @@ export function OverviewTab({
   overviewError = null,
   onRetryOverview,
   alertsReadCap,
-  showDigest = true,
+  showDigest = true, localWatch, onOpenDeals, onOpenWatch,
   refreshKey,
   prefsVersion = 0,
   onNavigateSku,
@@ -300,11 +367,14 @@ export function OverviewTab({
 
   return (
     <div>
+      <HomeBlock title="今日关注">
+        <HomeFocus key={mode + String(localWatch)} mode={mode} refreshKey={refreshKey} localWatch={localWatch}
+          onOpenDeals={onOpenDeals} onOpenWatch={onOpenWatch} onNavigateSku={onNavigateSku} onAlert={handleAlertClick}/>
+      </HomeBlock>
+      <HomeBlock title="市场概览">
       <section className="market-board">
         {/* 扫描图仅是品牌插画，数字仍按当前筛选口径展示。 */}
-        <div className="board-heading">
-          <h1>市场概览</h1>
-        </div>
+
         <div className="kpi-grid">
           <div className="kpi-card">
             <div className="kpi-label">
@@ -360,11 +430,10 @@ export function OverviewTab({
 
       </section>
 
-      {overview.pulse && <MarketInsights pulse={overview.pulse} onSelect={(vendor, sku) => onNavigateSku(vendor, sku, 7)} />}
+      </HomeBlock>
+      {overview.pulse && <HomeBlock title="行情与新帖"><MarketInsights pulse={overview.pulse} onSelect={(vendor, sku) => onNavigateSku(vendor, sku, 7)} /></HomeBlock>}
 
-      {!!overview?.featured_vendors?.length && (
-        <h2 className="market-title">重点商家行情</h2>
-      )}
+      {!!overview.featured_vendors?.length && <HomeBlock title="重点商家行情">
       <div className="vendor-grid">
         {(overview?.featured_vendors ?? []).map((vc) => (
           <button
@@ -409,17 +478,19 @@ export function OverviewTab({
         ))}
       </div>
 
+      </HomeBlock>}
       {/* 行情日报 / 周报简报（内嵌于总览页，随 digests 模块策略联动） */}
       {showDigest && (
-        <MarketDigestCard
+        <HomeBlock title="每日与每周回顾"><MarketDigestCard
           mode={mode}
           refreshTick={refreshKey}
           onSelectSku={(skuKey) => onNavigateSku("ALL", skuKey)}
           onSelectUser={onNavigateUser}
-        />
+        /></HomeBlock>
       )}
 
       {/* 预警中心 */}
+      <HomeBlock title="全部预警">
       <div className="panel alert-center" ref={center}>
         <div className="panel-header">
           <div className="panel-title">
@@ -556,6 +627,7 @@ export function OverviewTab({
           </div>
         )}
       </div>
+      </HomeBlock>
     </div>
   );
 }

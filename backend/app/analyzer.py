@@ -34,7 +34,7 @@ from app.db import (
     trader_scores,
     watchlist,
 )
-from app.parser import is_registered_concrete_sku, load_vendor_catalog, parse_iso_datetime, strip_html
+from app.parser import calculate_residual_value, is_open_trade, is_registered_concrete_sku, load_vendor_catalog, parse_iso_datetime, strip_html
 
 OVERVIEW_ALERT_KEYS_LIMIT = 500
 VALID_TRADER_SORTS = ("score_desc", "flip_desc", "sells_desc", "premium_desc", "active_desc")
@@ -692,6 +692,7 @@ def recompute_analytics(
                 trade_records.c.creator,
                 trade_records.c.direction,
                 trade_records.c.trade_status,
+                trade_records.c.expire_date,
                 trade_records.c.vendor,
                 trade_records.c.sku_key,
                 trade_records.c.sku_label,
@@ -890,7 +891,7 @@ def recompute_analytics(
         for r in all_vps_rows:
             if r["direction"] != "sell":
                 continue
-            if str(r.get("trade_status") or "active").strip().lower() == "closed":
+            if not is_open_trade(r):
                 continue
             sku_key = r["sku_key"]
             if not _is_concrete_sku(sku_key, r["vendor"], sku_catalog=sku_catalog):
@@ -1300,6 +1301,7 @@ def list_skus(
             trade_records.c.vendor,
             trade_records.c.sku_label,
             trade_records.c.region,
+            trade_records.c.expire_date,
             trade_records.c.trade_status,
             trade_records.c.direction,
             trade_records.c.net_premium_cny,
@@ -1348,7 +1350,7 @@ def list_skus(
             if day >= week_start:
                 weekly[sk] += 1
             if (day >= month_start and r["direction"] == "sell"
-                    and r["trade_status"] == "active" and r["net_premium_cny"] is not None):
+                    and is_open_trade(r, now) and r["net_premium_cny"] is not None):
                 price = round(float(r["net_premium_cny"]), 2)
                 active_low[sk] = min(price, active_low.get(sk, price))
         if sk not in latest_meta:
@@ -1634,9 +1636,9 @@ def get_sku_trend(
         price = round(float(row[value_col]), 2)
         if row["direction"] == "sell":
             samples.append(price)
-            if row["trade_status"] == "active":
+            if is_open_trade(row, now):
                 asks.append(price)
-        elif row["direction"] == "buy" and row["trade_status"] == "active":
+        elif row["direction"] == "buy" and is_open_trade(row, now):
             bids.append(price)
     ask, bid = min(asks, default=None), max(bids, default=None)
     market = {
@@ -1660,6 +1662,7 @@ def get_sku_trend(
     for r, dt_utc in limited_pairs:
         tr_status = str(r.get("trade_status") or "active")
         rec_item: dict[str, Any] = {
+            "open": is_open_trade(r, now),
             "quote_history": json.loads(r["quote_history_json"] or "[]"),
             "previous_quote_cny": r["previous_quote_cny"],
             "local_day": _format_local_day(dt_utc, display_tz) if dt_utc else None,
@@ -2168,7 +2171,7 @@ def _offer_band(offers: list[dict[str, Any]]) -> dict[str, Any]:
     values, _ = _filter_iqr_outliers([row["net_premium_cny"] for row in by_seller.values()])
     valid = set(values)
     refs = [row for row in by_seller.values() if row["net_premium_cny"] in valid][:3]
-    result = {"count": len(values), "refs": refs, "low": None, "median": None, "high": None}
+    result = {"count": len(values), "refs": refs, "prices": sorted(values), "low": None, "median": None, "high": None}
     if len(values) >= 3:
         low, mid, high = quantiles(values, n=4, method="inclusive")
         result.update(low=round(low, 2), median=round(mid, 2), high=round(high, 2))
@@ -2176,19 +2179,24 @@ def _offer_band(offers: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def market_offers(conn: Connection, mode: str, sku: str | None = None,
-                  exclude: str | None = None) -> dict[str, Any]:
+                  exclude: str | None = None, *, fx_rates: dict[str, float] | None = None) -> dict[str, Any]:
     """近 90 天按机型和数据域独立估价。捡漏只看 30 天内在售帖，排除卖家自己的所有报价。"""
     now = datetime.now(timezone.utc)
     catalog = get_sku_catalog_from_conn(conn)
     t = trade_records.c
     query = (select(t.post_id, t.creator, t.sku_key, t.sku_label, t.vendor, t.region, t.pub_date,
                     t.trade_status, t.is_demo, t.net_premium_cny, t.ask_price_cny, t.expire_date,
-                    t.price_mode, t.renew_price, t.renew_currency, t.billing_cycle, raw_posts.c.link, raw_posts.c.title)
+                    t.previous_quote_cny, t.quote_history_json, t.price_mode, t.renew_price, t.renew_currency, t.billing_cycle, raw_posts.c.link, raw_posts.c.title)
              .select_from(trade_records.join(raw_posts, t.post_id == raw_posts.c.post_id))
              .where(mode_condition(mode, t.is_demo), t.asset_type == "vps", t.direction == "sell",
                     t.net_premium_cny.is_not(None), t.pub_date >= (now - timedelta(days=92)).date().isoformat()))
+    excluded_owner = None
     if sku:
         query = query.where(t.sku_key == sku)
+        # 由长期趋势中的旧帖进入估价时，原卖家可能不在近 90 天查询结果内。
+        if exclude:
+            excluded_owner = conn.execute(select(t.creator, t.is_demo).where(
+                t.post_id == exclude, t.sku_key == sku, mode_condition(mode, t.is_demo))).first()
     groups = defaultdict(list)
     for row in conn.execute(query).mappings():
         dt = _try_parse_utc_datetime(row["pub_date"])
@@ -2196,13 +2204,19 @@ def market_offers(conn: Connection, mode: str, sku: str | None = None,
             continue
         if not _is_concrete_sku(row["sku_key"], row["vendor"], sku_catalog=catalog):
             continue
-        groups[(row["sku_key"], row["is_demo"])].append((dt, dict(row)))
+        if row["creator"].strip().casefold() in ("", "unknown"):
+            continue
+        offer = dict(row)
+        history = json.loads(offer.pop("quote_history_json") or "[]")
+        offer["updated"] = history[-1]["at"] if history else row["pub_date"]
+        offer["open"] = is_open_trade(row, now)
+        groups[(row["sku_key"], row["is_demo"])].append((dt, offer))
     deals, estimates = [], []
     for (_, demo), pairs in groups.items():
         pairs.sort(key=lambda p: (p[0], p[1]["post_id"]), reverse=True)
         offers = [row for _, row in pairs]
         if sku:
-            owner = next((r["creator"].casefold() for r in offers if r["post_id"] == exclude), None)
+            owner = excluded_owner.creator.casefold() if excluded_owner and excluded_owner.is_demo == demo else None
             estimates.append({"demo": bool(demo), **_offer_band(
                 [r for r in offers if r["creator"].casefold() != owner])})
             continue
@@ -2216,8 +2230,17 @@ def market_offers(conn: Connection, mode: str, sku: str | None = None,
         for dt, row in pairs:
             if dt < now - timedelta(days=30):
                 break
-            if row["trade_status"] != "active" or (row["expire_date"] and row["expire_date"] <= now.date().isoformat()):
+            if not row["open"]:
                 continue
+            # 历史基准保留发帖报价，当前卖单按今天的残值折算，和计算器、预算筛选同口径。
+            row = dict(row)
+            residual = calculate_residual_value(row["renew_price"], row["renew_currency"],
+                                                row["billing_cycle"], row["expire_date"], now, fx_rates)
+            if row["price_mode"] in ("premium", "residual_plus"):
+                total = round(residual + row["net_premium_cny"], 2) if residual is not None else None
+                row["ask_price_cny"] = total if total is not None and total > 0 else None
+            elif row["price_mode"] == "total" and residual is not None and row["ask_price_cny"] is not None:
+                row["net_premium_cny"] = round(row["ask_price_cny"] - residual, 2)
             seller = row["creator"].casefold()
             if seller not in bands:
                 bands[seller] = _offer_band([r for name, r in sellers.items() if name != seller])
@@ -2226,7 +2249,8 @@ def market_offers(conn: Connection, mode: str, sku: str | None = None,
             if mid is None or row["net_premium_cny"] >= mid:
                 continue
             gap = round(mid - row["net_premium_cny"], 2)
-            if gap > 0:
+            # 正中位数同时满足金额和比例门槛；零或负溢价不计算折价率。
+            if gap >= 10 and (mid <= 0 or gap >= mid * 0.10):
                 deals.append({**row, "median": mid, "count": band["count"], "gap": gap,
                               "discount": round(gap / mid * 100, 1) if mid > 0 else None,
                               "timestamp": dt.timestamp()})
@@ -2256,7 +2280,7 @@ def _market_pulse(
     )
     rows = conn.execute(
         select(t.sku_key, t.sku_label, t.vendor, t.pub_date, t.direction, t.net_premium_cny,
-               t.trade_status, t.ask_price_cny, t.price_mode, t.previous_quote_cny, t.region, t.quote_history_json,
+               t.trade_status, t.ask_price_cny, t.price_mode, t.previous_quote_cny, t.region, t.expire_date, t.quote_history_json,
                raw_posts.c.link, raw_posts.c.title, t.post_id.in_(low_posts).label("bargain"))
         .select_from(trade_records.outerjoin(raw_posts, raw_posts.c.post_id == t.post_id))
         .where(mode_condition(mode, t.is_demo), t.asset_type == "vps",
@@ -2286,7 +2310,7 @@ def _market_pulse(
         if day not in counts:
             continue
         activity[key] += 1
-        if row["direction"] == "sell" and row["trade_status"] == "active":
+        if row["direction"] == "sell" and is_open_trade(row, now):
             total = row["price_mode"] == "total"
             changes_for_post = json.loads(row["quote_history_json"] or "[]")
             cuts = [item for item in changes_for_post if item["before"] > item["after"]]
@@ -2299,7 +2323,7 @@ def _market_pulse(
             continue
         prices[key][day].append(price)
         # 低价只展示现有规则命中的在售记录，不自行推断折扣。
-        if row["bargain"] and row["trade_status"] == "active":
+        if row["bargain"] and is_open_trade(row, now):
             bargains.append((dt, {**names[key], "value": price, "posted": row["pub_date"], "link": row["link"]}))
 
     movers = []
