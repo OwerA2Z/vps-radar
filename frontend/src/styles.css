@@ -4371,3 +4371,41 @@ body:has(.trend-fullscreen[open]) { overflow:hidden; }
   .home-focus { gap:8px; }
   .home-focus .panel { padding:12px; }
 }
+
+/* 资产和原帖使用现有卡片与主题色，数字分栏便于跨行比较。 */
+.portfolio p,.portfolio small,.saved-posts p,.saved-posts small,.market-calendar p,.market-calendar small {
+  color:var(--text-secondary); font-size:12px; line-height:1.6;
+}
+.asset-form,.asset-row,.saved-row,.market-calendar { display:grid; gap:14px; align-items:center; }
+.asset-form { grid-template-columns:repeat(3,minmax(0,1fr)); background:var(--bg-surface-2); padding:16px; border-radius:12px; margin:16px 0; font-size:13px; }
+.asset-form :is(.text-input,.select-input) {display:block; width:100%; margin-top:6px; min-width:0;}
+.asset-form label {min-width:0;}
+.asset-row,.saved-row {grid-template-columns:1.3fr repeat(3,1fr) auto; border-top:1px solid var(--border-subtle); padding:16px 0; font-size:14px; overflow-wrap:anywhere;}
+.asset-row small,.saved-row small,.calendar-grid small,.calendar-offers small { display:block; }
+.saved-row {grid-template-columns:minmax(0,1fr) auto; padding:12px 0;}
+.saved-row a {color:var(--accent-cyan);}
+.saved-posts {max-height:365px; overflow:auto;}
+.deal-actions .btn[aria-pressed=true],.record-actions .btn[aria-pressed=true] {color:var(--accent-cyan);}
+.market-calendar {grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:start; gap:24px; font-size:13px;}
+.market-calendar > div {min-width:0;}
+.calendar-grid { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); text-align:center; gap:4px; margin-top:12px; }
+.calendar-grid button {border:0; border-radius:8px; background:var(--bg-surface-2); color:var(--text-primary); height:48px; font-weight:600; cursor:pointer; padding:0;}
+.calendar-grid button small {height:17px; font-size:11px; color:var(--accent-cyan);}
+.calendar-grid button:hover {outline:1px solid var(--accent-cyan);}
+.calendar-grid button:disabled {opacity:.38; cursor:default;}
+.calendar-grid button[aria-pressed=true] {background:var(--accent-cyan);color:var(--bg-surface);}
+.calendar-grid button[aria-pressed=true] small {color:inherit;}
+.calendar-offers {max-height:265px;overflow:auto;}
+.calendar-offers button {padding:9px 0;}
+.calendar-offers b {text-align:right;}
+.calendar-offers .focus-item span {white-space:normal;}
+@media(max-width:1050px) {
+  .asset-form,.asset-row {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .asset-row .deal-actions {grid-column:1/-1;}
+}
+@media(max-width:760px) {
+  .market-calendar {grid-template-columns:minmax(0,1fr); gap:12px;}
+  .asset-form {grid-template-columns:minmax(0,1fr);}
+  .record-actions {flex-wrap:wrap;}
+  .deal-row .deal-actions {gap:4px;justify-content:flex-start;}
+}

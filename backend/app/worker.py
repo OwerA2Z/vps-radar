@@ -554,6 +554,8 @@ def _safe_run_scheduled_digests() -> None:
     try:
         from app.digest import maybe_run_scheduled_digests
 
+        from app.notifier import check_asset_renewals
+        check_asset_renewals()
         maybe_run_scheduled_digests()
     except Exception:
         logger.warning("Worker 定时行情简报检查异常（已隔离，不影响心跳）", exc_info=True)

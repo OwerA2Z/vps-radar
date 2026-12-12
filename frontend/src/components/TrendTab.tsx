@@ -1,3 +1,4 @@
+import { SavePost } from "./SavedPosts";
 import { BackToTop, LoadingRows, EmptyState } from "./PageFeedback";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -229,6 +230,7 @@ export function TrendRecordsTable({
                 </td>
                 <td data-label="一口价" className="mono">{formatCny(rec.ask_price_cny)}</td>
                 <td className="record-actions">
+                  <SavePost row={{...rec,sku_key:skuKey}}/>
                   {safeHref && <a href={safeHref} target="_blank" rel="noopener noreferrer">原帖 ↗</a>}
                   {showActions && <details>
                     <summary>更多</summary>

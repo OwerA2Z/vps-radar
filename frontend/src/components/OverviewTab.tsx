@@ -17,6 +17,7 @@ import { api, formatCny, formatShortDate, isAbortError } from "../api";
 import { ALERT_TYPE_LABELS, SEVERITY_LABELS } from "../constants";
 import { localPrefs } from "../storage";
 import type { Deal, SkuSummary, AlertItem, AlertsReadCapability, DataMode, OverviewResponse, TrendDays } from "../types";
+import { MarketCalendar } from "./MarketCalendar";
 import { MarketInsights } from "./MarketInsights";
 import { MarketDigestCard } from "./MarketDigestCard";
 
@@ -432,6 +433,11 @@ export function OverviewTab({
 
       </HomeBlock>
       {overview.pulse && <HomeBlock title="行情与新帖"><MarketInsights pulse={overview.pulse} onSelect={(vendor, sku) => onNavigateSku(vendor, sku, 7)} /></HomeBlock>}
+
+      {onOpenDeals && overview.pulse && <HomeBlock title="行情日历">
+        <MarketCalendar mode={mode} refreshKey={refreshKey} today={overview.pulse.days.at(-1)?.date || ""}
+          onSelect={(vendor,sku)=>onNavigateSku(vendor,sku,0)}/>
+      </HomeBlock>}
 
       {!!overview.featured_vendors?.length && <HomeBlock title="重点商家行情">
       <div className="vendor-grid">

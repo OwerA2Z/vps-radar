@@ -2522,3 +2522,45 @@ def test_quick_target_preserves_settings(tmp_path, monkeypatch):
     assert cfg["rules"]["max_per_round"] == 6
     first, second = cfg["rules"]["custom_subscriptions"]
     assert first["name"] == "保留" and second["max_net_premium_cny"] == 50
+
+
+def test_renewals_and_combined_conditions(tmp_path, monkeypatch):
+    from app.db import owned_assets
+
+    path = tmp_path / "renew.db"
+    init_db(path)
+    _mock_dns(monkeypatch, ["8.8.8.8"])
+    sent = []
+    _mock_httpx_post(monkeypatch, lambda **kw: (sent.append(kw["payload"]) or 200, b"ok"))
+    rule = {"name": "洛杉矶", "sku_key": "*", "direction": "sell", "region": "LAX",
+            "min_net_premium_cny": 10, "max_net_premium_cny": 50, "min_residual_cny": 80}
+    cfg = save_notify_settings({"enabled": True, "channels": {"webhook": {
+        "enabled": True, "url": "https://hooks.example.com/target"}},
+        "rules": {"quiet_hours_enabled": False, "custom_subscriptions": [rule]}}, db_path=path)
+    rules = cfg["rules"]["custom_subscriptions"]
+    tr = dict(post_id="abc", sku_key="dmit:wee", direction="sell", region="lax",
+              net_premium_cny=10, residual_value_cny=80)
+    assert notifier._match_custom_subscriptions([tr], rules)
+    for patch in ({"region":"HKG"}, {"residual_value_cny":None}, {"net_premium_cny":9}, {"net_premium_cny":51}):
+        assert not notifier._match_custom_subscriptions([{**tr, **patch}], rules)
+    with pytest.raises(AdminValidationError):
+        save_notify_settings({"rules":{"custom_subscriptions":[{**rule,"min_net_premium_cny":60}]}}, db_path=path)
+
+    expiry = datetime(2027, 3, 10, 12, tzinfo=timezone.utc)
+    with get_conn(path) as conn:
+        conn.execute(owned_assets.insert().values(id="a", name="演示主机", sku_key="dmit:wee", cost=300,
+            renew_price=39, renew_currency="USD", billing_cycle="yearly", expire_date="2027-03-10", remind=1))
+    for days in (31, 30, 14, 7, 3, 1, 0):
+        for _ in range(2):
+            notifier.check_asset_renewals(db_path=path, now_dt=expiry-timedelta(days=days))
+    assert [item["alert_key"] for item in sent] == [f"renew:a:2027-03-10:{d}" for d in (30,7,3,1)]
+    assert all("cost" not in str(item) for item in sent)
+    with get_conn(path) as conn:
+        conn.execute(owned_assets.update().values(expire_date="2027-04-10", remind=0))
+    later = datetime(2027,4,9,12,tzinfo=timezone.utc)
+    notifier.check_asset_renewals(db_path=path, now_dt=later)
+    assert len(sent) == 4
+    with get_conn(path) as conn:
+        conn.execute(owned_assets.update().values(remind=1))
+    notifier.check_asset_renewals(db_path=path, now_dt=later)
+    assert len(sent) == 5 and sent[-1]["alert_key"] == "renew:a:2027-04-10:1"

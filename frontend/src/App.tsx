@@ -4,6 +4,7 @@ import {
   Activity,
   Ban,
   Calculator,
+  Wallet,
   ChevronDown,
   SlidersHorizontal,
   Tags,
@@ -62,6 +63,7 @@ const UserTimelineTab = lazy(() =>
 const WatchlistTab = lazy(() =>
   import("./components/WatchlistTab").then((m) => ({ default: m.WatchlistTab }))
 );
+const AssetsTab = lazy(() => import("./components/AssetsTab"));
 const CalculatorTab = lazy(() =>
   import("./components/CalculatorTab").then((m) => ({ default: m.CalculatorTab }))
 );
@@ -76,6 +78,7 @@ const VALID_TABS = new Set<TabId>([
   "traders",
   "timeline",
   "watchlist",
+  "assets",
   "calculator",
   "admin",
 ]);
@@ -87,6 +90,7 @@ const TAB_LABELS: Record<TabId, string> = {
   traders: "倒手雷达榜",
   timeline: "查人时间线",
   watchlist: "我的关注",
+  assets: "我的资产",
   calculator: "残值计算器",
   admin: "管理后台",
 };
@@ -1085,6 +1089,11 @@ export default function App() {
             </button>
           )}
 
+          {isTabVisibleInNav("assets") && (
+            <button className={activeTab === "assets" ? "tab-btn active" : "tab-btn"} onClick={() => handleSelectTab("assets")}>
+              <Wallet size={14}/> 我的资产
+            </button>
+          )}
           {isTabVisibleInNav("calculator") && (
             <button
               className={`tab-btn ${activeTab === "calculator" ? "active" : ""}`}
@@ -1284,6 +1293,8 @@ export default function App() {
                     />
                   )}
 
+                  {activeTab === "assets" && <AssetsTab key={String(servicesStatus?.is_admin)}
+                    admin={!!servicesStatus?.is_admin} refreshKey={refreshKey} onNotify={notify}/>}
                   {activeTab === "calculator" && (
                     <CalculatorTab
                       mode={effectiveMode}

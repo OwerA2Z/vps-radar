@@ -37,6 +37,9 @@ interface EditableSub {
   direction: NotifySubDirection;
   max_net_premium_cny: string;
   historical_low: boolean;
+  region: string;
+  min_net_premium_cny: string;
+  min_residual_cny: string;
   min_discount_below_median_cny: string;
 }
 
@@ -55,6 +58,9 @@ function subToEditable(s: NotifyCustomSubscription): EditableSub {
     sku_key: s.sku_key,
     direction: s.direction,
     historical_low: !!s.historical_low,
+    region: s.region || "",
+    min_net_premium_cny: String(s.min_net_premium_cny ?? ""),
+    min_residual_cny: String(s.min_residual_cny ?? ""),
     max_net_premium_cny:
       s.max_net_premium_cny !== null && s.max_net_premium_cny !== undefined
         ? String(s.max_net_premium_cny)
@@ -290,7 +296,7 @@ export function AdminNotifySection({
         sku_key: "watched",
         direction: "sell",
         max_net_premium_cny: "",
-        historical_low: false,
+        historical_low: false, region:"", min_net_premium_cny:"", min_residual_cny:"",
         min_discount_below_median_cny: "",
       },
     ]);
@@ -415,6 +421,9 @@ export function AdminNotifySection({
         direction: s.direction,
         max_net_premium_cny: maxPrem,
         historical_low: s.historical_low,
+        region: s.region.trim(),
+        min_net_premium_cny: s.min_net_premium_cny ? Number(s.min_net_premium_cny) : null,
+        min_residual_cny: s.min_residual_cny ? Number(s.min_residual_cny) : null,
         min_discount_below_median_cny: minDisc,
       });
     }
@@ -1155,6 +1164,21 @@ export function AdminNotifySection({
                             onChange={e => updateSub(idx, { historical_low: e.target.checked })} /> 仅历史低价</label>
                           <div className="admin-field-hint">净溢价不高于此前同款最低值，至少 3 位其他卖家，每人取最低价，满 5 位后过滤异常报价。</div>
                         </>}
+                      </div>
+                      <div className="admin-field">
+                        <label>地区（选填）</label>
+                        <input className="text-input" placeholder="如 LAX" maxLength={32} value={sub.region}
+                          onChange={e=>updateSub(idx,{region:e.target.value})}/>
+                      </div>
+                      <div className="admin-field">
+                        <label>最低发帖残值 (¥)</label>
+                        <input className="text-input" type="number" placeholder="不限" min="0" step=".01" value={sub.min_residual_cny}
+                          onChange={e=>updateSub(idx,{min_residual_cny:e.target.value})}/>
+                      </div>
+                      <div className="admin-field">
+                        <label>净溢价下限 (¥)</label>
+                        <input className="text-input" type="number" placeholder="不限" step=".01" value={sub.min_net_premium_cny}
+                          onChange={e=>updateSub(idx,{min_net_premium_cny:e.target.value})}/>
                       </div>
                       <div className="admin-field">
                         <label>到价提醒 · 净溢价上限 (¥，留空不限)</label>

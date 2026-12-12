@@ -351,6 +351,8 @@ BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     RouteDef("POST", "/api/alerts/read-all", "overview", "全部预警标为已读", "批量更新服务端预警已读状态", "public", "public", local_state_write=True),
     # --- trends ---
     RouteDef("POST", "/api/skus/activity", "trends", "关注机型动态", "按机型查询帖子标识及买卖方向", "public", "public"),
+    RouteDef("POST", "/api/skus/saved-posts", "trends", "回查收藏原帖", "查询指定帖子的报价和完结状态", "public", "public"),
+    RouteDef("GET", "/api/skus/calendar", "trends", "行情日历", "按月回看每日报价和低价机会", "public", "public"),
     RouteDef("GET", "/api/skus/offers", "trends", "捡漏与估价", "同款挂单参考及低于中位数的在售帖", "public", "public"),
     RouteDef("GET", "/api/skus", "trends", "获取机型列表", "获取全部 SKU 统计与溢价中位数摘要", "public", "public"),
     RouteDef("GET", "/api/skus/compare", "trends", "多机型走势对比", "同时对比 2~4 个 SKU 的历史走势曲线", "public", "public"),
@@ -369,6 +371,9 @@ BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     RouteDef("POST", "/api/watchlist", "watchlist", "添加关注项", "向服务端关注列表添加或更新用户/SKU", "public", "public", local_state_write=True),
     RouteDef("POST", "/api/watchlist/import", "watchlist", "批量导入关注列表", "合并或覆盖导入服务端关注列表", "public", "public", local_state_write=True),
     RouteDef("DELETE", "/api/watchlist", "watchlist", "移除关注项", "从服务端关注列表删除指定用户/SKU", "public", "public", local_state_write=True),
+    RouteDef("GET", "/api/admin/assets", "calculator", "我的资产", "查看管理员资产列表", "admin_only", "admin_only"),
+    RouteDef("PUT", "/api/admin/assets", "calculator", "保存资产", "记录续费日期、成本与提醒", "admin_only", "admin_only"),
+    RouteDef("DELETE", "/api/admin/assets/{asset_id}", "calculator", "移除资产", "停止提醒并移除资产", "admin_only", "admin_only"),
     # --- calculator ---
     RouteDef("GET", "/api/calculator/meta", "calculator", "获取残值计算器元数据", "拉取动态汇率、计费周期与 SKU 续费预设", "public", "public"),
     # --- digests ---

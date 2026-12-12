@@ -36,6 +36,7 @@ const FRONTEND_TAB_LABELS: Record<TabId, string> = {
   traders: "倒手雷达榜",
   timeline: "查人时间线",
   watchlist: "我的关注",
+  assets: "我的资产",
   calculator: "残值计算器",
   admin: "管理后台",
 };

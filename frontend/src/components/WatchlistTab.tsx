@@ -1,3 +1,4 @@
+import { SavedPosts } from "./SavedPosts";
 import { LoadingRows, EmptyState } from "./PageFeedback";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -775,6 +776,7 @@ export function WatchlistTab({
         <button className="btn" onClick={() => setReloadTick(t => t + 1)}>关注加载失败，重试</button>
       ) : (
         <>
+          <SavedPosts key={mode} mode={mode} refreshKey={refreshKey}/>
           {skuState && <p>{skuState} {skuState.endsWith("失败") && <button className="btn" onClick={() => retrySku(t => t + 1)}>重试</button>}</p>}
           {observed.length > 0 && <section className="panel">
             <div className="quote-head">

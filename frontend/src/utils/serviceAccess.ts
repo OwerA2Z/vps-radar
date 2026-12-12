@@ -14,6 +14,7 @@ export const FRONTEND_TAB_ORDER: FrontendTabId[] = [
   "traders",
   "timeline",
   "watchlist",
+  "assets",
   "calculator",
 ];
 
@@ -24,6 +25,7 @@ export const TAB_TO_MODULE_ID: Record<FrontendTabId, string> = {
   traders: "traders",
   timeline: "timeline",
   watchlist: "watchlist",
+  assets: "calculator",
   calculator: "calculator",
 };
 

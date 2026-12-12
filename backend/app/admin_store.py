@@ -3658,6 +3658,9 @@ def _normalize_loaded_notify_config(raw: dict[str, Any] | None) -> dict[str, Any
                     "name": sname,
                     "enabled": bool(s.get("enabled", True)),
                     "historical_low": s.get("historical_low") is True,
+                    "region": str(s.get("region") or "").strip(),
+                    "min_net_premium_cny": s.get("min_net_premium_cny"),
+                    "min_residual_cny": s.get("min_residual_cny"),
                     "sku_key": sku_key,
                     "direction": direction,
                     "max_net_premium_cny": float(max_prem) if isinstance(max_prem, (int, float)) and not isinstance(max_prem, bool) else None,
@@ -4046,6 +4049,18 @@ def _validate_notify_rules(raw: Any, existing: dict[str, Any]) -> dict[str, Any]
                 )
             min_disc = round(v, 2)
 
+        # 旧规则没有这些字段时仍然不限；金额区间包含两个端点。
+        extra = {}
+        for field, lower in (("min_net_premium_cny", -100000), ("min_residual_cny", 0)):
+            value = s.get(field)
+            if value is not None and (type(value) not in (int, float) or not lower <= value <= 100000):
+                raise AdminValidationError(f"订阅条件 {field} 必须为 {lower} 至 100000 的金额")
+            extra[field] = round(value, 2) if value is not None else None
+        if max_prem is not None and extra["min_net_premium_cny"] is not None and extra["min_net_premium_cny"] > max_prem:
+            raise AdminValidationError("净溢价下限不能高于上限")
+        region = s.get("region", "")
+        if not isinstance(region, str) or len(region.strip()) > 32:
+            raise AdminValidationError("地区应为不超过 32 字的文本")
         historical_low = s.get("historical_low", False)
         if not isinstance(historical_low, bool) or (historical_low and direction != "sell"):
             raise AdminValidationError("历史低价仅支持卖单，开关必须为布尔值")
@@ -4055,6 +4070,7 @@ def _validate_notify_rules(raw: Any, existing: dict[str, Any]) -> dict[str, Any]
                 "name": name,
                 "enabled": sub_enabled,
                 "historical_low": historical_low,
+                **extra, "region": region.strip(),
                 "sku_key": sku_key,
                 "direction": direction,
                 "max_net_premium_cny": max_prem,

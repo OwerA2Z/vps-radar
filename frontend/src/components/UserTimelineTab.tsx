@@ -237,8 +237,12 @@ export function UserTimelineTab({
         .map(([name, n]) => name + " × " + n).join("、") || "暂无";
     };
     const dates = posts.map(p => Date.parse(p.pub_date)).filter(Number.isFinite);
-    const sells = posts.filter(p => p.direction === "sell").length;
-    return { count: posts.length, sells, vendors: top("vendor"), plans: top("sku_label"),
+    const listings = posts.filter(p=>p.direction==="sell");
+    const sells = listings.length;
+    const revisions = listings.flatMap(p=>p.quote_history ?? []);
+    const revised = listings.filter(p=>p.quote_history?.length).length;
+    return { count: posts.length, sells, revised, revisions:revisions.length,
+      cuts: revisions.filter(r=>r.after<r.before).length, active:listings.filter(p=>p.open).length, vendors: top("vendor"), plans: top("sku_label"),
       span: dates.length ? Math.floor((Math.max(...dates) - Math.min(...dates)) / 86400000) : null };
   }, [activeData]);
   const profile = activeData?.profile;
@@ -400,7 +404,7 @@ export function UserTimelineTab({
             </div>
 
             {activity.count > 0 && <section className="panel user-activity">
-              <div className="panel-title">交易偏好</div>
+              <div className="panel-title">卖家交易画像</div>
               <p>时间线内 {activity.count} 条 VPS 买卖帖</p>
               <div className="progress-track"><div className="progress-fill"
                 style={{width: activity.sells / activity.count * 100 + "%"}} /></div>
@@ -408,6 +412,12 @@ export function UserTimelineTab({
                 <span>挂单 {activity.sells} · {Math.round(activity.sells / activity.count * 100)}%</span>
                 <span>求购 {activity.count - activity.sells}</span>
               </div>
+              <div className="quote-grid">
+                <span>仍在售<b>{activity.active} 帖</b></span>
+                <span>有改价记录<b>{activity.revised} 帖</b></span>
+                <span>降价 / 改价<b>{activity.cuts} / {activity.revisions} 次</b></span>
+              </div>
+              <p>改价占挂单 {activity.sells ? Math.round(activity.revised/activity.sells*100) : 0}% · 仅统计采集后观察到的变化</p>
               <p>常见商家　{activity.vendors}</p>
               <p>常见机型　{activity.plans}</p>
               {activity.span != null && <p>首末发帖间隔　{activity.span ? activity.span + " 天" : "不足一天"}</p>}
@@ -559,6 +569,7 @@ export function UserTimelineTab({
                             {priceModeLabel(item.price_mode)} · 净溢价 {formatCny(item.net_premium_cny, true)}
                           </span>
                         )}
+                        {!!item.quote_history?.length && <span className="badge badge-info">改价 {item.quote_history.length} 次</span>}
                         {item.is_demo && <span className="badge badge-neutral">演示</span>}
                       </div>
                       <div>

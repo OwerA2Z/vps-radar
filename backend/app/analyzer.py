@@ -2047,6 +2047,7 @@ def get_user_profile(
             trade_records.c.ask_price_cny,
             trade_records.c.net_premium_cny,
             trade_records.c.expire_date,
+            trade_records.c.quote_history_json,
             trade_records.c.transfer_type,
         )
         .select_from(raw_posts.outerjoin(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
@@ -2065,6 +2066,8 @@ def get_user_profile(
                 "title": r["title"],
                 "category": cat,
                 "category_label": CATEGORY_LABELS.get(cat, cat),
+                "quote_history": json.loads(r["quote_history_json"] or "[]"),
+                "open": is_open_trade(r),
                 "link": r["link"],
                 "pub_date": r["pub_date"],
                 "is_demo": bool(r["is_demo"]),
@@ -2255,6 +2258,63 @@ def market_offers(conn: Connection, mode: str, sku: str | None = None,
                               "discount": round(gap / mid * 100, 1) if mid > 0 else None,
                               "timestamp": dt.timestamp()})
     return {"items": deals, "estimates": sorted(estimates, key=lambda e: e["demo"])}
+
+
+def market_calendar(conn: Connection, mode: str, month: str, zone: tzinfo) -> dict[str, Any]:
+    """按展示时区切日；比较基准只使用该日之前的报价，真实和演示分别统计。"""
+    first = datetime.strptime(month, "%Y-%m").replace(tzinfo=zone)
+    end = (first + timedelta(days=32)).replace(day=1)
+    now = datetime.now(timezone.utc)
+    catalog = get_sku_catalog_from_conn(conn)
+    t = trade_records.c
+    rows = conn.execute(select(t.sku_key, t.sku_label, t.vendor, t.pub_date, t.creator, t.direction,
+                               t.net_premium_cny, t.is_demo)
+                        .where(mode_condition(mode, t.is_demo), t.asset_type == "vps",
+                               t.pub_date >= (first-timedelta(days=92)).date().isoformat(),
+                               t.pub_date < (end+timedelta(days=2)).date().isoformat())).mappings()
+    days = {}
+    quotes = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        dt = _try_parse_utc_datetime(r["pub_date"])
+        if not dt or dt > now or dt >= end:
+            continue
+        day = dt.astimezone(zone).date()
+        if dt >= first:
+            data = days.setdefault(day.isoformat(), {"count": 0, "offers": []})
+            data["count"] += 1
+        if (r["direction"] != "sell" or r["net_premium_cny"] is None
+                or not _is_concrete_sku(r["sku_key"], r["vendor"], sku_catalog=catalog)):
+            continue
+        quotes[(r["sku_key"], r["is_demo"])][day].append((dt, r))
+
+    for (key, demo), daily in quotes.items():
+        previous = None
+        history = {}
+        for day, entries in sorted(daily.items()):
+            entries.sort(key=lambda x:x[0])
+            prices = [r["net_premium_cny"] for _, r in entries]
+            mid = round(median(prices), 2)
+            row = entries[-1][1]
+            if day >= first.date():
+                cheapest = min(entries, key=lambda x:x[1]["net_premium_cny"])[1]
+                refs = [p for seller, (d,p) in history.items() if (day-d).days <= 90
+                        and seller != cheapest["creator"].casefold()]
+                valid, _ = _filter_iqr_outliers(refs)
+                base = median(valid) if len(valid) >= 3 else None
+                gap = round(base - min(prices), 2) if base is not None else None
+                days[day.isoformat()]["offers"].append({
+                    "sku": key, "label": row["sku_label"], "vendor": row["vendor"], "demo": bool(demo),
+                    "median": mid, "low": min(prices), "count": len(prices),
+                    "delta": round(mid - previous, 2) if previous is not None else None,
+                    "gap": gap if gap is not None and gap >= 10 and (base <= 0 or gap >= base*0.1) else None,
+                })
+            previous = mid
+            for _, r in entries:
+                if r["creator"].casefold() not in ("", "unknown"):
+                    history[r["creator"].casefold()] = (day, r["net_premium_cny"])
+    for data in days.values():
+        data["offers"].sort(key=lambda r: (-(r["gap"] or 0), -r["count"], r["sku"]))
+    return days
 
 
 def _market_pulse(

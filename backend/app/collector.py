@@ -1785,6 +1785,8 @@ def upsert_posts_and_analyze(
                                     "direction": record.get("direction"),
                                     "trade_status": rec_status,
                                     "expire_date": record.get("expire_date"),
+                                    "region": record.get("region"),
+                                    "residual_value_cny": record.get("residual_value_cny"),
                                     "net_premium_cny": record.get("net_premium_cny"),
                                     "ask_price_cny": record.get("ask_price_cny"),
                                     "title": norm["title"],

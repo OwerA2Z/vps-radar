@@ -35,6 +35,7 @@ from app.db import (
     ADVISORY_LOCK_ANALYTICS_REAL,
     ADVISORY_LOCK_NOTIFY,
     alert_deliveries,
+    owned_assets,
     alerts,
     dialect_insert,
     get_engine,
@@ -826,6 +827,17 @@ def _match_custom_subscriptions(
 
             if prem is not None and not math.isfinite(prem):
                 continue
+            # 订阅按帖子记录的残值和净溢价匹配；缺少必要字段时不把未知金额当作零。
+            region = str(sub.get("region") or "").strip()
+            if region and region.casefold() != str(tr.get("region") or "").strip().casefold():
+                continue
+            minimum = sub.get("min_net_premium_cny")
+            if minimum is not None and (prem is None or prem < minimum):
+                continue
+            residual = tr.get("residual_value_cny")
+            threshold = sub.get("min_residual_cny")
+            if threshold is not None and (residual is None or not math.isfinite(residual) or residual < threshold):
+                continue
             floor = lows.get(tr.get("post_id")) if sub.get("historical_low") else None
             if sub.get("historical_low") and (tr_dir != "sell" or floor is None or prem is None or prem > floor):
                 continue
@@ -853,6 +865,10 @@ def _match_custom_subscriptions(
             creator = str(tr.get("creator") or "unknown")
             dir_label = "卖单 Ask" if tr_dir == "sell" else ("求购 Bid" if tr_dir == "buy" else tr_dir)
             price_parts: list[str] = []
+            if region:
+                price_parts.append(region)
+            if threshold is not None:
+                price_parts.append(f"发帖残值 ¥{residual:g}")
             if floor is not None:
                 price_parts.append(f"触及历史低价（此前最低 ¥{floor:g}）")
             if prem is not None:
@@ -1122,6 +1138,14 @@ def _recheck_and_claim_or_cancel_retry_row(
 
         # 与认领/取消处于同一写事务内复核帖子生命周期，彻底消除 TOCTOU 竞态
         cancel_reason = _check_retry_item_cancellation_reason(conn, item)
+        if item["alert_key"].startswith("renew:"):
+            asset = conn.execute(select(owned_assets).where(
+                owned_assets.c.id == item["alert_key"].split(":")[1])).mappings().first()
+            current_notice = _renewal_item(asset, now_dt) if asset else None
+            if not current_notice or current_notice["alert_key"] != item["alert_key"]:
+                cancel_reason = "资产已移除、已续费、已关闭提醒或提醒日期已过"
+            else:
+                item.update(current_notice)
         if not cancel_reason and item["alert_key"].startswith("sub:") and rules is not None:
             if not _refresh_subscription(conn, item, rules):
                 cancel_reason = "订阅已停用或当前报价不再符合条件"
@@ -1676,10 +1700,48 @@ def _send_and_finalize_summary(
     return sent_delta, failed_delta
 
 
+def renewal_channels_ready() -> bool:
+    """只向资产页返回通道是否可用，不回传凭据或地址。"""
+    cfg = get_effective_notify_config()
+    return bool(cfg.get("enabled") and any(
+        _is_channel_configured(key, cfg["channels"].get(key, {})) for key in VALID_NOTIFY_CHANNELS
+    ))
+
+
+def _renewal_item(asset, now: datetime) -> dict[str, Any] | None:
+    # 与残值计算的 UTC 到期日一致。改期后使用新键，不会与上一次续费互相去重。
+    expiry = asset["expire_date"]
+    days = (datetime.fromisoformat(expiry).date() - now.date()).days
+    if not asset["remind"] or days not in (30, 7, 3, 1):
+        return None
+    return {"event": "renewal", "alert_type": "renewal", "severity": "medium",
+            "alert_key": f"renew:{asset['id']}:{expiry}:{days}",
+            "title": f"续费提醒 · {asset['name']} 还有 {days} 天到期",
+            "summary": f"{expiry} 到期 · 续费 {asset['renew_price']:g} {asset['renew_currency']}",
+            "detail": {"asset_id": asset["id"]}, "created_at": now.isoformat()}
+
+
+def check_asset_renewals(*, db_path: Path | None = None, now_dt: datetime | None = None):
+    """复用调度租约、静默时间和投递去重；没有到期资产时不读取通知配置。"""
+    now = _now_utc(now_dt)
+    dates = [(now.date() + timedelta(days=n)).isoformat() for n in (1, 3, 7, 30)]
+    try:
+        with get_engine(db_path=db_path).connect() as conn:
+            rows = conn.execute(select(owned_assets).where(
+                owned_assets.c.remind == 1, owned_assets.c.expire_date.in_(dates)
+            ).order_by(owned_assets.c.expire_date)).mappings()
+            items = [item for row in rows if (item := _renewal_item(row, now))]
+        if items:
+            return dispatch_notifications([], db_path=db_path, now_dt=now, renewals=items)
+    except Exception:
+        logger.exception("续费提醒检查失败，本轮其他任务继续执行")
+
+
 def dispatch_notifications(
     new_alerts: list[dict[str, Any]],
     new_trades: list[dict[str, Any]] | None = None,
     *,
+    renewals: list[dict[str, Any]] | None = None,
     is_demo: bool = False,
     db_path: Path | None = None,
     now_dt: datetime | None = None,
@@ -1723,8 +1785,8 @@ def dispatch_notifications(
         attempted_by_channel = {ch: 0 for ch in active_channels}
         remaining_budget_by_channel = {ch: max_per_round for ch in active_channels}
 
-        candidates: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
+        candidates: list[dict[str, Any]] = list(renewals or [])
+        seen_keys: set[str] = {item["alert_key"] for item in candidates}
 
         for alert in new_alerts or []:
             akey = str(alert.get("alert_key") or "").strip()
@@ -1801,7 +1863,8 @@ def dispatch_notifications(
                     remaining_items = len(eligible) - idx
                     step_dt = _now_utc(now_dt)
 
-                    if remaining_slots == 1 and remaining_items > 1:
+                    # 续费提醒逐项发送，预算不足的留给同日下轮，避免被摘要截断。
+                    if not renewals and remaining_slots == 1 and remaining_items > 1:
                         # 仅剩 1 个发送额度且仍有超过 1 条待发：在发汇总请求前一次性原子认领本批溢出条目
                         claimed_overflow, ov_deduped = _claim_deliveries_for_channel(
                             ch_id,

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { SavePost } from "./SavedPosts";
 import { Tags } from "lucide-react";
 import { api, formatCny, formatShortDate, queryTradersByCreatorsBatched } from "../api";
 import { RISK_LABEL } from "../constants";
@@ -164,6 +165,7 @@ export default function DealsTab({watchCap, onNotify, onWatch, mode, refreshKey,
           <div><button className="link-btn" onClick={() => onUser(row.creator)}>{row.creator}</button>
             <small>{risk ? RISK_LABEL[risk.risk_level] : "暂无评分"}</small></div>
           <div className="deal-actions">
+            <SavePost row={{...row, ask_price_cny:row.ask_price_cny ?? null, price_mode:row.price_mode || "unknown"}}/>
             {watched && (!watchCap.use_server_storage || watchCap.can_create || watched.has(row.sku_key)) &&
               <button className="btn btn-sm" disabled={busy || watched.has(row.sku_key)} onClick={() => void watch(row)}>
                 {watched.has(row.sku_key) ? "已关注" : "关注"}</button>}

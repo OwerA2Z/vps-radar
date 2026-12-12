@@ -186,6 +186,21 @@ alerts = Table(
     Index("idx_alerts_type_severity", "alert_type", "severity"),
 )
 
+# 实例管理员的资产独立存储，不与公开关注列表或演示数据混用。
+owned_assets = Table(
+    "owned_assets", metadata,
+    Column("id", String(40), primary_key=True),
+    Column("name", String(80), nullable=False),
+    Column("sku_key", String(128), nullable=False),
+    Column("cost", Float, nullable=False),
+    Column("renew_price", Float, nullable=False),
+    Column("renew_currency", String(8), nullable=False),
+    Column("billing_cycle", String(24), nullable=False),
+    Column("expire_date", String(10), nullable=False),
+    Column("remind", Integer, nullable=False, server_default="0"),
+    Index("idx_assets_renewal", "remind", "expire_date"),
+)
+
 watchlist = Table(
     "watchlist",
     metadata,

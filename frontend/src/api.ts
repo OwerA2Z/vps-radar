@@ -1,6 +1,6 @@
 import type {
   AdminAuthStatus,
-  Deal, EstimateBand,
+  Deal, EstimateBand, OwnedAsset, SavedPost, CalendarDay,
   AdminChangePasswordPayload,
   AdminChangePasswordResponse,
   AdminFxSettingsResponse,
@@ -529,6 +529,22 @@ export const api = {
 
   getCalculatorMeta(signal?: AbortSignal): Promise<CalculatorMetaResponse> {
     return requestJson("/api/calculator/meta", { signal });
+  },
+
+  calendar(mode:DataMode, month:string, signal:AbortSignal): Promise<{days:Record<string,CalendarDay>}> {
+    return requestJson("/api/skus/calendar?"+new URLSearchParams({mode,month}),{signal});
+  },
+  savedPosts(mode:DataMode, ids:string[], signal:AbortSignal): Promise<{items:SavedPost[]}> {
+    return requestJson("/api/skus/saved-posts?mode="+mode,{method:"POST",body:JSON.stringify({ids}),signal});
+  },
+  assets(signal: AbortSignal): Promise<{items: OwnedAsset[]; channels:boolean; scheduler:boolean}> {
+    return requestJson("/api/admin/assets", {signal});
+  },
+  saveAsset(asset: OwnedAsset): Promise<{id:string}> {
+    return requestJson("/api/admin/assets", {method:"PUT", body:JSON.stringify(asset)});
+  },
+  removeAsset(id:string) {
+    return requestJson("/api/admin/assets/" + encodeURIComponent(id), {method:"DELETE"});
   },
 
   getOffers(mode: DataMode, signal: AbortSignal, sku?: string, exclude?: string): Promise<{items: Deal[]; estimates: EstimateBand[]}> {

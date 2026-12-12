@@ -6,6 +6,7 @@ export type TabId =
   | "traders"
   | "timeline"
   | "watchlist"
+  | "assets"
   | "calculator"
   | "admin";
 export type PriceMetric = "net_premium" | "ask_price";
@@ -326,7 +327,15 @@ export interface FlipPairItem {
   is_demo: boolean;
 }
 
+export interface CalendarDay {
+  count:number;
+  offers:{sku:string; label:string; vendor:string; demo:boolean; median:number; low:number;
+    count:number; delta:number|null; gap:number|null}[];
+}
+
 export interface TimelinePostItem {
+  quote_history?: {at:string; before:number; after:number}[];
+  open?:boolean;
   post_id: string;
   title: string;
   category: string;
@@ -706,6 +715,9 @@ export interface NotifyCustomSubscription {
   direction: NotifySubDirection;
   max_net_premium_cny: number | null;
   historical_low?: boolean;
+  region?: string;
+  min_net_premium_cny?: number | null;
+  min_residual_cny?: number | null;
   min_discount_below_median_cny: number | null;
 }
 
@@ -858,6 +870,17 @@ export interface CalculatorMetaResponse {
   fx_updated_at: string | null;
   billing_cycles: BillingCycleOption[];
   sku_presets: CalculatorSkuPreset[];
+}
+
+export interface SavedPost {
+  post_id: string; title: string; link: string; sku_key: string; price_mode: string;
+  ask_price_cny: number | null; net_premium_cny: number | null; trade_status?: string;
+  expire_date?: string | null; is_demo: boolean | number;
+}
+
+export interface OwnedAsset {
+  id?: string; name: string; sku_key: string; cost: number; renew_price: number;
+  renew_currency: string; billing_cycle: BillingCycleKey; expire_date: string; remind: boolean;
 }
 
 export interface MarketOffer extends CalculatorPrefill {

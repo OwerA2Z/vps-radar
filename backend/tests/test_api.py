@@ -71,6 +71,14 @@ def test_real_demo_isolation_and_core_apis(tmp_path, monkeypatch):
 
         trend = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=demo&metric=net_premium").json()
         assert len(trend["ask_points"]) >= 4
+        sample = trend["records"][0]
+        ids = {"ids": [sample["post_id"]]}
+        assert not client.post("/api/skus/saved-posts?mode=real", json=ids).json()["items"]
+        assert client.post("/api/skus/saved-posts?mode=demo", json=ids).json()["items"][0]["title"] == sample["title"]
+        day = sample["local_day"]
+        calendar = client.get("/api/skus/calendar", params={"month":day[:7],"mode":"demo"}).json()["days"]
+        assert calendar[day]["count"] >= 1
+        assert client.get("/api/skus/calendar?month=2026-13").status_code == 422
         assert len(trend["ask_daily_median"]) >= 3
         # 仅返回最后一条明细时，统计仍覆盖整个区间。
         short = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=demo&limit=1").json()
@@ -1088,3 +1096,26 @@ def test_cross_process_revision_cache_invalidation_without_clearing_api_cache(tm
 
 
 
+
+
+def test_asset_admin_lifecycle_and_public_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("RADAR_DB_PATH", str(tmp_path / "assets.db"))
+    for key in ("ENABLE_SCHEDULER", "PUBLIC_MODE"):
+        monkeypatch.setenv(key, "0")
+    monkeypatch.setenv("ADMIN_TOKEN", "")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    data = dict(name="主机", sku_key="dmit:wee", cost=300, renew_price=39, renew_currency="USD",
+                billing_cycle="yearly", expire_date="2027-01-01", remind=True)
+    url = "/api/admin/assets"
+    with TestClient(app) as client:
+        assert client.put(url, json={**data, "expire_date":"2027-02-30"}).status_code == 422
+        pid = client.put(url, json=data).json()["id"]
+        updated = {**data, "id":pid, "expire_date":"2028-01-01"}
+        assert client.put(url, json=updated).status_code == 200
+        assert client.get(url).json()["items"] == [updated]
+        monkeypatch.setenv("PUBLIC_MODE","1")
+        assert client.get(url).status_code in (401,403)
+        assert client.delete(f"{url}/{pid}").status_code in (401,403)
+        monkeypatch.setenv("PUBLIC_MODE","0")
+        assert client.delete(f"{url}/{pid}").status_code == 200
+        assert client.get(url).json()["items"] == []

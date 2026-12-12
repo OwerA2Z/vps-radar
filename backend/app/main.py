@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Literal
 from urllib.parse import urlsplit
@@ -110,7 +110,7 @@ from app.admin_store import (
     try_acquire_op,
     update_admin_vendor,
 )
-from app.notifier import list_notify_logs, push_market_digest, test_notify_channel
+from app.notifier import renewal_channels_ready, list_notify_logs, push_market_digest, test_notify_channel
 from app.analyzer import (
     _escape_like,
     compute_trader_scores,
@@ -121,6 +121,7 @@ from app.analyzer import (
     get_user_profile,
     list_skus,
     market_offers,
+    market_calendar,
     list_traders,
     mark_alert_read,
     mark_all_alerts_read,
@@ -166,6 +167,7 @@ from app.db import (
     get_write_conn,
     init_db,
     mode_condition,
+    owned_assets,
     raw_posts,
     trade_records,
     sync_meta,
@@ -1186,7 +1188,10 @@ async def _rss_scheduler_loop(
         try:
             from app.digest import maybe_run_scheduled_digests
 
-            await run_in_threadpool(maybe_run_scheduled_digests)
+            from app.notifier import check_asset_renewals
+            await run_in_threadpool(check_asset_renewals)
+            if not lease_lost.is_set():
+                await run_in_threadpool(maybe_run_scheduled_digests)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1923,6 +1928,52 @@ _CALCULATOR_BILLING_CYCLES = [
     {"key": "biennial", "label": "两年付", "days": 730},
     {"key": "triennial", "label": "三年付", "days": 1095},
 ]
+
+
+class AssetBody(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
+    name: str = Field(min_length=1, max_length=80)
+    sku_key: str = Field(min_length=1, max_length=128)
+    cost: float = Field(ge=0, le=100000000, allow_inf_nan=False)
+    renew_price: float = Field(gt=0, le=100000000, allow_inf_nan=False)
+    renew_currency: Literal["CNY", "USD", "CAD", "EUR", "HKD", "JPY"]
+    billing_cycle: Literal["monthly", "quarterly", "semi_annual", "yearly", "biennial", "triennial"]
+    expire_date: date
+    remind: StrictBool = False
+
+
+@app.get("/api/admin/assets", dependencies=[Depends(_require_admin)])
+def api_assets(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    with get_conn() as conn:
+        rows = conn.execute(select(owned_assets).order_by(owned_assets.c.expire_date)).mappings()
+        items = [{**r, "remind": bool(r["remind"])} for r in rows]
+    runner = get_scheduler_runtime_status().get("effective_runner")
+    return {"items": items, "channels": renewal_channels_ready(),
+            "scheduler": runner in ("external_worker", "web_scheduler")}
+
+
+@app.put("/api/admin/assets", dependencies=[Depends(_require_admin)])
+def api_save_asset(body: AssetBody) -> dict[str, str]:
+    fields = body.model_dump(mode="json", exclude={"id"})
+    fields["remind"] = int(body.remind)
+    asset_id = body.id or secrets.token_hex(16)
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
+        if body.id:
+            result = conn.execute(owned_assets.update().where(owned_assets.c.id == asset_id).values(**fields))
+            if not result.rowcount:
+                raise HTTPException(404, "资产已不存在，请刷新")
+        else:
+            conn.execute(owned_assets.insert().values(id=asset_id, **fields))
+    return {"id": asset_id}
+
+
+@app.delete("/api/admin/assets/{asset_id}", dependencies=[Depends(_require_admin)])
+def api_remove_asset(asset_id: str) -> dict[str, bool]:
+    with get_write_conn(lock_id=ADVISORY_LOCK_ADMIN) as conn:
+        conn.execute(delete(owned_assets).where(owned_assets.c.id == asset_id))
+    return {"ok": True}
 
 
 @app.get("/api/calculator/meta")
@@ -2849,6 +2900,41 @@ def api_watch_activity(body: WatchActivityQuery, response: Response,
             for key, post_id, direction in rows:
                 result[key].append((post_id, direction))
     return {"items": result}
+
+
+@app.get("/api/skus/calendar")
+def api_market_calendar(month: str = Query(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$"),
+                        mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
+    cfg = get_effective_runtime_settings()
+    effective = "real" if is_public_mode() and mode == "all" else mode
+    key = (f"calendar:{effective}:{month}:{cfg['display_timezone']}:{datetime.now(cfg['display_tz']).date()}:"
+           f"{get_persisted_catalog_revision()}:{get_persisted_trade_records_revision()}")
+
+    def load():
+        with get_conn() as conn:
+            return {"days": market_calendar(conn, effective, month, cfg["display_tz"])}
+    return api_cache.get_or_set(key, load)
+
+
+class SavedPostQuery(BaseModel):
+    ids: list[str] = Field(max_length=200)
+
+
+@app.post("/api/skus/saved-posts")
+def api_saved_posts(body: SavedPostQuery, response: Response,
+                    mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
+    """只回查浏览器收藏的帖子，完结后仍可查看，不在服务器登记个人收藏。"""
+    response.headers["Cache-Control"] = "no-store"
+    effective = "real" if is_public_mode() and mode == "all" else mode
+    t = trade_records.c
+    with get_conn() as conn:
+        rows = conn.execute(select(t.post_id, t.sku_key, t.price_mode, t.ask_price_cny,
+                                   t.net_premium_cny, t.trade_status, t.expire_date, t.is_demo,
+                                   raw_posts.c.title, raw_posts.c.link)
+                            .select_from(trade_records.join(raw_posts, t.post_id == raw_posts.c.post_id))
+                            .where(mode_condition(effective, t.is_demo), t.post_id.in_(body.ids),
+                                   t.asset_type == "vps")).mappings()
+        return {"items": [dict(r) for r in rows]}
 
 
 @app.get("/api/skus/offers")
