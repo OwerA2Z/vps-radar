@@ -3,6 +3,8 @@ import {
   Activity,
   Ban,
   Calculator,
+  ChevronDown,
+  SlidersHorizontal,
   Database,
   Globe,
   Lock,
@@ -201,6 +203,9 @@ export default function App() {
     initialRouteRef.current = parseUrlState(window.location.search);
   }
 
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const tabStrip = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<DataMode>("all");
   const [preference, setPreference] = useState<ThemePreference>(readStoredTheme);
   // DOM 与图表使用同一份实际配色，固定主题不随系统变化。
@@ -786,6 +791,22 @@ export default function App() {
   const featuredNames = (overview?.featured_vendors ?? [])
     .map((v) => v.vendor || v.display_name)
     .filter(Boolean);
+  // 从商家、预警或浏览器历史跳转时也要收起菜单，避免新页面被遮挡。
+  useLayoutEffect(() => {
+    setNavOpen(false);
+    setToolsOpen(false);
+    if (window.matchMedia?.("(max-width: 640px)").matches) window.scrollTo(0, 0);
+  }, [activeTab]);
+
+  // 只移动标签栏自身，不能让页面随选中标签跳动。
+  useLayoutEffect(() => {
+    const strip = tabStrip.current;
+    const selected = strip?.querySelector<HTMLElement>(".active");
+    if (!navOpen && strip && selected && strip.scrollWidth > strip.clientWidth) {
+      strip.scrollLeft = selected.offsetLeft - (strip.clientWidth - selected.offsetWidth) / 2;
+    }
+  }, [activeTab, navOpen, servicesLoaded]);
+
   const brandSubtitle =
     featuredNames.length > 0
       ? `${featuredNames.join(" · ")} 重点行情与交易特征观测（仅采集官方公开 RSS）`
@@ -821,7 +842,18 @@ export default function App() {
             </div>
           </div>
 
-          <div className="topbar-controls">
+          <button
+            type="button"
+            className="btn mobile-tools"
+            aria-controls="page-tools"
+            aria-expanded={toolsOpen}
+            onClick={() => setToolsOpen(!toolsOpen)}
+          >
+            <SlidersHorizontal size={16} />
+            {syncPending ? "同步待确认" : syncing ? "同步中" : publicMode ? "工具" :
+              mode === "real" ? "仅真实" : mode === "demo" ? "仅演示" : "全部数据"}
+          </button>
+          <div id="page-tools" className={`topbar-controls${toolsOpen ? " is-open" : ""}`}>
             <div className="segmented theme-picker" role="group" aria-label="外观主题">
               {([
                 ["light", "浅色", Sun],
@@ -935,7 +967,12 @@ export default function App() {
       {/* 主视图 Tab 导航（按服务模块开关动态显示，管理后台始终可见） */}
       <nav className="tabbar-wrap" aria-label="主导航">
         <div className="rail-logo"><Radar size={30} /> VPS 行情雷达</div>
-        <div className="tabbar">
+        <div
+          ref={tabStrip}
+          id="page-tabs"
+          className={`tabbar${navOpen ? " is-open" : ""}`}
+          onClick={() => setNavOpen(false)}
+        >
           {isTabVisibleInNav("overview") && (
             <button
               className={`tab-btn ${activeTab === "overview" ? "active" : ""}`}
@@ -1007,6 +1044,16 @@ export default function App() {
             管理后台
           </button>
         </div>
+        <button
+          className="mobile-nav-toggle"
+          type="button"
+          aria-label={navOpen ? "收起导航" : "展开全部导航"}
+          aria-expanded={navOpen}
+          aria-controls="page-tabs"
+          onClick={() => setNavOpen(!navOpen)}
+        >
+          <ChevronDown size={18} />
+        </button>
       </nav>
 
       {/* 内容区 */}

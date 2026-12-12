@@ -1565,7 +1565,7 @@ export function TrendTab({
             <div>
               <div className="panel-title">
                 {activeTrend?.sku.sku_label ||
-                  (loadingTrend ? "正在加载机型行情..." : "请选择左侧 VPS 机型")}
+                  (loadingTrend ? "正在加载机型行情..." : "请选择 VPS 机型")}
                 {activeTrend?.sku.region && (
                   <span className="badge badge-neutral">{activeTrend.sku.region}</span>
                 )}

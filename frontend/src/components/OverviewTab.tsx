@@ -315,12 +315,12 @@ export function OverviewTab({
               <Server size={15} color="var(--accent-emerald)" />
             </div>
             <div className="kpi-value mono">{stats?.vps_trades ?? 0}</div>
-            <div className="kpi-sub">已自动剔除礼品卡/拼车等非 VPS 帖</div>
+            <div className="kpi-sub">已<span className="kpi-detail">自动</span>剔除<span className="kpi-detail">礼品卡/拼车等</span>非 VPS 帖</div>
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>高特征账号 / 低收高出记录</span>
+              <span>高特征账号<span className="kpi-detail"> / 低收高出记录</span></span>
               <ShieldAlert size={15} color="var(--accent-amber)" />
             </div>
             <div className="kpi-value mono">
@@ -329,7 +329,7 @@ export function OverviewTab({
                 / {stats?.flip_pairs ?? 0} 组
               </span>
             </div>
-            <div className="kpi-sub">同用户同 SKU 先收后出自动配对</div>
+            <div className="kpi-sub">同用户同 SKU 低收高出</div>
           </div>
 
           <div className="kpi-card">
