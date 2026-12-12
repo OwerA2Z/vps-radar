@@ -457,7 +457,7 @@ a:hover {
   .tab-badge { color: white; background: #bc324d; }
 }
 
-/* 主面板固定为深色，独立于外层主题，避免浅色模式下图标和次要文字失去对比。 */
+/* 主面板使用独立色阶，保证渐变背景上的文字和指标对比度。 */
 .market-board {
   --text-muted: #b2cdd0;
   --status-danger-text: #ffabb6;
@@ -503,6 +503,42 @@ a:hover {
 .kpi-label svg { order: -1; flex: none; }
 .kpi-value { margin: 6px 0; font-size: 32px; font-weight: 700; line-height: 1.25; }
 .kpi-sub { color: var(--text-muted); font-size: 12px; }
+.theme-picker button {
+  display: grid;
+  place-items: center;
+  min-width: 34px;
+  min-height: 30px;
+}
+.theme-picker button[aria-pressed="true"] {
+  background: var(--accent-cyan);
+  color: var(--bg-base);
+}
+
+/* 浅色面板使用深色文字与半透明白底，扫描纹理单独压暗。 */
+[data-theme="light"] .market-board {
+  --text-muted: #42635f;
+  --accent-cyan: #006c60;
+  --accent-emerald: #04754e;
+  --accent-amber: #a05100;
+  --accent-rose: #bd214d;
+  --status-danger-text: #ac173f;
+  background: linear-gradient(115deg, #daf6ed, #a2e7d6);
+  color: #073e38;
+  box-shadow: inset 0 0 0 1px #13847621;
+}
+[data-theme="light"] .market-board::before { filter: brightness(.52); opacity: .58; }
+[data-theme="light"] .board-heading span { color: #08685c; }
+[data-theme="light"] .kpi-grid { background: #ffffffcf; border-color: #ffffff; }
+[data-theme="light"] .kpi-label { color: #244c49; }
+@media (min-width: 1100px) {
+  [data-theme="light"] .tabbar-wrap { background: white; border-color: var(--border-subtle); }
+  [data-theme="light"] .rail-logo { color: #143d38; }
+  [data-theme="light"] .rail-logo svg { color: var(--accent-cyan); }
+  [data-theme="light"] .tab-btn { color: var(--text-secondary); }
+  [data-theme="light"] .tab-btn:hover { background: #edf7f4; }
+  [data-theme="light"] .tab-btn.active { background: #d2f5ea; color: #006352; }
+}
+
 .market-title { margin: 26px 0 12px; font-size: 18px; }
 .vendor-grid {
   overflow: hidden;
@@ -2875,9 +2911,7 @@ table.data-table tbody tr:hover {
     width: 100%;
     gap: 6px;
   }
-  .theme-toggle-label {
-    display: none;
-  }
+
   .main-content {
     padding: 12px;
   }

@@ -6,14 +6,17 @@
     <title>VPS 行情雷达 · VPS Radar</title>
     <script>
       (function () {
+        // 首帧与 React 使用相同的偏好规则，避免加载时闪烁。
+        var t;
         try {
-          var t = localStorage.getItem("ns_radar_theme_v1");
-          var theme = t === "light" || t === "dark" ? t : "dark";
-          document.documentElement.setAttribute("data-theme", theme);
-          document.documentElement.style.colorScheme = theme;
+          t = localStorage.getItem("ns_radar_theme_v1");
         } catch (e) {
-          document.documentElement.setAttribute("data-theme", "dark");
+          // 无法读取偏好时跟随系统。
         }
+        var theme = t === "light" || t === "dark" ? t :
+          (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.style.colorScheme = theme;
       })();
     </script>
   </head>

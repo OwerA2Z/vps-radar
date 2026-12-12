@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useLayoutEffect, useSyncExternalStore } from "react";
 import {
   Activity,
   Ban,
@@ -6,6 +6,7 @@ import {
   Database,
   Globe,
   Lock,
+  Monitor,
   Moon,
   Radar,
   RefreshCw,
@@ -21,7 +22,7 @@ import {
 import { ApiError, api, formatShortDate, generateOperationId, isAbortError } from "./api";
 import { OverviewTab } from "./components/OverviewTab";
 import { TabErrorBoundary } from "./components/TabErrorBoundary";
-import { applyTheme, readStoredTheme, type ThemeMode } from "./theme";
+import { applyTheme, readStoredTheme, resolveTheme, subscribeSystemTheme, type ThemePreference } from "./theme";
 import type {
   AdminOpState,
   CalculatorPrefill,
@@ -201,7 +202,9 @@ export default function App() {
   }
 
   const [mode, setMode] = useState<DataMode>("all");
-  const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
+  const [preference, setPreference] = useState<ThemePreference>(readStoredTheme);
+  // DOM 与图表使用同一份实际配色，固定主题不随系统变化。
+  const theme = useSyncExternalStore(subscribeSystemTheme, () => resolveTheme(preference), () => resolveTheme(preference));
   const [activeTab, setActiveTab] = useState<TabId>(initialRouteRef.current.tab);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -215,9 +218,9 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [prefsVersion, setPrefsVersion] = useState(0);
 
-  useEffect(() => {
-    applyTheme(theme);
-  }, [theme]);
+  useLayoutEffect(() => {
+    applyTheme(preference);
+  }, [preference, theme]);
 
   const [trendVendor, setTrendVendor] = useState<string>(initialRouteRef.current.vendor);
   const [trendSku, setTrendSku] = useState<string | null>(initialRouteRef.current.sku);
@@ -819,16 +822,24 @@ export default function App() {
           </div>
 
           <div className="topbar-controls">
-            <button
-              type="button"
-              className="btn btn-sm theme-toggle-btn"
-              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-              title={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
-              aria-label={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
-            >
-              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-              <span className="theme-toggle-label">{theme === "dark" ? "浅色" : "深色"}</span>
-            </button>
+            <div className="segmented theme-picker" role="group" aria-label="外观主题">
+              {([
+                ["light", "浅色", Sun],
+                ["dark", "深色", Moon],
+                ["system", "跟随系统", Monitor],
+              ] as const).map(([value, label, Icon]) => (
+                <button
+                  key={value}
+                  type="button"
+                  title={label}
+                  aria-label={label}
+                  aria-pressed={preference === value}
+                  onClick={() => setPreference(value)}
+                >
+                  <Icon size={16} />
+                </button>
+              ))}
+            </div>
 
             {!isBootReady ? (
               <span className="status-pill mono">

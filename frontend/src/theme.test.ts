@@ -79,8 +79,8 @@ describe("theme persistence and chart palettes", () => {
     }
   });
 
-  it("defaults to dark and persists light/dark theme mode", () => {
-    expect(readStoredTheme()).toBe("dark");
+  it("defaults to system and persists light/dark theme mode", () => {
+    expect(readStoredTheme()).toBe("system");
 
     applyTheme("light");
     expect(memStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
@@ -95,10 +95,23 @@ describe("theme persistence and chart palettes", () => {
     expect(readStoredTheme()).toBe("dark");
   });
 
+  it("系统配色变化时保留自动偏好，手动选择优先", () => {
+    let dark = true;
+    Object.defineProperty(window, "matchMedia", { value: () => ({ matches: dark }) });
+    applyTheme("system");
+    expect(attrs["data-theme"]).toBe("dark");
+    dark = false;
+    applyTheme(readStoredTheme());
+    expect(attrs["data-theme"]).toBe("light");
+    expect(readStoredTheme()).toBe("system");
+    applyTheme("dark");
+    expect(attrs["data-theme"]).toBe("dark");
+  });
+
   it("gracefully degrades when localStorage throws", () => {
     memStorage.throwOnGet = true;
     memStorage.throwOnSet = true;
-    expect(readStoredTheme()).toBe("dark");
+    expect(readStoredTheme()).toBe("system");
     expect(() => applyTheme("light")).not.toThrow();
     expect(attrs["data-theme"]).toBe("light");
   });
