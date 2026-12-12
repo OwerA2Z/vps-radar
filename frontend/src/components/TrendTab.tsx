@@ -1,4 +1,4 @@
-import { LoadingRows, EmptyState } from "./PageFeedback";
+import { BackToTop, LoadingRows, EmptyState } from "./PageFeedback";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calculator,
@@ -304,6 +304,7 @@ export function TrendTab({
 
   // 小屏用原生对话框管理焦点和 Escape；两种布局共享选择和对比状态。
   const picker = useRef<HTMLDialogElement>(null);
+  const detailPane = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(() => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 1024px)").matches));
   useEffect(() => {
     const media = window.matchMedia?.("(max-width: 1024px)");
@@ -1304,6 +1305,11 @@ export function TrendTab({
   const shareButton = <button className="btn btn-sm" onClick={shareTrend}>复制行情链接</button>;
   const vendorRows = useMemo(() => [...skus].sort((a, b) =>
     (b.week_posts ?? 0) - (a.week_posts ?? 0) || b.total_count - a.total_count), [skus]);
+  // 切换查看对象只重置右栏，保留机型列表的位置和刷新时的阅读进度。
+  useEffect(() => {
+    if (detailPane.current) detailPane.current.scrollTop = 0;
+  }, [selectedSku, compareMode, selectedVendor]);
+
   const selector = (
     <div className="panel">
         <div className="panel-title" style={{ marginBottom: 10 }}>
@@ -1493,7 +1499,7 @@ export function TrendTab({
       ) : selector}
 
       {/* 右侧趋势图 + 原始交易表（或同屏多 SKU 对比视图） */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div ref={detailPane} className="trend-detail" role="region" aria-label="行情与交易记录" tabIndex={compact ? undefined : 0}>
         {manualLink && <input aria-label="手动复制行情链接" className="share-copy" readOnly
           value={manualLink} onFocus={e => e.target.select()} onClick={e => e.currentTarget.select()} />}
         {!compareMode && isSkuListReady && selectedVendor !== "ALL" && vendorRows.length > 0 && (
@@ -1951,6 +1957,7 @@ export function TrendTab({
         )}
       </div>
 
+      {!compact && <BackToTop pane={detailPane} />}
       {isAdmin && showManualModal && (
         <ManualTradeRecordsModal
           mode={mode}

@@ -739,6 +739,38 @@ button.alert-title:hover { color: var(--accent-cyan); }
   align-items: start;
 }
 
+.trend-detail { display: flex; flex-direction: column; gap: 16px; }
+
+/* 桌面端由外壳分配剩余高度，顶部工具栏换行或出现提示时也不会挤出视口。 */
+@media (min-width: 1025px) and (min-height: 520px) {
+  .app-shell:has(.trend-layout) { height: 100dvh; min-height: 0; }
+  .main-content:has(.trend-layout) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding-block: 16px;
+  }
+  .trend-layout {
+    flex: 1;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .trend-layout > .panel {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .trend-layout > .panel > *, .trend-detail > *, .trend-layout .sku-item-row { flex-shrink: 0; }
+  .trend-layout > .panel > .sku-list { min-height: 120px; max-height: none; flex: 1 1 auto; }
+  .trend-detail { overflow-y: auto; overscroll-behavior-y: contain; padding-right: 4px; }
+  .trend-detail:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 3px; }
+  .trend-detail #daily-records { scroll-margin-top: 8px; }
+  .trend-layout .back-top { bottom: 58px; right: 40px; }
+  .main-content:has(.trend-layout) ~ .site-footer { margin-top: 0; }
+  .main-content:has(.trend-layout) ~ .site-footer .site-footer-inner { padding-block: 8px; }
+}
+
 .vendor-pills {
   display: flex;
   flex-wrap: wrap;
@@ -802,6 +834,8 @@ button.alert-title:hover { color: var(--accent-cyan); }
   font-size: 13px;
 }
 
+.sku-item-top > .mono { white-space: nowrap; }
+.sku-item-top > .sku-item-name { min-width: 0; overflow-wrap: anywhere; }
 .sku-item-bottom {
   display: flex;
   justify-content: space-between;
