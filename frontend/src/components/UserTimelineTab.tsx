@@ -223,6 +223,24 @@ export function UserTimelineTab({
     };
   }, [activeData, theme]);
 
+  // 仅统计本次时间线中的 VPS 买卖帖，发帖偏好不等同于实际成交。
+  const activity = useMemo(() => {
+    const posts = (activeData?.timeline ?? []).filter(p =>
+      p.asset_type === "vps" && (p.direction === "sell" || p.direction === "buy"));
+    const top = (field: "vendor" | "sku_label") => {
+      const counts = new Map<string, number>();
+      for (const item of posts) {
+        const label = item[field];
+        if (label && label !== "Unknown") counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+      return [...counts.entries()].sort((a,b) => b[1] - a[1]).slice(0, 3)
+        .map(([name, n]) => name + " × " + n).join("、") || "暂无";
+    };
+    const dates = posts.map(p => Date.parse(p.pub_date)).filter(Number.isFinite);
+    const sells = posts.filter(p => p.direction === "sell").length;
+    return { count: posts.length, sells, vendors: top("vendor"), plans: top("sku_label"),
+      span: dates.length ? Math.floor((Math.max(...dates) - Math.min(...dates)) / 86400000) : null };
+  }, [activeData]);
   const profile = activeData?.profile;
 
   return (
@@ -381,6 +399,19 @@ export function UserTimelineTab({
               </div>
             </div>
 
+            {activity.count > 0 && <section className="panel user-activity">
+              <div className="panel-title">交易偏好</div>
+              <p>时间线内 {activity.count} 条 VPS 买卖帖</p>
+              <div className="progress-track"><div className="progress-fill"
+                style={{width: activity.sells / activity.count * 100 + "%"}} /></div>
+              <div className="quote-head">
+                <span>挂单 {activity.sells} · {Math.round(activity.sells / activity.count * 100)}%</span>
+                <span>求购 {activity.count - activity.sells}</span>
+              </div>
+              <p>常见商家　{activity.vendors}</p>
+              <p>常见机型　{activity.plans}</p>
+              {activity.span != null && <p>首末发帖间隔　{activity.span ? activity.span + " 天" : "不足一天"}</p>}
+            </section>}
             <div className="panel">
               <div className="panel-title" style={{ marginBottom: 8 }}>
                 发帖分布

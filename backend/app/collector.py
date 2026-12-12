@@ -60,6 +60,8 @@ from app.db import (
     mode_condition,
     raw_posts,
     sync_meta,
+    app_settings,
+    sync_outcomes,
     trade_records,
 )
 from app.parser import (
@@ -359,6 +361,12 @@ def _update_sync_meta_if_newer(
     if _is_stale_against_watermarks(conn, url, fetch_started_at, include_sync_meta=True):
         return False
     conn.execute(update(sync_meta).where(sync_meta.c.id == 1).values(**values))
+    # 与水位更新同事务，过期轮次和回滚轮次不计入成功率，304 视为成功。
+    if values.get("status") in {"ok", "error"}:
+        history = sync_outcomes(conn)[-29:] + [values["status"] == "ok"]
+        payload = {"value_json": json.dumps(history), "updated_at": fetch_started_at}
+        stmt = dialect_insert(conn, app_settings).values(key="rss_recent_outcomes", **payload)
+        conn.execute(stmt.on_conflict_do_update(index_elements=["key"], set_=payload))
     return True
 
 

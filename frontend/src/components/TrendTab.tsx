@@ -258,6 +258,7 @@ interface TrendTabProps {
   initialVendor: string;
   initialSkuKey: string | null;
   initialDays?: TrendDays;
+  initialMetric?: PriceMetric;
   initialCompareSkus?: string[];
   refreshKey: number;
   prefsVersion?: number;
@@ -281,6 +282,7 @@ export function TrendTab({
   initialVendor,
   initialSkuKey,
   initialDays = 90,
+  initialMetric = "net_premium",
   initialCompareSkus = [],
   refreshKey,
   prefsVersion = 0,
@@ -319,7 +321,7 @@ export function TrendTab({
   const [skusError, setSkusError] = useState<string | null>(null);
   const [watchedSkus, setWatchedSkus] = useState<Set<string>>(() => localPrefs.getWatchedSkus());
   const [selectedSku, setSelectedSku] = useState<string | null>(initialSkuKey);
-  const [metric, setMetric] = useState<PriceMetric>("net_premium");
+  const [metric, setMetric] = useState<PriceMetric>(initialMetric);
   const [days, setDays] = useState<TrendDays>(initialDays);
   const [skuSearch, setSkuSearch] = useState("");
   const [skuSort, setSkuSort] = useState<SkuSortKey>("count");
@@ -769,6 +771,8 @@ export function TrendTab({
     );
   };
 
+  const [recordDay, setRecordDay] = useState("");
+  useEffect(() => setRecordDay(""), [trendLoadedKey, mode, days, metric, selectedSku]);
   const handleChartPointClick = useCallback((params: unknown) => {
     const p = params as {
       seriesType?: string;
@@ -778,6 +782,16 @@ export function TrendTab({
         };
       };
     };
+    // 日线查看当天明细，散点仍可直达原帖。
+    if (p?.seriesType === "line") {
+      const day = (p.data as {dateLabel?: string})?.dateLabel;
+      if (day) {
+        setRecordDay(day);
+        setHideClosedRecords(false);
+        document.getElementById("daily-records")?.scrollIntoView({ block: "start" });
+      }
+      return;
+    }
     if (p?.seriesType !== "scatter") return;
     const url = safeHttpUrl(p.data?.raw?.link);
     if (url) {
@@ -866,6 +880,7 @@ export function TrendTab({
                 ask_price_cny: number | null;
                 transfer_type: string;
               };
+              low?: number; high?: number;
               count?: number;
               dateLabel?: string;
             };
@@ -880,6 +895,7 @@ export function TrendTab({
             return [
               `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(p.seriesName)}</div>`,
               `日期：${escapeHtml(dateText)}<br/>`,
+              p.data.low != null ? `报价范围：${formatCny(p.data.low)} ～ ${formatCny(p.data.high ?? null)}<br/>` : "",
               `日中位数：<b style="color:${pal.accentCyan}">${formatCny(v)}</b>（${escapeHtml(p.data.count ?? 0)} 条）`,
             ].join("");
           }
@@ -907,6 +923,7 @@ export function TrendTab({
         },
       },
       legend: {
+        selectedMode: "multiple",
         type: "scroll",
         itemWidth: 14,
         itemHeight: 9,
@@ -916,7 +933,7 @@ export function TrendTab({
         itemGap: compact ? 6 : 10,
         textStyle: { color: pal.legendText, fontSize: compact ? 11 : 12 },
       },
-      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: 42 },
+      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: compact ? 54 : 42 },
       dataZoom: [
         {
           type: "inside",
@@ -927,7 +944,7 @@ export function TrendTab({
           type: "slider",
           xAxisIndex: 0,
           filterMode: "none",
-          height: 18,
+          height: compact ? 28 : 18,
           bottom: 8,
           borderColor: pal.zoomBorder,
           backgroundColor: pal.zoomBg,
@@ -991,10 +1008,23 @@ export function TrendTab({
           symbolSize: 6,
           lineStyle: { color: pal.askLine, width: 2.2 },
           itemStyle: { color: pal.askLine },
+          markLine: activeTrend.sku.ask_median == null ? undefined : {
+            silent: true, symbol: "none", lineStyle: { type: "dashed", color: pal.legendText },
+            // 窄屏将参考线说明移到图外，避免覆盖高低点和报价。
+            label: { show: !compact, position: "insideEndTop", formatter: "挂单中位 " + formatCny(activeTrend.sku.ask_median) },
+            data: [{ yAxis: activeTrend.sku.ask_median }],
+          },
+          markPoint: activeTrend.ask_daily_median.length < 2 ? undefined : {
+            symbol: "circle", symbolSize: 9, silent: true,
+            data: [
+              { type: "max", label: { position: "top", formatter: "高 {c}", color: pal.askLine } },
+              { type: "min", label: { position: "bottom", formatter: "低 {c}", color: pal.askLine } },
+            ],
+          },
           data: activeTrend.ask_daily_median
             .map((d) => ({
               value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [number, number],
-              dateLabel: d.date,
+              dateLabel: d.date, ...activeTrend.daily_ranges?.ask[d.date],
               count: d.count,
             }))
             .filter((item) => Number.isFinite(item.value[0])),
@@ -1010,7 +1040,7 @@ export function TrendTab({
           data: activeTrend.bid_daily_median
             .map((d) => ({
               value: [parseIsoToMs(d.midday_iso || `${d.date}T12:00:00+08:00`), d.median] as [number, number],
-              dateLabel: d.date,
+              dateLabel: d.date, ...activeTrend.daily_ranges?.bid[d.date],
               count: d.count,
             }))
             .filter((item) => Number.isFinite(item.value[0])),
@@ -1122,14 +1152,14 @@ export function TrendTab({
         top: 0,
         textStyle: { color: pal.legendText, fontSize: 11 },
       },
-      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: 42 },
+      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: compact ? 54 : 42 },
       dataZoom: [
         { type: "inside", xAxisIndex: 0, filterMode: "none" },
         {
           type: "slider",
           xAxisIndex: 0,
           filterMode: "none",
-          height: 18,
+          height: compact ? 28 : 18,
           bottom: 8,
           borderColor: pal.zoomBorder,
           backgroundColor: pal.zoomBg,
@@ -1157,17 +1187,29 @@ export function TrendTab({
       },
       series: seriesList,
     };
-  }, [activeCompare, metric, chartPalette]);
+  }, [activeCompare, metric, chartPalette, compact]);
 
-  const visibleRecords = useMemo(() => {
-    const recs = activeTrend?.records ?? [];
-    if (!hideClosedRecords) return recs;
-    return recs.filter((r) => r.trade_status !== "closed");
-  }, [activeTrend, hideClosedRecords]);
+  // 仅在散点明细被截断时回查单日，不让旧响应覆盖新日期。
+  const [dayData, setDayData] = useState<SkuTrendResponse | null>(null);
+  const [dayError, setDayError] = useState(false);
+  useEffect(() => {
+    setDayData(null);
+    setDayError(false);
+    if (!recordDay || !activeTrend?.truncated) return;
+    const c = new AbortController();
+    api.getSkuTrend(activeTrend.sku.sku_key, mode, metric, days, c.signal, recordDay)
+      .then(data => { if (!c.signal.aborted) setDayData(data); })
+      .catch(() => { if (!c.signal.aborted) setDayError(true); });
+    return () => c.abort();
+  }, [recordDay, activeTrend, mode, metric, days]);
 
-  const closedRecordsCount = useMemo(() => {
-    return (activeTrend?.records ?? []).filter((r) => r.trade_status === "closed").length;
-  }, [activeTrend]);
+  const records = useMemo(() => {
+    if (!recordDay) return activeTrend?.records ?? [];
+    return ((activeTrend?.truncated ? dayData : activeTrend)?.records ?? [])
+      .filter(r => r.local_day === recordDay);
+  }, [activeTrend, dayData, recordDay]);
+  const visibleRecords = hideClosedRecords ? records.filter(r => r.trade_status !== "closed") : records;
+  const closedRecordsCount = records.filter(r => r.trade_status === "closed").length;
 
   const primaryVendors = vendors.filter((v) => v.priority === 1);
   const otherVendors = vendors.filter((v) => v.priority !== 1);
@@ -1240,6 +1282,28 @@ export function TrendTab({
   const percent = firstMedian != null && firstMedian > 0 && change != null
     ? ((change / firstMedian) * 100).toFixed(1) + "%" : null;
 
+  const market = activeTrend?.market;
+  const quote = (value: number | null) => formatCny(value, metric === "net_premium");
+  const [manualLink, setManualLink] = useState("");
+  useEffect(() => setManualLink(""), [mode, selectedVendor, selectedSku, compareMode, compareSkus, metric, days]);
+  async function shareTrend() {
+    // 从白名单重建链接，不转发地址栏里的外部参数、哈希或身份信息。
+    const link = new URL(window.location.pathname, window.location.origin);
+    link.searchParams.set("tab", "trends");
+    link.searchParams.set("vendor", selectedVendor);
+    if (selectedSku) link.searchParams.set("sku", selectedSku);
+    if (compareMode) link.searchParams.set("compare", compareSkus.join(","));
+    link.searchParams.set("days", String(days));
+    link.searchParams.set("market_metric", metric);
+    link.searchParams.set("market_source", mode);
+    try {
+      await navigator.clipboard.writeText(link.href);
+      onNotify("行情链接已复制");
+    } catch { setManualLink(link.href); }
+  }
+  const shareButton = <button className="btn btn-sm" onClick={shareTrend}>复制行情链接</button>;
+  const vendorRows = useMemo(() => [...skus].sort((a, b) =>
+    (b.week_posts ?? 0) - (a.week_posts ?? 0) || b.total_count - a.total_count), [skus]);
   const selector = (
     <div className="panel">
         <div className="panel-title" style={{ marginBottom: 10 }}>
@@ -1430,6 +1494,27 @@ export function TrendTab({
 
       {/* 右侧趋势图 + 原始交易表（或同屏多 SKU 对比视图） */}
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        {manualLink && <input aria-label="手动复制行情链接" className="share-copy" readOnly
+          value={manualLink} onFocus={e => e.target.select()} onClick={e => e.currentTarget.select()} />}
+        {!compareMode && isSkuListReady && selectedVendor !== "ALL" && vendorRows.length > 0 && (
+          <details className="panel vendor-overview" key={selectedVendor}>
+            <summary>
+              <strong>{selectedVendor} 商家行情</strong> · {vendorRows.length} 款 · 近 7 天 {vendorRows.reduce((n,s) => n + (s.week_posts ?? 0), 0)} 帖
+            </summary>
+            <div className="vendor-line"><span>机型 / 地区</span><span>周热度</span><span>在售净溢价</span></div>
+            {vendorRows.map(s => <button key={s.sku_key} className="vendor-line"
+              aria-pressed={s.sku_key === selectedSku} onClick={e => {
+                handleSelectSku(s.sku_key);
+                const panel = e.currentTarget.closest("details");
+                if (panel) panel.open = false;
+              }}>
+              <span>{s.sku_label}<small>{s.region}</small></span>
+              <span>{s.week_posts ?? 0} 帖</span>
+              <span>{formatCny(s.active_low, true)}</span>
+            </button>)}
+            <small>在售净溢价取近 30 天未完结挂单最低值</small>
+          </details>
+        )}
         {compareMode ? (
           <>
             <div className="panel">
@@ -1437,7 +1522,7 @@ export function TrendTab({
                 <div>
                   <div className="panel-title">
                     <GitCompare size={16} color="var(--accent-cyan)" />
-                    机型走势对比
+                    机型走势对比 {shareButton}
                     <span className="badge badge-info mono">{compareSkus.length} 款机型</span>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
@@ -1508,6 +1593,8 @@ export function TrendTab({
                       <tr>
                         <th>机型</th>
                         <th>商家 / 地区</th>
+                        <th>原帖配置</th>
+                        <th>挂单日中位区间</th>
                         <th>期间记录数</th>
                         <th>挂单中位数</th>
                         <th>求购中位数</th>
@@ -1542,6 +1629,16 @@ export function TrendTab({
                           <td style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                             {s.vendor}
                             {s.region ? ` · ${s.region}` : ""}
+                          </td>
+                          <td data-label="原帖配置">
+                            {s.spec && safeHttpUrl(s.spec.link)
+                              ? <a href={safeHttpUrl(s.spec.link)!} target="_blank" rel="noopener noreferrer">{s.spec.text}</a>
+                              : s.spec?.text || "未标注"}
+                          </td>
+                          <td data-label="挂单日中位区间" className="mono">
+                            {s.ask_daily_median.length >= 2
+                              ? quote(Math.min(...s.ask_daily_median.map(d => d.median))) + " ～ " + quote(Math.max(...s.ask_daily_median.map(d => d.median)))
+                              : "不足两天"}
                           </td>
                           <td data-label="期间记录数" className="mono">
                             {s.total_count}（出 {s.ask_count} / 收 {s.bid_count}）
@@ -1616,6 +1713,7 @@ export function TrendTab({
               <div className="panel-title">
                 {activeTrend?.sku.sku_label ||
                   (loadingTrend ? "正在加载机型行情..." : "请选择 VPS 机型")}
+                {activeTrend && shareButton}
                 {activeTrend?.sku.region && (
                   <span className="badge badge-neutral">{activeTrend.sku.region}</span>
                 )}
@@ -1643,7 +1741,7 @@ export function TrendTab({
                 )}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                红色为挂单，绿色为求购。点选报价查看原帖。
+                红色为挂单，绿色为求购。点图例切换显示，点日线看当天记录，点报价看原帖。
               </div>
             </div>
 
@@ -1728,20 +1826,28 @@ export function TrendTab({
             </div>
           )}
 
-          {activeTrend?.truncated && (
-            <div className="admin-inline-info" style={{ marginBottom: 12 }}>
-              日线已覆盖当前时段全部{" "}
-              <strong className="mono">
-                {activeTrend.total_records_in_window ?? activeTrend.sku.total_count}
-              </strong>{" "}
-              条记录，散点与下方明细展示最新{" "}
-              <strong className="mono">
-                {activeTrend.returned_records ?? activeTrend.records.length}
-              </strong>{" "}
-              条。
-            </div>
+          {market && (
+            <section className="quote-panel">
+              <div className="quote-head">
+                <strong>近 30 天 · {metric === "net_premium" ? "净溢价" : "一口价"}</strong>
+                <span>{market.count} 条挂单 · {market.count < 5 ? "样本不足" : market.count < 20 ? "样本有限" : "样本较多"}</span>
+              </div>
+              <div className="quote-grid">
+                <span>最低在售 · {market.asks} 条<b>{quote(market.ask)}</b></span>
+                <span>最高求购 · {market.bids} 条<b>{quote(market.bid)}</b></span>
+                <span>买卖价差<b>{market.ask != null && market.bid != null ? formatCny(market.ask - market.bid) : "—"}</b></span>
+              </div>
+              {market.count > 0 && <div>
+                挂单中位 {quote(market.median)} · 区间 {quote(market.low)} ～ {quote(market.high)}
+                {market.rank != null && market.count >= 5 && market.ask != null && market.median != null && (
+                  <div className="quote-rank">
+                    最低在售{market.ask === market.median ? "等于" : market.ask < market.median ? "低于" : "高于"}中位数 · 第 {market.rank} 百分位
+                    <meter min="0" max="100" value={market.rank} aria-label="最低在售价格分位" />
+                  </div>
+                )}
+              </div>}
+            </section>
           )}
-
           {loadingTrend ? (
             <LoadingRows label="加载行情趋势中" />
           ) : trendError ? (
@@ -1751,19 +1857,25 @@ export function TrendTab({
               暂无报价，试试切换价格类型。
             </div>
           ) : (
-            <EChartBox option={chartOption} height={360} onPointClick={handleChartPointClick} />
+            <>
+              {compact && activeTrend?.sku.ask_median != null && (
+                <div className="price-change">虚线 · 区间挂单中位数 {quote(activeTrend.sku.ask_median)}</div>
+              )}
+              <EChartBox option={chartOption} height={360} onPointClick={handleChartPointClick} />
+            </>
           )}
         </div>
 
-        {/* 交易记录表 */}
-        <div className="panel">
+        {/* 日线按站点日期筛选，避免浏览器时区导致跨日。 */}
+        <div className="panel" id="daily-records">
+          {recordDay && <button className="btn btn-sm" onClick={() => setRecordDay("")}>{recordDay} · 查看全部日期 ×</button>}
           <div className="panel-header">
             <div className="panel-title">
               交易记录
               <span className="badge badge-neutral mono">
                 {visibleRecords.length}
                 {hideClosedRecords && closedRecordsCount > 0
-                  ? ` / ${activeTrend?.records.length ?? 0}`
+                  ? ` / ${records.length}`
                   : ""}{" "}
                 条
               </span>
@@ -1794,7 +1906,8 @@ export function TrendTab({
             </div>
           </div>
 
-          {activeTrend?.truncated && (
+          {recordDay && dayData?.truncated && <p>当天仅展示最新 2000 条记录</p>}
+          {!recordDay && activeTrend?.truncated && (
             <div className="admin-inline-info" style={{ marginBottom: 12 }}>
               日线已覆盖当前时段全部{" "}
               <strong className="mono">
@@ -1808,7 +1921,7 @@ export function TrendTab({
             </div>
           )}
 
-          {loadingTrend ? (
+          {dayError ? <p>当天记录加载失败，请重新选择日期</p> : loadingTrend || (recordDay && activeTrend?.truncated && !dayData) ? (
             <LoadingRows label="加载交易记录中" />
           ) : !activeTrend || visibleRecords.length === 0 ? (
             <div className="empty-state">

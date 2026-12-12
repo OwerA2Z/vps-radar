@@ -54,6 +54,22 @@ describe("api auth requests, credentials and CSRF headers", () => {
     });
   });
 
+  it("周榜单机与对比使用相同自然周窗口，日线回查固定日期", async () => {
+    await api.getSkuTrend("a", "demo", "net_premium", 7, undefined, "2026-12-08");
+    await api.getSkusCompare(["a", "b"], "demo", "net_premium", 7);
+    await api.getSkuTrend("a", "demo", "net_premium", 90);
+    const urls = fetchMock.mock.calls.map(([url]) => new URL(url, "https://example.org").searchParams);
+    expect(urls.map(q => q.get("calendar_week"))).toEqual(["true", "true", null]);
+    expect(urls[0].get("record_day")).toBe("2026-12-08");
+  });
+
+  it("关注名单放在请求体中，翻页保留数据模式", async () => {
+    await api.matchingAlerts("real", ["a"], ["张三"], 10, new AbortController().signal);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/alerts/matching?mode=real&offset=10");
+    expect(JSON.parse(init.body)).toEqual({ skus: ["a"], users: ["张三"] });
+  });
+
   afterEach(() => {
     clearAdminToken();
     if (origWindow === undefined) {

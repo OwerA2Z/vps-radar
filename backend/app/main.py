@@ -2289,7 +2289,8 @@ def api_admin_ai_usage(days: int = Query(7, ge=1, le=90)) -> dict[str, Any]:
 def api_admin_parser_quality(
     days: int = Query(30, ge=0, le=3650),
     is_demo: int = Query(0, ge=0, le=1),
-    issue: Literal["all", "unknown", "general", "low_confidence", "missing_price"] = Query("all"),
+    issue: Literal["all", "unknown", "general", "low_confidence", "missing_price", "duplicate", "price_alert"] = Query("all"),
+    offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
 ) -> dict[str, Any]:
     with get_conn() as conn:
@@ -2297,6 +2298,7 @@ def api_admin_parser_quality(
             days=days,
             is_demo=is_demo,
             issue=issue,
+            offset=offset,
             limit=limit,
             conn=conn,
         )
@@ -2830,7 +2832,7 @@ def api_skus(
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
     cache_key = (
-        f"skus:{effective_mode}:{vendor_clean or 'ALL'}:{public}:sw={int(use_server_wl)}:"
+        f"skus:{datetime.now(rt_cfg['display_tz']).date()}:{effective_mode}:{vendor_clean or 'ALL'}:{public}:sw={int(use_server_wl)}:"
         f"cr={cat_rev}:tr={tr_rev}:wr={wl_rev}:mw={mw_days}:tz={tz_name}"
     )
 
@@ -2872,6 +2874,7 @@ def api_skus_compare(
     mode: str = Query("all", pattern="^(all|real|demo)$"),
     metric: str = Query("net_premium", pattern="^(net_premium|ask_price)$"),
     days: int = Query(90, ge=0, le=3650),
+    calendar_week: bool = False,
 ) -> dict[str, Any]:
     sku_list: list[str] = []
     seen: set[str] = set()
@@ -2910,6 +2913,7 @@ def api_skus_compare(
             return get_skus_compare(
                 conn,
                 sku_keys=skus_sorted,
+                calendar_week=calendar_week,
                 mode=effective_mode,
                 metric=metric,
                 days=days,
@@ -2919,7 +2923,7 @@ def api_skus_compare(
 
     if days in (0, 7, 30, 90):
         cache_key = (
-            f"compare:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:"
+            f"compare:{calendar_week}:{datetime.now(rt_cfg['display_tz']).date()}:{','.join(skus_sorted)}:{effective_mode}:{metric}:{days}:{public}:"
             f"sw={int(use_server_wl)}:{tz_name}:mw={mw_days}:wr={wl_rev}:tr={tr_rev}"
         )
         cached = api_cache.get_or_set(
@@ -2952,6 +2956,8 @@ def api_sku_trend(
     metric: str = Query("net_premium", pattern="^(net_premium|ask_price)$"),
     days: int = Query(90, ge=0, le=3650),
     limit: int = Query(500, ge=1, le=2000),
+    calendar_week: bool = False,
+    record_day: str | None = Query(None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"),
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
@@ -2970,7 +2976,7 @@ def api_sku_trend(
     wl_rev = get_persisted_watchlist_revision() if use_server_wl else 0
     tr_rev = get_persisted_trade_records_revision()
     cache_key = (
-        f"trend:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:"
+        f"trend:{record_day}:{calendar_week}:{datetime.now(rt_cfg['display_tz']).date()}:{sku_key}:{effective_mode}:{metric}:{days}:{limit}:{public}:"
         f"sw={int(use_server_wl)}:adm={1 if is_admin else 0}:{tz_name}:mw={mw_days}:wr={wl_rev}:tr={tr_rev}"
     )
 
@@ -2979,6 +2985,8 @@ def api_sku_trend(
             return get_sku_trend(
                 conn,
                 sku_key=sku_key,
+                record_day=record_day,
+                calendar_week=calendar_week,
                 mode=effective_mode,
                 metric=metric,
                 days=days,
@@ -3200,6 +3208,27 @@ def api_user_profile(
             or int(data.get("profile", {}).get("vps_trade_posts", 0)) > 0
         ),
     )
+
+
+class AlertTargets(BaseModel):
+    skus: list[str] = Field(max_length=5000)
+    users: list[str] = Field(max_length=5000)
+
+
+@app.post("/api/alerts/matching")
+def matching_alerts(request: Request, response: Response, body: AlertTargets,
+                    mode: str = Query("all", pattern="^(all|real|demo)$"),
+                    offset: int = Query(0, ge=0)) -> dict[str, Any]:
+    # 本地关注也可查询，目标不进入 URL、共享缓存或服务端关注表。
+    response.headers["Cache-Control"] = "no-store"
+    effective = "real" if is_public_mode() and mode == "all" else mode
+    server, _ = resolve_alerts_read_view(
+        is_admin=_is_request_admin_silent(request),
+        snapshot=getattr(request.state, "service_access_snapshot", None),
+    )
+    with get_conn() as conn:
+        return query_alerts(conn, mode=effective, public_mode=not server, offset=offset,
+                            limit=10, targets=(body.skus, body.users))
 
 
 @app.get("/api/alerts")

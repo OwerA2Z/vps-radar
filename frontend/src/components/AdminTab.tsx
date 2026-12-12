@@ -1930,6 +1930,10 @@ export function AdminTab({
     limit?: number;
   }) => {
     if (reparseBusy || reparsePending) return;
+    const domain = opts.isDemo ? "演示数据" : "真实数据";
+    const scope = opts.days ? "近 " + opts.days + " 天" : "全部时间";
+    const method = opts.allowLlm ? "AI 辅助解析，可能产生调用费用" : "规则解析";
+    if (!window.confirm(`确认重新解析${domain}？\n${scope} · ${opts.vendor || "全部商家"} · ${opts.limit ? "最多 " + opts.limit + " 条" : "不限条数"}\n${method}，将更新匹配记录及关联行情。`)) return;
     const reqEpoch = authCoordRef.current!.authEpoch;
     const opId = generateOperationId("reparse");
     setReparseBusy(true);
@@ -2102,6 +2106,7 @@ export function AdminTab({
   };
 
   const handleClearDemo = async () => {
+    if (!window.confirm("清空全部演示帖子及其行情记录？此操作无法撤销，真实数据不受影响。")) return;
     const reqEpoch = authCoordRef.current!.authEpoch;
     setDemoBusy(true);
     try {
@@ -2740,7 +2745,7 @@ export function AdminTab({
             onClick={() => setAdminSection("parser")}
           >
             <Beaker size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            解析调试
+            数据健康
           </button>
           <button
             type="button"
@@ -4596,6 +4601,8 @@ export function AdminTab({
         style={{ display: adminSection === "parser" ? undefined : "none" }}
       >
         <AdminParserSection
+          active={adminSection === "parser"}
+          onDataChanged={onDataChanged}
           vendors={vendors}
           reparseBusy={reparseBusy}
           reparsePending={reparsePending}

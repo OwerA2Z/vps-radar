@@ -11,10 +11,12 @@ import {
   Sparkles,
   Tag,
 } from "lucide-react";
-import { api, formatCny, formatShortDate, isAbortError, priceModeLabel } from "../api";
+import { TradeRecordEditModal } from "./TradeRecordEditModal";
+import { api, formatDateTime, formatCny, formatShortDate, isAbortError, priceModeLabel } from "../api";
 import type {
   AdminVendorConfig,
   ParserIssueScope,
+  ReviewIssue,
   ParserQualityResponse,
   ParserQualitySample,
   ParserTestResponse,
@@ -23,6 +25,8 @@ import type {
 import { safeHttpUrl } from "../utils/sanitize";
 
 interface AdminParserSectionProps {
+  active: boolean;
+  onDataChanged: () => void;
   vendors: AdminVendorConfig[];
   reparseBusy: boolean;
   reparsePending: boolean;
@@ -50,10 +54,12 @@ const QUALITY_DAYS_OPTIONS: { value: number; label: string }[] = [
   { value: 0, label: "全部" },
 ];
 
-const ISSUE_OPTIONS: { value: ParserIssueScope; label: string }[] = [
+const ISSUE_OPTIONS: { value: ReviewIssue; label: string }[] = [
   { value: "all", label: "全部异常" },
-  { value: "unknown", label: "未识别 SKU" },
-  { value: "general", label: "通用兜底" },
+  { value: "price_alert", label: "价格预警" },
+  { value: "duplicate", label: "疑似重复" },
+  { value: "unknown", label: "未识别机型" },
+  { value: "general", label: "仅识别商家" },
   { value: "low_confidence", label: "低置信度" },
   { value: "missing_price", label: "缺价" },
 ];
@@ -64,6 +70,8 @@ function formatPct(rate: number | null | undefined): string {
 }
 
 export function AdminParserSection({
+  active,
+  onDataChanged,
   vendors,
   reparseBusy,
   reparsePending,
@@ -78,7 +86,19 @@ export function AdminParserSection({
 }: AdminParserSectionProps) {
   const [days, setDays] = useState<number>(30);
   const [isDemo, setIsDemo] = useState<number>(0);
-  const [issue, setIssue] = useState<ParserIssueScope>("all");
+  const [issue, setIssue] = useState<ReviewIssue>("all");
+  const [offset, setOffset] = useState(0);
+  const [editing, setEditing] = useState<ParserQualitySample | null>(null);
+  const review = useRef<HTMLElement>(null);
+  const pageSize = 15;
+  const manualOnly = issue === "duplicate" || issue === "price_alert";
+  // 人工核对类型只控制列表，不允许传给批量重解析。
+  const scope: ParserIssueScope = issue === "all" || issue === "duplicate" || issue === "price_alert" ? "unknown" : issue;
+  function selectIssue(next: ReviewIssue) {
+    setIssue(next);
+    setOffset(0);
+    review.current?.scrollIntoView({block: "start"});
+  }
   const [report, setReport] = useState<ParserQualityResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -103,16 +123,20 @@ export function AdminParserSection({
     async (signal?: AbortSignal) => {
       setLoading(true);
       setLoadError(null);
+      // 翻页时保留上方指标高度，不让手机端筛选栏随加载跳动。
+      setReport(old => old && old.days === days && old.is_demo === isDemo ? old : null);
       try {
         const res = await api.getAdminParserQuality(
-          { days, isDemo, issue, limit: 30 },
+          { days, isDemo, issue, limit: pageSize, offset },
           signal
         );
         if (!signal?.aborted) {
-          setReport(res);
+          if (offset && offset >= res.sample_total) setOffset(Math.max(0, offset - pageSize));
+          else setReport(res);
         }
       } catch (err) {
-        if (isAbortError(err)) return;
+        if (signal?.aborted || isAbortError(err)) return;
+        setReport(null);
         const msg = err instanceof Error ? err.message : "加载解析质量看板失败";
         setLoadError(msg);
         onAuthError(err, "加载解析质量看板失败");
@@ -122,7 +146,7 @@ export function AdminParserSection({
         }
       }
     },
-    [days, isDemo, issue, onAuthError]
+    [days, isDemo, issue, offset, onAuthError]
   );
 
   const requestQualityReload = useCallback(() => {
@@ -130,12 +154,13 @@ export function AdminParserSection({
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     void loadQuality(controller.signal);
     return () => {
       controller.abort();
     };
-  }, [loadQuality, reloadSeq, reparseFinishSeq]);
+  }, [active, loadQuality, reloadSeq, reparseFinishSeq]);
 
   const handleBringSampleToSandbox = (sample: ParserQualitySample) => {
     sbSeqRef.current += 1;
@@ -193,6 +218,13 @@ export function AdminParserSection({
     // 同步终态与超时后轮询终态均由 reparseFinishSeq 统一触发可取消刷新，无需在此重复发起裸请求
   };
 
+  function finishEdit(message: string) {
+    setEditing(null);
+    requestQualityReload();
+    onDataChanged();
+    onNotify(message);
+  }
+  const health = report?.health;
   const q = report?.quality;
   const f = report?.funnel;
   const src = report?.by_source;
@@ -204,10 +236,10 @@ export function AdminParserSection({
         <div className="panel-header">
           <div className="panel-title">
             <Beaker size={16} color="var(--accent-cyan)" />
-            解析质量看板
+            数据健康
             {report && (
               <span className="badge badge-neutral mono">
-                目标 VPS/待定帖 {report.target_posts} 条
+                待分析帖子 {report.target_posts} 条
               </span>
             )}
           </div>
@@ -218,7 +250,7 @@ export function AdminParserSection({
                   key={opt.value}
                   type="button"
                   className={days === opt.value ? "active" : ""}
-                  onClick={() => setDays(opt.value)}
+                  onClick={() => { setOffset(0); setDays(opt.value); }}
                 >
                   {opt.label}
                 </button>
@@ -228,14 +260,14 @@ export function AdminParserSection({
               <button
                 type="button"
                 className={isDemo === 0 ? "active" : ""}
-                onClick={() => setIsDemo(0)}
+                onClick={() => { setOffset(0); setIsDemo(0); }}
               >
                 真实数据
               </button>
               <button
                 type="button"
                 className={isDemo === 1 ? "active" : ""}
-                onClick={() => setIsDemo(1)}
+                onClick={() => { setOffset(0); setIsDemo(1); }}
               >
                 演示数据
               </button>
@@ -254,10 +286,34 @@ export function AdminParserSection({
 
         {loadError && (
           <div className="admin-inline-error" style={{ marginBottom: 12 }}>
-            {loadError}
+            {loadError} <button className="btn btn-sm" onClick={requestQualityReload}>重试</button>
           </div>
         )}
 
+        {loading && !report && <p role="status">正在统计…</p>}
+        {report && health && <>
+        <div className="health-summary">
+          <div>
+            <span>{isDemo ? "演示数据" : "采集成功率"}</span>
+            <strong>{isDemo ? "离线样本" : health.attempts ? formatPct(health.successes / health.attempts) : "暂无记录"}</strong>
+            <small>{isDemo ? "不计入真实采集" : health.attempts ? "最近 " + health.attempts + " 次 · 成功 " + health.successes + " 次" : "最多统计最近 30 次"}</small>
+          </div>
+          <div>
+            <span>{isDemo ? "最新发帖" : "最近采集"}</span>
+            <strong>{(isDemo ? health.latest_post : health.last_sync) ? formatShortDate((isDemo ? health.latest_post : health.last_sync)!) : "—"}</strong>
+            <small>{isDemo ? "按发帖时间统计" : health.latest_post ? "最新帖子 " + formatDateTime(health.latest_post) : "暂无帖子"}</small>
+          </div>
+          <button onClick={() => selectIssue("price_alert")}>
+            <span>价格预警 ↘</span><strong>{health.price_alerts}</strong><small>高溢价或低价挂单</small>
+          </button>
+          <button onClick={() => selectIssue("duplicate")}>
+            <span>疑似重复 ↘</span><strong>{health.duplicates}</strong><small>同一作者、相同标题</small>
+          </button>
+        </div>
+        <div className="quality-complete">
+          <strong>报价解析完整率　{report.target_posts ? formatPct(health.complete / report.target_posts) : "—"}</strong>
+          <span>{health.complete} / {report.target_posts} 条已识别机型、方向和价格</span>
+        </div>
         {/* KPI 指标网格 */}
         <div className="parser-kpi-grid">
           <div className="parser-kpi-card">
@@ -271,9 +327,9 @@ export function AdminParserSection({
           </div>
 
           <div className="parser-kpi-card">
-            <div className="parser-kpi-label">精确 SKU 命中率</div>
+            <div className="parser-kpi-label">机型识别率</div>
             <div className="parser-kpi-value mono" style={{ color: "var(--accent-emerald)" }}>
-              {formatPct(q?.concrete_sku_rate)}
+              {report.target_posts ? formatPct(q?.concrete_sku_rate) : "—"}
             </div>
             <div className="parser-kpi-foot">
               命中 {q?.concrete_sku_count ?? 0} 条具体注册机型
@@ -281,7 +337,7 @@ export function AdminParserSection({
           </div>
 
           <div className="parser-kpi-card">
-            <div className="parser-kpi-label">通用兜底 / 未识别</div>
+            <div className="parser-kpi-label">仅识别商家 / 未识别</div>
             <div className="parser-kpi-value mono" style={{ color: "var(--accent-amber)" }}>
               {formatPct(q?.general_rate)}{" "}
               <span className="parser-kpi-sub">/ {formatPct(q?.unknown_sku_rate)}</span>
@@ -307,16 +363,16 @@ export function AdminParserSection({
         <div className="parser-source-bar">
           <div className="parser-source-metrics mono">
             <span className="badge badge-info">
-              规则 Rules：{src?.rules.count ?? 0} 条 ({formatPct(src?.rules.rate)}) · 均分{" "}
+              规则解析：{src?.rules.count ?? 0} 条 ({formatPct(src?.rules.rate)}) · 均分{" "}
               {(src?.rules.avg_confidence ?? 0).toFixed(2)}
             </span>
             <span className="badge badge-low">
-              AI 提纯 LLM：{src?.llm.count ?? 0} 条 ({formatPct(src?.llm.rate)}) · 均分{" "}
+              AI 辅助：{src?.llm.count ?? 0} 条 ({formatPct(src?.llm.rate)}) · 均分{" "}
               {(src?.llm.avg_confidence ?? 0).toFixed(2)}
             </span>
           </div>
 
-          <div className="parser-quick-reparse">
+          {!manualOnly && <div className="parser-quick-reparse">
             <select
               className="select-input parser-quick-vendor-select"
               value={quickVendor}
@@ -335,25 +391,26 @@ export function AdminParserSection({
               className="btn btn-sm"
               disabled={reparseBusy || reparsePending}
               onClick={() =>
-                void handleQuickReparse(issue === "all" ? "unknown" : issue, false, 0)
+                void handleQuickReparse(scope, false, 0)
               }
             >
               <RotateCcw size={12} className={reparseBusy ? "spin" : ""} />
-              定向重解析（{issue === "all" ? "未识别 SKU" : ISSUE_OPTIONS.find((x) => x.value === issue)?.label}·规则）
+              定向重解析（{issue === "all" ? "未识别机型" : ISSUE_OPTIONS.find((x) => x.value === issue)?.label}·规则）
             </button>
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={reparseBusy || reparsePending}
               onClick={() =>
-                void handleQuickReparse(issue === "all" ? "unknown" : issue, true, 50)
+                void handleQuickReparse(scope, true, 50)
               }
             >
               <Sparkles size={12} />
               AI 定向补全（限 50 条）
             </button>
-          </div>
+          </div>}
         </div>
+        </>}
 
         {(reparsePending || reparsePendingNotice) && (
           <div className="test-result-box warn" style={{ marginTop: 10 }}>
@@ -400,13 +457,13 @@ export function AdminParserSection({
             </span>
           </div>
           <span className="admin-field-hint">
-            从未识别或通用兜底（*:general）的标题提取，点击词条可将示例标题带入下方测试沙箱
+            从未匹配到具体机型的帖子中提取，点击可测试解析
           </span>
         </div>
 
         {!report || report.top_unmatched_terms.length === 0 ? (
           <div className="admin-empty-mini">
-            当前窗口内暂无高频未收录词条（词典覆盖度良好或暂无未识别样本）。
+            {loading ? "正在统计…" : loadError ? "词条暂不可用" : "暂未发现高频未收录词条。"}
           </div>
         ) : (
           <div className="unmatched-term-wall">
@@ -436,20 +493,20 @@ export function AdminParserSection({
         )}
       </section>
 
-      {/* 3. 待审低质量样本表 */}
-      <section className="panel">
+      <section ref={review} className="panel quality-review">
         <div className="panel-header">
           <div className="panel-title">
-            待审低质量样本
-            <span className="badge badge-neutral mono">{report?.samples.length ?? 0} 条</span>
+            异常排查
+            <span className="badge badge-neutral mono">{report?.sample_total ?? 0} 条</span>
           </div>
-          <div className="segmented">
+          <div className="segmented quality-scopes" role="group" aria-label="异常类型">
             {ISSUE_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
                 type="button"
+                aria-pressed={issue === opt.value}
                 className={issue === opt.value ? "active" : ""}
-                onClick={() => setIssue(opt.value)}
+                onClick={() => selectIssue(opt.value)}
               >
                 {opt.label}
               </button>
@@ -457,10 +514,16 @@ export function AdminParserSection({
           </div>
         </div>
 
-        {loading && !report ? (
+        {issue === "duplicate" && <p>同名帖子可能是重新挂单，请核对作者和原帖，不会自动删除。</p>}
+        {report && report.sample_total > pageSize && <div className="tag-row">
+          <button className="btn btn-sm" disabled={loading || !offset} onClick={() => setOffset(offset - pageSize)}>上一页</button>
+          {offset / pageSize + 1} / {Math.ceil(report.sample_total / pageSize)}
+          <button className="btn btn-sm" disabled={loading || offset + pageSize >= report.sample_total} onClick={() => setOffset(offset + pageSize)}>下一页</button>
+        </div>}
+        {loadError ? <button className="btn" onClick={requestQualityReload}>加载失败，重试</button> : loading ? (
           <div className="empty-state">加载待审样本中...</div>
         ) : !report || report.samples.length === 0 ? (
-          <div className="empty-state">当前筛选条件下暂无待审低质量样本</div>
+          <div className="empty-state">当前筛选下暂无异常</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -469,7 +532,7 @@ export function AdminParserSection({
                   <th>时间</th>
                   <th>方向 / 状态</th>
                   <th>标题</th>
-                  <th>厂家 / SKU</th>
+                  <th>商家 / 机型</th>
                   <th>价格</th>
                   <th>置信度 / 来源</th>
                   <th>操作</th>
@@ -526,13 +589,20 @@ export function AdminParserSection({
                             <span>{s.title}</span>
                           )}
                         </div>
+                        <div className="tag-row">
+                          {s.creator}
+                          {s.issues.map(key => <span key={key} className="badge badge-medium">
+                            {ISSUE_OPTIONS.find(i => i.value === key)?.label}
+                          </span>)}
+                          {s.manual_override && <span className="badge badge-info">已校准</span>}
+                        </div>
                         {s.description_snippet && (
                           <div className="parser-sample-snippet">{s.description_snippet}</div>
                         )}
                       </td>
                       <td className="mono" style={{ fontSize: 12 }}>
                         <div>{s.vendor}</div>
-                        <div style={{ color: "var(--text-muted)" }}>{s.sku_key}</div>
+                        <div style={{ color: "var(--text-muted)" }}>{s.sku_label || "未识别"}</div>
                       </td>
                       <td className="mono" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
                         <div>溢价 {formatCny(s.net_premium_cny, true)}</div>
@@ -548,7 +618,7 @@ export function AdminParserSection({
                         >
                           {s.confidence.toFixed(2)}
                         </span>{" "}
-                        <span className="badge badge-neutral">{s.parse_source}</span>
+                        <span className="badge badge-neutral">{s.parse_source === "llm" ? "AI" : "规则"}</span>
                       </td>
                       <td>
                         <button
@@ -557,8 +627,9 @@ export function AdminParserSection({
                           onClick={() => handleBringSampleToSandbox(s)}
                         >
                           <FlaskConical size={12} />
-                          带入沙箱
+                          测试解析
                         </button>
+                        <button className="btn btn-sm btn-primary" onClick={() => setEditing(s)}>校准</button>
                       </td>
                     </tr>
                   );
@@ -569,6 +640,10 @@ export function AdminParserSection({
         )}
       </section>
 
+      {editing && active && <TradeRecordEditModal record={editing} currentSkuKey={editing.sku_key}
+        currentSkuLabel={editing.sku_label || editing.sku_key} currentVendor={editing.vendor}
+        onClose={() => setEditing(null)} onSaved={() => finishEdit("校准已保存")}
+        onReset={() => finishEdit("已恢复自动解析")} />}
       {/* 4. 规则在线测试沙箱 */}
       <section className="panel" ref={sandboxRef}>
         <div className="panel-header">

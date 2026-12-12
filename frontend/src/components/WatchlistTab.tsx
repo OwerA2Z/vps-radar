@@ -112,16 +112,10 @@ export function WatchlistTab({
 
     const loadCore = async () => {
       try {
-        const [skusRes, alertsRes, serverWatch] = await Promise.all([
-          api.getSkus(mode, "ALL", controller.signal),
-          api.getAlerts(mode, {}, controller.signal),
-          useLocalWatchlist
-            ? Promise.resolve(null)
-            : api.getWatchlist({
-                minRevision: serviceRevision > 0 ? serviceRevision : undefined,
-                signal: controller.signal,
-              }),
-        ]);
+        const serverWatch = useLocalWatchlist ? null : await api.getWatchlist({
+          minRevision: serviceRevision > 0 ? serviceRevision : undefined,
+          signal: controller.signal,
+        });
         if (controller.signal.aborted) return;
 
         let nextSkus: string[] = [];
@@ -147,8 +141,7 @@ export function WatchlistTab({
           actualStorage = "local";
         }
 
-        setAllSkus(skusRes.items);
-        setAllAlerts(alertsRes.items);
+
         setWatchedSkuKeys(nextSkus);
         setWatchedUserNames(nextUsers);
         setLoadedStorage(actualStorage);
@@ -167,6 +160,7 @@ export function WatchlistTab({
   }, [mode, useLocalWatchlist, serviceRevision, refreshKey, prefsVersion, reloadTick, onNotify]);
 
   // 2. 关注用户评分按「每批 <= 50 人 且 编码后 query <= 1800 字节」分批拉取，单批失败保留其他成功批次结果
+  const [userRetry, retryUsers] = useState(0);
   const watchedUsersKey = useMemo(() => watchedUserNames.join("\u0000"), [watchedUserNames]);
 
   useEffect(() => {
@@ -209,7 +203,7 @@ export function WatchlistTab({
 
     void loadTradersBatched();
     return () => controller.abort();
-  }, [mode, watchedUsersKey, refreshKey]);
+  }, [mode, watchedUsersKey, refreshKey, userRetry]);
 
   // 复用已加载的机型列表，不为每个推荐单独请求行情。
   const recommendations = useMemo(() => allSkus
@@ -229,18 +223,97 @@ export function WatchlistTab({
     return map;
   }, [allTraders]);
 
-  const relatedAlerts = useMemo(() => {
-    const skuSet = new Set(watchedSkuKeys);
-    const userSet = new Set(watchedUserNames);
-    if (skuSet.size === 0 && userSet.size === 0) return [];
-    return allAlerts.filter(
-      (a) => (a.sku_key && skuSet.has(a.sku_key)) || (a.creator && userSet.has(a.creator))
-    );
-  }, [allAlerts, watchedSkuKeys, watchedUserNames]);
+  // 浏览器本地规则按数据模式隔离，不写入共享关注列表。
+  const watchKey = "radar.watch." + mode + (useLocalWatchlist ? ".local" : ".server");
+  const [targets, setTargets] = useState<Record<string, number>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(watchKey + ".prices") || "{}");
+      return Object.fromEntries(Object.entries(saved).filter(([, n]) => Number.isFinite(n))) as Record<string, number>;
+    } catch { return {}; }
+  });
+  const [editing, setEditing] = useState("");
+  function savePrice(sku: string, price?: number) {
+    const next = { ...targets };
+    if (price === undefined) delete next[sku];
+    else if (Number.isFinite(price)) next[sku] = price;
+    else return;
+    try {
+      localStorage.setItem(watchKey + ".prices", JSON.stringify(next));
+      setTargets(next);
+      setEditing("");
+      onNotify(price == null ? "已关闭提醒" : "已保存到本浏览器");
+    } catch { onNotify("无法保存，请检查浏览器存储权限", true); }
+  }
 
-  const scopedAlerts = relatedAlerts.filter(item => alertScope === "all" || (alertScope === "sku"
-    ? item.sku_key && watchedSkuKeys.includes(item.sku_key)
-    : item.creator && watchedUserNames.includes(item.creator)));
+  const [selected, setSelected] = useState<string[]>([]);
+  const compared = selected.filter(key => watchedSkuKeys.includes(key));
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [alertState, setAlertState] = useState("");
+  const [skuState, setSkuState] = useState("");
+  const [skuRetry, retrySku] = useState(0);
+  const [alertRetry, retryAlerts] = useState(0);
+
+  // 行情失败不阻塞关注列表、用户评分或预警。
+  useEffect(() => {
+    const c = new AbortController();
+    setAllSkus([]);
+    setSkuState("加载行情中…");
+    api.getSkus(mode, "ALL", c.signal).then(res => {
+      if (!c.signal.aborted) { setAllSkus(res.items); setSkuState(""); }
+    }).catch(() => { if (!c.signal.aborted) setSkuState("行情加载失败"); });
+    return () => c.abort();
+  }, [mode, refreshKey, skuRetry]);
+
+  useEffect(() => setOffset(0), [watchedSkuKeys, watchedUserNames, mode]);
+  useEffect(() => {
+    const c = new AbortController();
+    setAllAlerts([]);
+    setTotal(0);
+    if (!loadedStorage) return;
+    const skus = alertScope === "user" ? [] : watchedSkuKeys;
+    const users = alertScope === "sku" ? [] : watchedUserNames;
+    if (!skus.length && !users.length) { setAlertState(""); return; }
+    setAlertState("加载预警中…");
+    api.matchingAlerts(mode, skus, users, offset, c.signal).then(res => {
+      if (c.signal.aborted) return;
+      setAllAlerts(res.items);
+      setTotal(res.total);
+      setAlertState("");
+      if (offset && offset >= res.total) setOffset(0);
+    }).catch(() => { if (!c.signal.aborted) setAlertState("预警加载失败"); });
+    return () => c.abort();
+  }, [loadedStorage, mode, watchedSkuKeys, watchedUserNames, offset, alertScope, alertRetry]);
+
+  // 保留进入页面时的基线，组件重绘或轮询不会提前清空本次变化。
+  type Visit = Record<string, {ask: number; bid: number; low: number | null}>;
+  const previous = useMemo<Visit>(() => {
+    try { return JSON.parse(localStorage.getItem(watchKey + ".visit") || "{}") ?? {}; }
+    catch { return {}; }
+  }, [watchKey]);
+  const observed = useMemo(() => watchedSkuKeys.flatMap(sk => {
+    const s = skuMap.get(sk);
+    if (!s) return [];
+    const old = previous[sk];
+    const low = s.active_low;
+    return [{
+      ...s,
+      hit: low != null && low <= targets[sk],
+      drop: low != null && old?.low != null && low < old.low,
+      asks: old ? Math.max(0, s.ask_count - old.ask) : 0,
+      bids: old ? Math.max(0, s.bid_count - old.bid) : 0,
+    }];
+  }), [watchedSkuKeys, skuMap, previous, targets]);
+  useEffect(() => {
+    if (!loadedStorage || skuState || !allSkus.length) return;
+    const visit: Visit = {};
+    for (const s of observed) {
+      visit[s.sku_key] = {ask: s.ask_count, bid: s.bid_count, low: s.active_low ?? null};
+    }
+    try { localStorage.setItem(watchKey + ".visit", JSON.stringify(visit)); }
+    catch { /* 禁用本地存储时仍可查看行情 */ }
+  }, [observed, loadedStorage, skuState, watchKey, allSkus]);
+  const hits = observed.filter(s => s.hit);
 
   const handleUnwatchSku = async (skuKey: string) => {
     const k = `sku:${skuKey}`;
@@ -457,7 +530,7 @@ export function WatchlistTab({
             我的关注
             {useLocalWatchlist && <span className="badge badge-info">仅保存在此浏览器</span>}
             <span className="badge badge-neutral mono">
-              {watchedSkuKeys.length} 机型 · {watchedUserNames.length} 用户 · {relatedAlerts.length} 预警
+              {watchedSkuKeys.length} 机型 · {watchedUserNames.length} 用户
             </span>
           </div>
 
@@ -466,10 +539,10 @@ export function WatchlistTab({
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                onClick={() => onCompareSkus(watchedSkuKeys.slice(0, 4))}
+                disabled={compared.length < 2} onClick={() => onCompareSkus(compared)}
               >
                 <GitCompare size={13} />
-                同屏对比关注机型（{Math.min(4, watchedSkuKeys.length)} 台）
+                勾选对比（{compared.length}/4）
               </button>
             )}
             <button type="button" className="btn btn-sm" onClick={handleExportJson}>
@@ -604,8 +677,28 @@ export function WatchlistTab({
 
       {loading ? (
         <LoadingRows label="正在加载关注列表" />
+      ) : !loadedStorage ? (
+        <button className="btn" onClick={() => setReloadTick(t => t + 1)}>关注加载失败，重试</button>
       ) : (
         <>
+          {skuState && <p>{skuState} {skuState.endsWith("失败") && <button className="btn" onClick={() => retrySku(t => t + 1)}>重试</button>}</p>}
+          {observed.length > 0 && <section className="panel">
+            <div className="quote-head">
+              <strong>关注动态</strong>
+              <span className="badge badge-info">{hits.length} 款已到价</span>
+            </div>
+            {observed.some(s => previous[s.sku_key]) ? (
+              <div className="quote-grid">
+                <span>挂单净增<b>{observed.reduce((n, s) => n + s.asks, 0)} 条</b></span>
+                <span>求购净增<b>{observed.reduce((n, s) => n + s.bids, 0)} 条</b></span>
+                <span>最低价下降<b>{observed.filter(s => s.drop).length} 款</b></span>
+              </div>
+            ) : <p>下次访问时显示挂单、求购和价格变化。</p>}
+            {hits.map(s => <button key={s.sku_key} className="quick-row" onClick={() => onNavigateSku(s.vendor, s.sku_key)}>
+              {s.sku_label}<strong className="status-text-ok">{formatCny(s.active_low, true)} →</strong>
+            </button>)}
+            <small>与上次访问本页相比 · 到价提醒仅在此浏览器打开或刷新本页时检查</small>
+          </section>}
           {/* 1. 已关注机型卡片 */}
           <div className="panel">
             <div className="panel-header">
@@ -637,6 +730,12 @@ export function WatchlistTab({
                   const info = skuMap.get(sk);
                   return (
                     <div key={sk} className="watchlist-card">
+                      {watchedSkuKeys.length > 1 && <label className="compare-check">
+                        <input type="checkbox" checked={compared.includes(sk)}
+                          disabled={!compared.includes(sk) && compared.length >= 4}
+                          onChange={e => setSelected(e.target.checked ? [...compared, sk] : compared.filter(k => k !== sk))} />
+                        加入对比
+                      </label>}
                       <div className="watchlist-card-head">
                         <div>
                           <div className="watchlist-card-title">{info?.sku_label || sk}</div>
@@ -686,7 +785,25 @@ export function WatchlistTab({
                           {info?.ask_change_cny == null ? "报价不足" : formatCny(info.ask_change_cny, true)}
                         </strong>
                       </div>
+                      <div className="watch-update">
+                        <span>近 30 天最低在售净溢价</span>
+                        <strong>{formatCny(info?.active_low, true)}</strong>
+                      </div>
+                      {editing === sk && <form className="price-rule" onSubmit={e => {
+                        e.preventDefault();
+                        savePrice(sk, Number(new FormData(e.currentTarget).get("target")));
+                      }}>
+                        <label>净溢价不高于（元）
+                          <input autoFocus type="number" step="0.01" name="target" required
+                            defaultValue={targets[sk] ?? info?.active_low ?? ""} />
+                        </label>
+                        <button className="btn btn-sm btn-primary">保存</button>
+                        {targets[sk] != null && <button type="button" className="btn btn-sm" onClick={() => savePrice(sk)}>删除提醒</button>}
+                      </form>}
                       <div className="tag-row" style={{ marginTop: 10 }}>
+                        <button className="btn btn-sm" onClick={() => setEditing(editing === sk ? "" : sk)}>
+                          {editing === sk ? "取消" : targets[sk] != null ? "提醒 ≤ " + formatCny(targets[sk]) : "设置到价提醒"}
+                        </button>
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -716,7 +833,7 @@ export function WatchlistTab({
 
             {tradersError && (
               <div className="admin-inline-warn" style={{ marginBottom: 10 }}>
-                用户评分加载失败（{tradersError}），不影响下方用户时间线跳转与关注管理。
+                {tradersError} <button className="btn btn-sm" onClick={() => retryUsers(t => t + 1)}>重试</button>
               </div>
             )}
 
@@ -816,24 +933,28 @@ export function WatchlistTab({
               <div className="panel-title">
                 <AlertTriangle size={16} color="var(--accent-amber)" />
                 关注预警
-                <span className="badge badge-neutral mono">{scopedAlerts.length} 条</span>
+                <span className="badge badge-neutral mono">{total} 条</span>
               </div>
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                从全站前 100 条预警中筛选
+                {total > 10 && <>
+                  <button className="btn btn-sm" disabled={!offset} onClick={() => setOffset(offset - 10)}>上一页</button>
+                  {offset / 10 + 1} / {Math.ceil(total / 10)}
+                  <button className="btn btn-sm" disabled={offset + 10 >= total} onClick={() => setOffset(offset + 10)}>下一页</button>
+                </>}
               </span>
             </div>
 
             <div className="segmented" role="group" aria-label="关注预警范围">
               {([["all", "全部"], ["sku", "关注机型"], ["user", "关注用户"]] as const).map(([key, label]) => (
                 <button key={key} aria-pressed={alertScope === key} className={alertScope === key ? "active" : ""}
-                  onClick={() => setAlertScope(key)}>{label}</button>
+                  onClick={() => { setOffset(0); setAlertScope(key); }}>{label}</button>
               ))}
             </div>
-            {scopedAlerts.length === 0 ? (
+            {alertState ? <p>{alertState} {alertState.endsWith("失败") && <button className="btn" onClick={() => retryAlerts(t => t + 1)}>重试</button>}</p> : allAlerts.length === 0 ? (
               <EmptyState>暂无相关预警</EmptyState>
             ) : (
               <div className="alert-list">
-                {scopedAlerts.map((item) => (
+                {allAlerts.map((item) => (
                   <div key={item.id} className={`alert-item sev-${item.severity}`}>
                     <div className="alert-main">
                       <div className="tag-row">

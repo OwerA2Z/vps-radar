@@ -223,6 +223,18 @@ app_settings = Table(
     Column("updated_at", String(64), nullable=False),
 )
 
+def sync_outcomes(conn: Connection) -> list[bool]:
+    """仅保留最近 30 次已提交的采集终态，不记录地址、凭据或异常正文。"""
+    value = conn.execute(select(app_settings.c.value_json).where(
+        app_settings.c.key == "rss_recent_outcomes"
+    )).scalar_one_or_none()
+    try:
+        items = json.loads(value or "[]")
+    except ValueError:
+        return []
+    return [v for v in items if isinstance(v, bool)][-30:] if isinstance(items, list) else []
+
+
 vendor_catalog = Table(
     "vendor_catalog",
     metadata,

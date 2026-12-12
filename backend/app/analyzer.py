@@ -28,6 +28,7 @@ from app.db import (
     mode_condition,
     raw_posts,
     sync_meta,
+    sync_outcomes,
     trade_records,
     trader_scores,
     watchlist,
@@ -1298,6 +1299,7 @@ def list_skus(
             trade_records.c.vendor,
             trade_records.c.sku_label,
             trade_records.c.region,
+            trade_records.c.trade_status,
             trade_records.c.direction,
             trade_records.c.net_premium_cny,
             trade_records.c.ask_price_cny,
@@ -1330,9 +1332,24 @@ def list_skus(
     all_sell_prems_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
     buy_prems_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
     sell_prices_map: dict[str, list[tuple[datetime | None, float]]] = defaultdict(list)
+    # 与详情页统一按站点自然日统计，过期历史报价不参与到价提醒。
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(rt_cfg["display_tz"]).date()
+    month_start = (today - timedelta(days=29)).isoformat()
+    week_start = (today - timedelta(days=6)).isoformat()
+    active_low: dict[str, float] = {}
+    weekly: Counter[str] = Counter()
     for r in detail_rows_sorted:
         sk = r["sku_key"]
         dt = _try_parse_utc_datetime(r["pub_date"])
+        if dt and dt <= now:
+            day = _format_local_day(dt, rt_cfg["display_tz"])
+            if day >= week_start:
+                weekly[sk] += 1
+            if (day >= month_start and r["direction"] == "sell"
+                    and r["trade_status"] == "active" and r["net_premium_cny"] is not None):
+                price = round(float(r["net_premium_cny"]), 2)
+                active_low[sk] = min(price, active_low.get(sk, price))
         if sk not in latest_meta:
             latest_meta[sk] = (r["vendor"], r["sku_label"], r["region"] or "", str(r["pub_date"] or ""))
         if r["direction"] == "sell":
@@ -1404,6 +1421,8 @@ def list_skus(
                 "baseline_sample_count": b_sample_count,
                 "baseline_fallback": b_fallback,
                 "outliers_removed": b_outliers,
+                "active_low": active_low.get(sku_key),
+                "week_posts": weekly[sku_key],
                 "latest_pub_date": latest_pub,
                 "is_watched": sku_key in watched_skus,
             }
@@ -1440,6 +1459,12 @@ def _parse_manual_fields_json(raw: Any) -> list[str]:
     return out
 
 
+def _calendar_week(pairs, now: datetime, display_tz: tzinfo):
+    """周榜与单机、对比共用含今天的七个自然日，忽略异常未来时间。"""
+    start = (now.astimezone(display_tz).date() - timedelta(days=6)).isoformat()
+    return [(r, dt) for r, dt in pairs if dt and dt <= now and _format_local_day(dt, display_tz) >= start]
+
+
 def get_sku_trend(
     conn: Connection,
     sku_key: str,
@@ -1451,6 +1476,8 @@ def get_sku_trend(
     *,
     runtime_settings: dict[str, Any] | None = None,
     include_manual_meta: bool = False,
+    calendar_week: bool = False,
+    record_day: str | None = None,
 ) -> dict[str, Any]:
     rt_cfg = (
         runtime_settings
@@ -1523,11 +1550,19 @@ def get_sku_trend(
     parsed_rows = [(r, _try_parse_utc_datetime(r["pub_date"])) for r in all_sku_rows]
     sku_latest_dt = max((dt for _, dt in parsed_rows if dt is not None), default=None)
 
-    if days > 0 and sku_latest_dt is not None:
+    # 仅周榜入口按站点自然日统计；旧接口保留以最后一帖为锚点的历史查询。
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(display_tz).date()
+    if calendar_week and days == 7:
+        window_pairs = _calendar_week(parsed_rows, now, display_tz)
+    elif days > 0 and sku_latest_dt is not None:
         window_pairs = [(r, dt) for r, dt in parsed_rows if _is_within_window(dt, sku_latest_dt, days)]
     else:
         window_pairs = list(parsed_rows)
 
+    # 大窗口的明细被截断时，允许单独回查日线对应的报价。
+    if record_day:
+        window_pairs = [(r, dt) for r, dt in window_pairs if dt and _format_local_day(dt, display_tz) == record_day]
     if not window_pairs:
         return _empty_response()
 
@@ -1581,6 +1616,35 @@ def get_sku_trend(
         for d, vals in sorted(bid_by_day.items())
     ]
 
+    # 日中位数保持原有四字段契约，区间按方向和日期单独索引。
+    daily_ranges = {
+        side: {day: {"low": min(values), "high": max(values)} for day, values in grouped.items()}
+        for side, grouped in (("ask", ask_by_day), ("bid", bid_by_day))
+    }
+
+    # 评价与买卖盘采用相同的近30自然日；已结束的历史报价仅参与分布。
+    start = (today - timedelta(days=29)).isoformat()
+    samples, asks, bids = [], [], []
+    for row, dt in parsed_rows:
+        if not dt or dt > now or row[value_col] is None or _format_local_day(dt, display_tz) < start:
+            continue
+        price = round(float(row[value_col]), 2)
+        if row["direction"] == "sell":
+            samples.append(price)
+            if row["trade_status"] == "active":
+                asks.append(price)
+        elif row["direction"] == "buy" and row["trade_status"] == "active":
+            bids.append(price)
+    ask, bid = min(asks, default=None), max(bids, default=None)
+    market = {
+        "ask": ask, "bid": bid, "asks": len(asks), "bids": len(bids),
+        "count": len(samples), "median": round(median(samples), 2) if samples else None,
+        "low": min(samples, default=None), "high": max(samples, default=None),
+        # 同价样本采用中秩，避免全部同价时错误显示为极端高低位。
+        "rank": round(100 * sum((x < ask) + (x == ask) / 2 for x in samples) / len(samples))
+        if ask is not None else None,
+    }
+
     # 2. 基于截取后的最新 limited_pairs 生成散点与原始交易明细
     ask_points: list[dict[str, Any]] = []
     bid_points: list[dict[str, Any]] = []
@@ -1589,6 +1653,7 @@ def get_sku_trend(
     for r, dt_utc in limited_pairs:
         tr_status = str(r.get("trade_status") or "active")
         rec_item: dict[str, Any] = {
+            "local_day": _format_local_day(dt_utc, display_tz) if dt_utc else None,
             "post_id": r["post_id"],
             "title": r["title"],
             "link": r["link"],
@@ -1695,6 +1760,8 @@ def get_sku_trend(
         },
         "metric": metric,
         "timezone": tz_name,
+        "market": market,
+        "daily_ranges": daily_ranges,
         "total_records_in_window": total_records_in_window,
         "returned_records": returned_records,
         "truncated": truncated,
@@ -1715,6 +1782,7 @@ def get_skus_compare(
     public_mode: bool = False,
     *,
     runtime_settings: dict[str, Any] | None = None,
+    calendar_week: bool = False,
 ) -> dict[str, Any]:
     """
     多 SKU 同屏走势对比（2~4 个 SKU）：
@@ -1747,6 +1815,7 @@ def get_skus_compare(
     all_rows = conn.execute(
         select(
             trade_records.c.post_id,
+            raw_posts.c.title, raw_posts.c.link,
             trade_records.c.vendor,
             trade_records.c.sku_key,
             trade_records.c.sku_label,
@@ -1774,6 +1843,7 @@ def get_skus_compare(
             group_latest_dt = dt
         parsed_by_sku[str(r["sku_key"])].append((r, dt))
 
+    now = datetime.now(timezone.utc)
     compare_ref_dt = group_latest_dt if group_latest_dt is not None else domain_ref_dt
     epoch_min = datetime.min.replace(tzinfo=timezone.utc)
     series: list[dict[str, Any]] = []
@@ -1782,7 +1852,9 @@ def get_skus_compare(
         sku_parsed = parsed_by_sku.get(sk, [])
         cat_meta = sku_catalog.get(sk)
 
-        if days > 0:
+        if calendar_week and days == 7:
+            window_pairs = _calendar_week(sku_parsed, now, display_tz)
+        elif days > 0:
             if compare_ref_dt is not None:
                 window_pairs = [
                     (r, dt) for r, dt in sku_parsed if _is_within_window(dt, compare_ref_dt, days)
@@ -1884,8 +1956,21 @@ def get_skus_compare(
             baseline_fallback = "ineligible"
             outliers_removed = 0
 
+        # 仅引用卖家明确标注的硬件片段，不把流量、价格或系列名推断为配置。
+        spec = None
+        for row, _ in reversed(window_pairs):
+            if row["direction"] != "sell":
+                continue
+            parts = re.findall(
+                r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:vCPU|核|GB?\s*(?:RAM|内存|SSD|NVMe|硬盘)|C\d+G(?:\d+G)?)",
+                row["title"] or "", re.I,
+            )
+            if parts:
+                spec = {"text": " · ".join(parts[:3]), "link": row["link"]}
+                break
         series.append(
             {
+                "spec": spec,
                 "sku_key": sk,
                 "sku_label": slabel,
                 "vendor": vname,
@@ -2086,7 +2171,8 @@ def _market_pulse(
     )
     rows = conn.execute(
         select(t.sku_key, t.sku_label, t.vendor, t.pub_date, t.direction, t.net_premium_cny,
-               t.trade_status, t.post_id.in_(low_posts).label("bargain"))
+               t.trade_status, raw_posts.c.link, t.post_id.in_(low_posts).label("bargain"))
+        .select_from(trade_records.outerjoin(raw_posts, raw_posts.c.post_id == t.post_id))
         .where(mode_condition(mode, t.is_demo), t.asset_type == "vps",
                t.pub_date >= (today - timedelta(days=8)).isoformat())
         .order_by(desc(t.pub_date), desc(t.post_id))
@@ -2110,13 +2196,13 @@ def _market_pulse(
         prices[key][day].append(price)
         # 低价只展示现有规则命中的在售记录，不自行推断折扣。
         if row["bargain"] and row["trade_status"] == "active":
-            bargains.append((dt, {**names[key], "value": price, "posted": row["pub_date"]}))
+            bargains.append((dt, {**names[key], "value": price, "posted": row["pub_date"], "link": row["link"]}))
 
     movers = []
     for key, daily in prices.items():
         if len(daily) < 2:
             continue
-        delta = round(median(daily[max(daily)]) - median(daily[min(daily)]), 2)
+        delta = round(round(median(daily[max(daily)]), 2) - round(median(daily[min(daily)]), 2), 2)
         if delta:
             movers.append({**names[key], "value": delta})
     movers.sort(key=lambda item: (-abs(item["value"]), item["sku_key"]))
@@ -2324,8 +2410,13 @@ def query_alerts(
     limit: int = 100,
     public_mode: bool = False,
     offset: int = 0,
+    targets: tuple[list[str], list[str]] | None = None,
 ) -> dict[str, Any]:
     conditions = [mode_condition(mode, alerts.c.is_demo)]
+    # 显式空集合匹配零条，防止误返回全站预警。
+    if targets is not None:
+        skus, users = targets
+        conditions.append(or_(alerts.c.sku_key.in_(skus), alerts.c.creator.in_(users)))
     if alert_type and alert_type != "all":
         conditions.append(alerts.c.alert_type == alert_type)
     if severity and severity != "all":
@@ -2611,6 +2702,7 @@ def get_parser_quality_report(
     limit: int = 30,
     db_path: Path | None = None,
     conn: Connection | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """
     纯只读聚合解析质量看板：
@@ -2618,19 +2710,18 @@ def get_parser_quality_report(
     - 质量指标（concrete_sku / general / unknown_sku / missing_price / low_confidence 计数与占比）
     - 解析来源对比（rules vs llm 计数、占比与平均置信度）
     - 高频未收录候选词 Top 20（top_unmatched_terms）
-    - 待审低质量样本（支持 issue: all / unknown / general / low_confidence / missing_price）
+    - 待审样本按问题分页，疑似重复只用于人工核对，不执行自动删除。
     """
     eff_days = max(0, min(int(days), 3650))
     eff_limit = max(1, min(int(limit), 100))
     eff_issue = (issue or "all").strip().lower()
-    if eff_issue not in {"all", "unknown", "general", "low_confidence", "missing_price"}:
+    if eff_issue not in {"all", "unknown", "general", "low_confidence", "missing_price", "duplicate", "price_alert"}:
         eff_issue = "all"
 
     stmt = (
         select(
             raw_posts.c.post_id,
             raw_posts.c.title,
-            raw_posts.c.description,
             raw_posts.c.link,
             raw_posts.c.creator,
             raw_posts.c.pub_date,
@@ -2650,14 +2741,16 @@ def get_parser_quality_report(
         .where(raw_posts.c.is_demo == int(is_demo))
     )
 
-    if conn is not None:
-        all_rows = conn.execute(stmt).mappings().all()
-        sku_catalog = get_sku_catalog_from_conn(conn)
-    else:
-        engine = get_engine(db_path=db_path)
-        with engine.connect() as rconn:
-            all_rows = rconn.execute(stmt).mappings().all()
-            sku_catalog = get_sku_catalog_from_conn(rconn)
+    if conn is None:
+        with get_engine(db_path=db_path).connect() as rconn:
+            return get_parser_quality_report(days, is_demo, issue, limit, conn=rconn, offset=offset)
+    all_rows = conn.execute(stmt).mappings().all()
+    sku_catalog = get_sku_catalog_from_conn(conn)
+    outcomes = sync_outcomes(conn) if not is_demo else []
+    last_sync = None if is_demo else conn.execute(select(sync_meta.c.last_sync_at).where(sync_meta.c.id == 1)).scalar()
+    price_ids = set(conn.execute(select(alerts.c.post_id).where(
+        alerts.c.is_demo == int(is_demo), alerts.c.alert_type.in_(["price_spike", "bargain_drop"])
+    )).scalars())
 
     parsed_pairs = [(r, _try_parse_utc_datetime(r["pub_date"])) for r in all_rows]
     ref_dt = max((dt for _, dt in parsed_pairs if dt is not None), default=None)
@@ -2692,6 +2785,13 @@ def get_parser_quality_report(
     term_canonical: dict[str, str] = {}
     term_samples: dict[str, list[str]] = defaultdict(list)
 
+    # 同作者同标题的多帖只是线索，避免跨作者、空标题或跨数据域误报。
+    def signature(row):
+        return (str(row["creator"] or "").strip(), " ".join((row["title"] or "").casefold().split()))
+
+    signatures = Counter(signature(row) for row, _ in window_pairs
+                         if row["tr_post_id"] and row["asset_type"] != "non_vps" and all(signature(row)))
+    duplicate_count = price_count = complete_count = 0
     candidate_samples: list[tuple[datetime | None, dict[str, Any]]] = []
 
     for r, dt in window_pairs:
@@ -2751,21 +2851,27 @@ def get_parser_quality_report(
                 if len(term_samples[norm_key]) < 2 and title_str:
                     term_samples[norm_key].append(title_str[:80])
 
-        matches_issue = (
-            (eff_issue == "unknown" and is_unknown_sku)
-            or (eff_issue == "general" and is_general)
-            or (eff_issue == "low_confidence" and is_low_conf)
-            or (eff_issue == "missing_price" and missing_price)
-            or (eff_issue == "all" and (is_unknown_sku or is_general or is_low_conf or missing_price))
-        )
-        if matches_issue:
+        # 可用报价要求方向、具体机型和价格齐全，不把非交易帖视为解析失败。
+        if is_concrete and not missing_price and r["direction"] in {"sell", "buy"}:
+            complete_count += 1
+        duplicate = signatures[signature(r)] > 1
+        flagged = r["post_id"] in price_ids
+        duplicate_count += int(duplicate)
+        price_count += int(flagged)
+        issues = [name for name, hit in (
+            ("unknown", is_unknown_sku), ("general", is_general),
+            ("low_confidence", is_low_conf), ("missing_price", missing_price),
+            ("duplicate", duplicate), ("price_alert", flagged),
+        ) if hit]
+        if issues and (eff_issue == "all" or eff_issue in issues):
             candidate_samples.append(
                 (
                     dt,
                     {
                         "post_id": str(r["post_id"]),
                         "title": title_str,
-                        "description_snippet": strip_html(str(r["description"] or ""))[:180],
+                        "issues": issues,
+                        "is_demo": bool(is_demo),
                         "link": str(r["link"] or ""),
                         "creator": str(r["creator"] or "unknown"),
                         "pub_date": str(r["pub_date"] or ""),
@@ -2811,12 +2917,47 @@ def get_parser_quality_report(
         key=lambda pair: (pair[0] or epoch_min, _post_id_sort_key(pair[1]["post_id"])),
         reverse=True,
     )
-    samples = [pair[1] for pair in candidate_samples[:eff_limit]]
+    start = max(0, offset)
+    samples = [pair[1] for pair in candidate_samples[start:start + eff_limit]]
+    # 长正文和人工校准字段仅按当前页批量读取，避免全量扫描时加载所有原帖正文。
+    if samples:
+        details = conn.execute(select(
+            raw_posts.c.post_id, raw_posts.c.description,
+            trade_records.c.sku_label,
+            trade_records.c.manual_override,
+            trade_records.c.manual_fields_json,
+            trade_records.c.manual_note,
+            trade_records.c.manual_edited_by,
+            trade_records.c.manual_edited_at,
+            trade_records.c.residual_value_cny,
+            trade_records.c.renew_price,
+            trade_records.c.renew_currency,
+            trade_records.c.billing_cycle,
+            trade_records.c.expire_date,
+            trade_records.c.transfer_type,
+        ).select_from(raw_posts.join(trade_records, trade_records.c.post_id == raw_posts.c.post_id))
+            .where(raw_posts.c.post_id.in_([item["post_id"] for item in samples]),
+                   raw_posts.c.is_demo == int(is_demo))).mappings()
+        by_id = {row["post_id"]: dict(row) for row in details}
+        for sample in samples:
+            detail = by_id[sample["post_id"]]
+            sample.update(
+                description_snippet=strip_html(detail.pop("description") or "")[:180],
+                manual_fields=_parse_manual_fields_json(detail.pop("manual_fields_json")),
+                manual_override=bool(detail.pop("manual_override")),
+                **detail,
+            )
 
     return {
         "days": eff_days,
         "is_demo": int(is_demo),
         "issue": eff_issue,
+        "sample_total": len(candidate_samples),
+        "health": {
+            "attempts": len(outcomes), "successes": sum(outcomes), "last_sync": last_sync,
+            "latest_post": ref_dt.isoformat() if ref_dt else None,
+            "duplicates": duplicate_count, "price_alerts": price_count, "complete": complete_count,
+        },
         "target_posts": target_total,
         "funnel": {
             "total_posts": total_posts,

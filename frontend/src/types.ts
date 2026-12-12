@@ -41,6 +41,7 @@ export interface MarketPulse {
 }
 
 export interface PulseEntry {
+  link?: string | null;
   sku_key: string;
   sku_label: string;
   vendor: string;
@@ -90,6 +91,8 @@ export interface SkuSummary {
   ask_count: number;
   bid_count: number;
   latest_premium_cny: number | null;
+  active_low?: number | null;
+  week_posts?: number;
   ask_change_cny?: number | null;
   median_ask_premium_cny: number | null;
   median_bid_premium_cny: number | null;
@@ -129,6 +132,7 @@ export interface DailyMedianPoint {
 }
 
 export interface TradeRecordItem {
+  local_day?: string;
   post_id: string;
   title: string;
   link: string;
@@ -207,6 +211,12 @@ export interface AdminManualTradeRecordsResponse {
 }
 
 export interface SkuTrendResponse {
+  daily_ranges?: Record<"ask" | "bid", Record<string, {low: number; high: number}>>;
+  market?: {
+    ask: number | null; bid: number | null; asks: number; bids: number;
+    low: number | null; high: number | null; median: number | null;
+    count: number; rank: number | null;
+  };
   sku: {
     sku_key: string;
     sku_label: string;
@@ -530,28 +540,26 @@ export interface ParserUnmatchedTerm {
   sample_titles: string[];
 }
 
-export interface ParserQualitySample {
-  post_id: string;
-  title: string;
+export type ReviewIssue = ParserIssueScope | "price_alert" | "duplicate";
+
+export interface ParserQualitySample extends TradeRecordItem {
+  issues: ReviewIssue[];
+  sku_label: string;
   description_snippet: string;
-  link: string;
-  creator: string;
-  pub_date: string;
   vendor: string;
   sku_key: string;
-  direction: string;
   trade_status: TradeStatus;
-  price_mode: string;
-  net_premium_cny: number | null;
-  ask_price_cny: number | null;
-  confidence: number;
-  parse_source: "rules" | "llm" | string;
 }
 
 export interface ParserQualityResponse {
   days: number;
   is_demo: number;
-  issue: ParserIssueScope;
+  issue: ReviewIssue;
+  sample_total: number;
+  health: {
+    attempts: number; successes: number; last_sync: string | null; latest_post: string | null;
+    duplicates: number; price_alerts: number; complete: number;
+  };
   target_posts: number;
   funnel: {
     total_posts: number;
@@ -880,6 +888,7 @@ export interface WatchlistImportResponse {
 }
 
 export interface SkuCompareSeriesItem {
+  spec?: {text: string; link: string} | null;
   sku_key: string;
   sku_label: string;
   vendor: string;

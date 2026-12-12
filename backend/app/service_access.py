@@ -345,6 +345,7 @@ UNCLASSIFIED_MODULE = ModuleDef(
 BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     # --- overview ---
     RouteDef("GET", "/api/overview", "overview", "获取总览统计", "拉取雷达总览指标、重点厂家卡片与同步状态", "public", "public"),
+    RouteDef("POST", "/api/alerts/matching", "overview", "查询关注预警", "按机型与用户匹配预警", "public", "public"),
     RouteDef("GET", "/api/alerts", "overview", "查询交易预警", "按类型、严重度与已读状态查询预警列表", "public", "public"),
     RouteDef("POST", "/api/alerts/{alert_id}/read", "overview", "标记单条预警已读", "更新单条预警的服务端已读状态", "public", "public", local_state_write=True),
     RouteDef("POST", "/api/alerts/read-all", "overview", "全部预警标为已读", "批量更新服务端预警已读状态", "public", "public", local_state_write=True),

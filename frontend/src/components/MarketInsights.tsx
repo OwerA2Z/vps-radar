@@ -1,3 +1,4 @@
+import { safeHttpUrl } from "../utils/sanitize";
 import { useState } from "react";
 import { ArrowUpRight, BarChart3 } from "lucide-react";
 import { formatCny, formatShortDate } from "../api";
@@ -49,9 +50,13 @@ export function MarketInsights({ pulse, onSelect }: {
         <p>{views[view].hint}</p>
         {!entries.length && <div className="empty-state">{views[view].empty}</div>}
         {entries.map((item, i) => (
-          <button key={item.sku_key + i} className="pulse-row" onClick={() => onSelect(item.vendor, item.sku_key)}>
+          <button key={item.sku_key + i} className="pulse-row" onClick={() => {
+            const link = safeHttpUrl(item.link);
+            if (view === "bargains" && link) window.open(link, "_blank", "noopener,noreferrer");
+            else onSelect(item.vendor, item.sku_key);
+          }}>
             <span>{i + 1}</span>
-            <strong>{item.sku_label}{item.posted && <small>{formatShortDate(item.posted)}</small>}</strong>
+            <strong>{item.sku_label}{item.posted && <small>{formatShortDate(item.posted)}{safeHttpUrl(item.link) && " · 原帖"}</small>}</strong>
             <b className={view === "movers" ? (item.value > 0 ? "status-text-danger" : "status-text-ok") : ""}>
               {view === "hot" ? item.value + " 帖" : formatCny(item.value, true)}
             </b>

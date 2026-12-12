@@ -1607,6 +1607,7 @@ def test_parser_quality_report_funnel_metrics_and_unmatched_terms(tmp_path):
         upsert_posts_and_analyze(conn, posts, is_demo=0, allow_llm=False)
 
         rep_all = get_parser_quality_report(days=30, is_demo=0, issue="all", limit=20, conn=conn)
+        assert rep_all["health"]["complete"] == 2
         assert rep_all["funnel"]["total_posts"] == 7
         assert rep_all["funnel"]["trade_posts"] == 6
         assert rep_all["funnel"]["non_vps_posts"] == 1
@@ -1629,6 +1630,19 @@ def test_parser_quality_report_funnel_metrics_and_unmatched_terms(tmp_path):
 
         rep_missing = get_parser_quality_report(days=30, is_demo=0, issue="missing_price", limit=20, conn=conn)
         assert [s["post_id"] for s in rep_missing["samples"]] == ["pq3"]
+
+        # 标题重复只标记同作者的帖子；筛选总数不受分页影响。
+        conn.execute(update(raw_posts).where(raw_posts.c.post_id.in_(["pq1", "pq2", "pq3"]))
+                     .values(title="同一标题"))
+        conn.execute(update(raw_posts).where(raw_posts.c.post_id.in_(["pq1", "pq2"])).values(creator="u1"))
+        dup = get_parser_quality_report(issue="duplicate", limit=1, offset=1, conn=conn)
+        assert dup["health"]["duplicates"] == dup["sample_total"] == 2
+        assert dup["samples"][0]["post_id"] == "pq2"
+        assert dup["samples"][0]["manual_fields"] == []
+        conn.execute(alerts.insert().values(alert_key="review", alert_type="price_spike",
+                     post_id="pq1", title="异常", summary="", severity="high", created_at=base.isoformat()))
+        assert get_parser_quality_report(issue="price_alert", conn=conn)["samples"][0]["post_id"] == "pq1"
+        assert get_parser_quality_report(is_demo=1, conn=conn)["sample_total"] == 0
 
 
 def test_overflow_date_and_finite_window_no_anchor_alignment(tmp_path):
@@ -1841,7 +1855,7 @@ def test_min_year_0001_utc_date_never_raises_overflow_in_all_windows(tmp_path, m
 
 
 
-def test_market_pulse_local_calendar_and_mode(tmp_path):
+def test_market_pulse_local_calendar_and_mode(tmp_path, monkeypatch):
     path = tmp_path / "pulse.db"
     init_db(path)
     now = datetime(2026, 12, 11, 17, tzinfo=timezone.utc)
@@ -1859,13 +1873,40 @@ def test_market_pulse_local_calendar_and_mode(tmp_path):
             alert_key="low", alert_type="bargain_drop", severity="low", post_id="0",
             title="low", summary="", created_at=now.isoformat(),
         ))
+        class Clock(datetime):
+            @classmethod
+            def now(cls, zone=None):
+                return now.astimezone(zone)
+
+        monkeypatch.setattr("app.analyzer.datetime", Clock)
+        for i in range(6):
+            conn.execute(raw_posts.insert().values(
+                post_id=str(i), title="Plan", creator="a", description="", category="trade",
+                link=f"https://example.com/{i}", pub_date=now.isoformat(), fetched_at=now.isoformat(),
+            ))
+        trend = get_sku_trend(conn, "test:plan", mode="real", days=7, calendar_week=True,
+                              runtime_settings={"display_tz": tz, "display_timezone": "Asia/Shanghai",
+                                                "median_window_days": 30})
+        assert trend["sku"]["delta_cny"] == -20
+        assert trend["market"]["ask"] == 90 and trend["market"]["count"] == 4
+        assert trend["market"]["bid"] is None
+        assert trend["market"]["rank"] == 12
+        summary = list_skus(conn, mode="real")[0]
+        assert summary["active_low"] == 90 and summary["week_posts"] == 3
+        detail = get_sku_trend(conn, "test:plan", mode="real", days=0, record_day="2026-12-11",
+                               runtime_settings={"display_tz": tz, "display_timezone": "Asia/Shanghai",
+                                                 "median_window_days": 30})
+        assert {item["post_id"] for item in detail["records"]} == {"1", "2"}
+        assert trend["daily_ranges"]["ask"]["2026-12-11"]["high"] == 120
         pulse = _market_pulse(conn, "real", tz, now, catalog)
+        assert pulse["bargains"][0]["link"] == "https://example.com/0"
         assert [d["count"] for d in pulse["days"]] == [0, 0, 0, 0, 0, 2, 1]
         assert pulse["hot"][0]["value"] == 3
         assert pulse["movers"][0]["value"] == -20
         assert pulse["bargains"][0]["value"] == 90
         conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(trade_status="closed"))
         assert _market_pulse(conn, "real", tz, now, catalog)["bargains"] == []
+        assert list_skus(conn, mode="real")[0]["active_low"] == 100
         demo = _market_pulse(conn, "demo", tz, now, catalog)
         assert demo["hot"][0]["value"] == 1
         assert not demo["movers"] and not demo["bargains"]

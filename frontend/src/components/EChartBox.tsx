@@ -1,68 +1,36 @@
-import { useEffect, useRef } from "react";
-import * as echarts from "echarts/core";
-import { LineChart, PieChart, ScatterChart } from "echarts/charts";
-import {
-  DataZoomComponent,
-  GridComponent,
-  LegendComponent,
-  TooltipComponent,
-} from "echarts/components";
-import { CanvasRenderer } from "echarts/renderers";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import type { EChartsCoreOption } from "echarts/core";
 
-echarts.use([
-  ScatterChart,
-  LineChart,
-  PieChart,
-  GridComponent,
-  TooltipComponent,
-  LegendComponent,
-  DataZoomComponent,
-  CanvasRenderer,
-]);
+const ChartCanvas = lazy(() => import("./ChartCanvas"));
+export type RadarChartOption = EChartsCoreOption;
 
-export type RadarChartOption = echarts.EChartsCoreOption;
-
-interface EChartBoxProps {
+export interface EChartBoxProps {
   option: RadarChartOption;
   height?: number;
   onPointClick?: (params: unknown) => void;
 }
 
-export function EChartBox({ option, height = 340, onPointClick }: EChartBoxProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
-  const onPointClickRef = useRef(onPointClick);
-  onPointClickRef.current = onPointClick;
-
+// 先显示报价和明细，图表即将进入视口时再加载绘图库。离开视口保留缩放和图例状态。
+export function EChartBox(props: EChartBoxProps) {
+  const root = useRef<HTMLDivElement>(null);
+  const [ready, setReady] = useState(false);
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const chart = echarts.init(el, undefined, { renderer: "canvas" });
-    chartRef.current = chart;
-
-    const handleClick = (params: unknown) => {
-      onPointClickRef.current?.(params);
-    };
-    chart.on("click", handleClick);
-
-    const ro = new ResizeObserver(() => {
-      chart.resize();
-    });
-    ro.observe(el);
-
-    return () => {
-      ro.disconnect();
-      chart.off("click", handleClick);
-      chart.dispose();
-      chartRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (chartRef.current) {
-      chartRef.current.setOption(option, { notMerge: true });
+    if (!root.current || typeof IntersectionObserver === "undefined") {
+      setReady(true);
+      return;
     }
-  }, [option]);
-
-  return <div ref={containerRef} style={{ width: "100%", height: `${height}px` }} />;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) {
+        setReady(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "180px" });
+    observer.observe(root.current);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={root} style={{height: props.height ?? 340, minWidth: 0}}>
+    {ready && <Suspense fallback={<div className="empty-state">加载图表中…</div>}>
+      <ChartCanvas {...props} />
+    </Suspense>}
+  </div>;
 }

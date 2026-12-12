@@ -420,6 +420,15 @@ def test_overview_returns_full_alert_keys_beyond_alerts_page_limit(tmp_path, mon
         paged = client.get("/api/alerts?mode=real").json()
         assert len(paged["items"]) == 100
         assert paged["unread_count"] == 105
+        # 先按目标过滤再分页，验证不在首屏的用户和双重命中去重。
+        url = "/api/alerts/matching?mode=real"
+        targets = {"users": ["u0"], "skus": []}
+        matched = client.post(url, json=targets).json()
+        assert matched["total"] == 1 and matched["items"][0]["creator"] == "u0"
+        targets["skus"] = ["dmit:lax-eb-wee"]
+        last = client.post(url + "&offset=100", json=targets).json()
+        assert last["total"] == 105 and len(last["items"]) == 5
+        assert client.post(url, json={"users": [], "skus": []}).json()["total"] == 0
 
 
 def test_postgres_url_create_handles_special_chars_in_password(monkeypatch):
@@ -701,7 +710,7 @@ def test_skus_compare_route_validation_cache_and_alignment(tmp_path, monkeypatch
                     "creator": "u1",
                     "category": "trade",
                     "pub_date": "2026-06-01T10:00:00+00:00",
-                    "title": "【出】DMIT LAX.EB.WEE 溢价100出",
+                    "title": "【出】DMIT LAX.EB.WEE 2核 4GB内存 溢价100出",
                     "description": "",
                     "link": "https://www.nodeseek.com/post-c1-1",
                 },
@@ -763,6 +772,8 @@ def test_skus_compare_route_validation_cache_and_alignment(tmp_path, monkeypatch
         assert r_cmp1.status_code == 200
         d1 = r_cmp1.json()
         assert [s["sku_key"] for s in d1["series"]] == ["dmit:lax-eb-wee", "bwh:biggerbox-pro"]
+        assert d1["series"][0]["spec"]["text"] == "2核 · 4GB内存"
+        assert d1["series"][1]["spec"] is None
         assert d1["series"][0]["ask_median"] == 120.0
         assert d1["series"][0]["delta_cny"] == 40.0
         assert d1["series"][1]["ask_median"] == 90.0

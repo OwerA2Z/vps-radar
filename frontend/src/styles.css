@@ -4083,3 +4083,99 @@ body:has(.trend-picker[open]) { overflow: hidden; }
 .watchlist-card-metrics .vendor-metric-val { font-variant-numeric: tabular-nums; }
 .watchlist-card-head .btn { min-width: 36px; justify-content: center; }
 .pulse-ranking p { text-wrap: balance; }
+
+/* 行情参考与全局搜索沿用当前主题。 */
+.compare-check { display:flex; gap:6px; align-items:center; min-height:36px; color:var(--text-secondary); font-size:13px; }
+.quote-panel, .quick-search {
+  color:var(--text-secondary); background:var(--bg-surface-2); padding:16px;
+  border:1px solid var(--border-subtle); border-radius:14px; font-size:13px;
+}
+.quote-panel { margin:12px 0; line-height:1.75; }
+.quote-head, .quick-row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.quote-head { flex-wrap:wrap; }
+.quote-head strong, .quote-grid b { color:var(--text-primary); }
+.quote-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin:10px 0; gap:6px; }
+.quote-grid b { display:block; font:600 17px/1.6 var(--font-mono); overflow-wrap:anywhere; }
+.quote-rank { margin-top:6px; color:var(--accent-cyan); }
+.quote-rank meter { display:block; width:100%; }
+#daily-records { scroll-margin-top:140px; }
+.quick-search { width:min(540px,94vw); max-height:75dvh; margin:10dvh auto auto; background:var(--bg-surface); }
+.quick-search::backdrop { background:#06182088; }
+.quick-search .quote-head { margin-bottom:12px; }
+.quick-search input { flex:1; min-width:0; font-size:16px; color:var(--text-primary); background:transparent; border:none; padding:9px 4px; }
+.quick-row { width:100%; background:transparent; border:0; color:var(--text-primary); padding:13px 10px; border-radius:8px; cursor:pointer; overflow-wrap:anywhere; text-align:left; }
+.quick-row small { color:var(--text-secondary); }
+.quick-row:hover,.quick-row:focus-visible { background:var(--bg-hover); }
+@media(max-width:1100px) { .quick-open span { display:none; } }
+@media(max-width:680px) {
+  .quick-open { margin-left:auto; padding:9px; }
+  .quick-search { width:100%; height:100dvh; max-width:none; max-height:none; margin:0; border-radius:0; }
+  .quote-panel { padding:10px; font-size:12px; }
+  .quote-grid b { font-size:15px; }
+  .quote-head { gap:5px; }
+}
+
+/* 关注价格规则、商家概况和交易画像 */
+.price-rule { display:flex; gap:8px; align-items:end; flex-wrap:wrap; margin-top:10px; }
+.price-rule label { font-size:12px; color:var(--text-secondary); flex:1 1 120px; }
+.price-rule input, .share-copy {
+  display:block; width:100%; min-width:0; margin-top:4px; padding:7px 10px;
+  color:var(--text-primary); background:var(--bg-surface-2);
+  border:1px solid var(--border-strong); border-radius:8px; font-size:16px;
+}
+.vendor-overview summary { cursor:pointer; font-size:13px; color:var(--text-secondary); }
+.vendor-overview strong { color:var(--text-primary); }
+.vendor-line {
+  display:grid; grid-template-columns:minmax(0,1fr) 56px 92px;
+  align-items:center; width:100%; padding:12px 0; text-align:right;
+  font-size:13px; color:var(--text-secondary); background:none;
+  border:0; border-bottom:1px solid var(--border-subtle);
+}
+.vendor-line span:first-child { text-align:left; overflow-wrap:anywhere; }
+.vendor-line small { display:block; color:var(--text-secondary); }
+.vendor-overview > small { display:block; margin-top:12px; color:var(--text-secondary); }
+button.vendor-line { cursor:pointer; color:var(--text-primary); }
+button.vendor-line:hover, .vendor-line[aria-pressed=true] { color:var(--accent-cyan); background:var(--bg-surface-2); }
+.user-activity { font-size:13px; color:var(--text-secondary); line-height:1.75; overflow-wrap:anywhere; }
+.user-activity p { margin:8px 0; }
+.user-activity .quote-head { margin-top:5px; }
+
+/* 数据健康：异常数量可直达审核列表，窄屏以一帖一卡展示。 */
+.health-summary {
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:12px;
+}
+.health-summary > * {
+  display:grid; align-content:start; gap:6px; background:var(--bg-surface-2); color:var(--text-secondary);
+  border:1px solid var(--border-subtle); padding:14px; border-radius:10px; text-align:left; font:inherit; font-size:13px;
+}
+.health-summary strong { color:var(--text-primary); font:600 19px var(--font-mono); }
+.health-summary small { font-size:12px; line-height:1.5; }
+.health-summary button { cursor:pointer; color:var(--accent-cyan); }
+.health-summary button:hover { border-color:var(--accent-cyan); }
+.health-summary button small { color:var(--text-secondary); }
+.quality-review { scroll-margin-top:120px; min-width:0; }
+.quality-review .quality-scopes { display:flex; flex-wrap:wrap; max-width:100%; }
+.quality-review .tag-row { margin:6px 0; }
+.quality-review td:last-child .btn { margin:3px; }
+@media(max-width:1024px) {
+  .health-summary { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .health-summary > * { padding:11px; }
+  .quality-review table,.quality-review tbody { display:block; }
+  .quality-review thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden; }
+  .quality-review tbody tr {
+    display:grid; grid-template-columns:1fr auto; gap:9px; padding:12px; margin-top:10px;
+    border-radius:10px; border:1px solid var(--border-subtle); background:var(--bg-surface-2);
+  }
+  .quality-review .data-table tbody td {
+    display:block; min-width:0; border:0; padding:0; white-space:normal; overflow-wrap:anywhere;
+  }
+  .quality-review td:nth-child(3),.quality-review td:nth-child(7) { grid-column:1/-1; }
+  .quality-review td:nth-child(6) { grid-column:1/-1; }
+  .quality-review td:last-child .btn,.quality-scopes button { min-height:38px; }
+  .quality-review td:first-child,.quality-review td:nth-child(5) { align-self:center; }
+}
+.quality-complete {
+  display:flex; gap:6px 16px; flex-wrap:wrap; justify-content:space-between;
+  font-size:13px; color:var(--text-secondary); margin:16px 0;
+}
+.quality-complete strong { color:var(--text-primary); }

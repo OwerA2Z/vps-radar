@@ -1,3 +1,4 @@
+import { QuickSearch } from "./components/QuickSearch";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, useLayoutEffect, useSyncExternalStore } from "react";
 import {
   Activity,
@@ -93,6 +94,8 @@ const MANAGED_QUERY_KEYS = [
   "user",
   "calc_sku",
   "compare",
+  "market_source",
+  "market_metric",
 ] as const;
 
 interface UrlRouteState {
@@ -206,7 +209,13 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
   const tabStrip = useRef<HTMLDivElement>(null);
-  const [mode, setMode] = useState<DataMode>("all");
+  // 分享参数仅在进入链接时读取，避免切换页面后沿用过期的筛选条件。
+  const [sharedMetric] = useState(() => initialRouteRef.current?.tab === "trends" &&
+    new URLSearchParams(window.location.search).get("market_metric") === "ask_price");
+  const [mode, setMode] = useState<DataMode>(() => {
+    const source = new URLSearchParams(window.location.search).get("market_source");
+    return initialRouteRef.current?.tab === "trends" && (source === "demo" || source === "real") ? source : "all";
+  });
   const [preference, setPreference] = useState<ThemePreference>(readStoredTheme);
   // DOM 与图表使用同一份实际配色，固定主题不随系统变化。
   const theme = useSyncExternalStore(subscribeSystemTheme, () => resolveTheme(preference), () => resolveTheme(preference));
@@ -649,6 +658,7 @@ export default function App() {
   };
 
   const handleClearDemo = async () => {
+    if (!window.confirm("清空全部演示帖子及其行情记录？此操作无法撤销，真实数据不受影响。")) return;
     setDemoBusy(true);
     try {
       const res = await api.clearDemo();
@@ -838,6 +848,10 @@ export default function App() {
             </div>
           </div>
 
+          {servicesLoaded && <QuickSearch key={effectiveMode} mode={effectiveMode}
+            plans={resolveTabAccessState("trends", servicesStatus) === "ok"}
+            people={resolveTabAccessState("traders", servicesStatus) === "ok" && resolveTabAccessState("timeline", servicesStatus) === "ok"}
+            openSku={navigateToSku} openUser={navigateToUser} />}
           <button
             type="button"
             className="btn mobile-tools"
@@ -1156,6 +1170,7 @@ export default function App() {
                       initialVendor={trendVendor}
                       initialSkuKey={trendSku}
                       initialDays={trendDays}
+                      initialMetric={sharedMetric ? "ask_price" : "net_premium"}
                       initialCompareSkus={trendCompareSkus}
                       refreshKey={refreshKey}
                       prefsVersion={prefsVersion}
@@ -1197,7 +1212,7 @@ export default function App() {
                   )}
 
                   {activeTab === "watchlist" && (
-                    <WatchlistTab
+                    <WatchlistTab key={effectiveMode + String(watchlistCap?.use_server_storage)}
                       mode={effectiveMode}
                       publicMode={publicMode}
                       watchlistCap={watchlistCap}

@@ -36,8 +36,8 @@ import type {
   NotifyTestPayload,
   NotifyTestResponse,
   OverviewResponse,
-  ParserIssueScope,
   ParserQualityResponse,
+  ReviewIssue,
   ParserTestPayload,
   ParserTestResponse,
   PriceMetric,
@@ -549,6 +549,7 @@ export const api = {
       metric,
       days: String(days),
     });
+    if (days === 7) qs.set("calendar_week", "true");
     return requestJson(`/api/skus/compare?${qs.toString()}`, { signal });
   },
 
@@ -557,9 +558,15 @@ export const api = {
     mode: DataMode,
     metric: PriceMetric,
     days: TrendDays = 90,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    recordDay?: string
   ): Promise<SkuTrendResponse> {
     const qs = new URLSearchParams({ mode, metric, days: String(days) });
+    if (days === 7) qs.set("calendar_week", "true");
+    if (recordDay) {
+      qs.set("record_day", recordDay);
+      qs.set("limit", "2000");
+    }
     return requestJson(`/api/skus/${encodeURIComponent(skuKey)}/trend?${qs.toString()}`, { signal });
   },
 
@@ -628,6 +635,12 @@ export const api = {
       `/api/users/${encodeURIComponent(creator)}?mode=${encodeURIComponent(mode)}`,
       { signal }
     );
+  },
+
+  matchingAlerts(mode: DataMode, skus: string[], users: string[], offset: number, signal: AbortSignal) {
+    return requestJson<{items: AlertItem[]; total: number}>(`/api/alerts/matching?mode=${mode}&offset=${offset}`, {
+      method: "POST", body: JSON.stringify({ skus, users }), signal,
+    });
   },
 
   getAlerts(
@@ -777,7 +790,8 @@ export const api = {
     params: {
       days?: number;
       isDemo?: number;
-      issue?: ParserIssueScope;
+      issue?: ReviewIssue;
+      offset?: number;
       limit?: number;
     } = {},
     signal?: AbortSignal
@@ -786,6 +800,7 @@ export const api = {
     if (params.days !== undefined) qs.set("days", String(params.days));
     if (params.isDemo !== undefined) qs.set("is_demo", String(params.isDemo));
     if (params.issue) qs.set("issue", params.issue);
+    if (params.offset) qs.set("offset", String(params.offset));
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
     return requestJson(`/api/admin/parser/quality?${qs.toString()}`, { signal });
   },

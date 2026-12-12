@@ -115,6 +115,8 @@ def test_sync_rss_etag_304_and_skip_unchanged_recompute(tmp_path, monkeypatch):
     r2 = collector.sync_rss_once(db_path=db_path, rss_url="https://rss.example.test/")
     assert r2["status"] == "ok"
     assert r2["not_modified"] is True
+    with get_conn(db_path) as conn:
+        assert collector.sync_outcomes(conn) == [True, True]
     assert captured_headers[1].get("If-None-Match") == '"etag-v1"'
     assert captured_headers[1].get("If-Modified-Since") == "Fri, 04 Dec 2026 10:00:00 GMT"
     assert parse_calls == ["70001"]
