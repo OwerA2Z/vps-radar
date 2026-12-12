@@ -135,18 +135,9 @@ export const MarketDigestCard: React.FC<MarketDigestCardProps> = ({
       <div className="panel-header">
         <div className="panel-title">
           <Newspaper size={16} color="var(--accent-cyan)" />
-          行情简报（日报 / 周报）
-          {current && (
-            <span className={`badge ${current.source === "llm" ? "badge-info" : "badge-neutral"}`}>
-              {current.source === "llm" ? (
-                <>
-                  <Sparkles size={11} />
-                  AI 润色{current.ai_model ? ` · ${current.ai_model}` : ""}
-                </>
-              ) : (
-                "规则统计"
-              )}
-            </span>
+          行情简报
+          {current?.source === "llm" && (
+            <span className="badge badge-info"><Sparkles size={11} /> AI 辅助整理</span>
           )}
         </div>
 
@@ -209,7 +200,7 @@ export const MarketDigestCard: React.FC<MarketDigestCardProps> = ({
         </div>
       ) : !current ? (
         <div className="empty-box" style={{ padding: "18px 12px" }}>
-          暂无已生成的{period === "daily" ? "行情日报" : "行情周报"}。管理员可在「管理后台 → 常规设置」中一键生成或开启定时生成。
+          暂无{period === "daily" ? "行情日报" : "行情周报"}。
         </div>
       ) : (
         <div className="digest-card-content">

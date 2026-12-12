@@ -235,7 +235,7 @@ export function WatchlistTab({
     const k = `sku:${skuKey}`;
     if (busyKey === k) return;
     if (!writeGuard.allowed) {
-      onNotify(writeGuard.reason || "当前关注列表存储来源未就绪，已暂停写入", true);
+      onNotify(writeGuard.reason || "请先刷新关注列表", true);
       return;
     }
     if (useLocalWatchlist) {
@@ -247,12 +247,12 @@ export function WatchlistTab({
         onPrefsChanged();
         onNotify(`已取消关注机型 ${skuKey}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "取消关注机型失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "取消关注机型失败，请检查浏览器存储权限", true);
       }
       return;
     }
     if (!effectiveCap.can_delete) {
-      onNotify("移除关注接口当前未开放写入权限", true);
+      onNotify("暂时无法取消关注", true);
       return;
     }
     setBusyKey(k);
@@ -272,7 +272,7 @@ export function WatchlistTab({
     const k = `user:${creator}`;
     if (busyKey === k) return;
     if (!writeGuard.allowed) {
-      onNotify(writeGuard.reason || "当前关注列表存储来源未就绪，已暂停写入", true);
+      onNotify(writeGuard.reason || "请先刷新关注列表", true);
       return;
     }
     if (useLocalWatchlist) {
@@ -284,12 +284,12 @@ export function WatchlistTab({
         onPrefsChanged();
         onNotify(`已取消关注用户 ${creator}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "取消关注用户失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "取消关注用户失败，请检查浏览器存储权限", true);
       }
       return;
     }
     if (!effectiveCap.can_delete) {
-      onNotify("移除关注接口当前未开放写入权限", true);
+      onNotify("暂时无法取消关注", true);
       return;
     }
     setBusyKey(k);
@@ -361,7 +361,7 @@ export function WatchlistTab({
   const handleImportSubmit = async () => {
     if (importBusy) return;
     if (!writeGuard.allowed) {
-      const msg = writeGuard.reason || "当前关注列表存储来源未对齐，已拒绝导入写入";
+      const msg = writeGuard.reason || "请先刷新关注列表再导入";
       setImportError(msg);
       onNotify(msg, true);
       return;
@@ -387,7 +387,7 @@ export function WatchlistTab({
           `已完成本地偏好${importMode === "replace" ? "覆盖" : "合并"}导入：${updated.skus.size} 机型 / ${updated.users.size} 用户`
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "写入浏览器本地存储失败";
+        const msg = err instanceof Error ? err.message : "无法在此浏览器保存关注列表";
         setImportError(msg);
         onNotify(msg, true);
       }
@@ -395,7 +395,7 @@ export function WatchlistTab({
     }
 
     if (!effectiveCap.can_import) {
-      const msg = "批量导入关注列表接口当前未开放写入权限";
+      const msg = "暂时无法导入关注列表";
       setImportError(msg);
       onNotify(msg, true);
       return;
@@ -425,7 +425,7 @@ export function WatchlistTab({
       setImportText("");
       onPrefsChanged();
       onNotify(
-        `已完成服务端关注列表${importMode === "replace" ? "覆盖" : "合并"}导入：${res.imported_skus} 机型 / ${res.imported_users} 用户`
+        `关注列表已完成${importMode === "replace" ? "覆盖" : "合并"}导入：${res.imported_skus} 机型 / ${res.imported_users} 用户`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "导入关注列表失败";
@@ -443,10 +443,8 @@ export function WatchlistTab({
         <div className="panel-header" style={{ marginBottom: importOpen ? 14 : 0 }}>
           <div className="panel-title">
             <Star size={16} color="var(--accent-amber)" fill="var(--accent-amber)" />
-            我的关注统一看板
-            <span className="badge badge-info">
-              {useLocalWatchlist ? "浏览器本地存储" : "服务端持久化存储"}
-            </span>
+            我的关注
+            {useLocalWatchlist && <span className="badge badge-info">仅保存在此浏览器</span>}
             <span className="badge badge-neutral mono">
               {watchedSkuKeys.length} 机型 · {watchedUserNames.length} 用户 · {relatedAlerts.length} 预警
             </span>
@@ -476,7 +474,7 @@ export function WatchlistTab({
                   ? writeGuard.reason || undefined
                   : canImportCurrent
                     ? undefined
-                    : "批量导入关注列表接口当前未开放写入权限"
+                    : "暂时无法导入关注列表"
               }
               onClick={() => {
                 setImportOpen((v) => !v);
@@ -509,7 +507,7 @@ export function WatchlistTab({
               onClick={() => setReloadTick((t) => t + 1)}
             >
               <RefreshCw size={12} />
-              重新拉取服务端列表
+              刷新列表
             </button>
           </div>
         )}
@@ -517,7 +515,7 @@ export function WatchlistTab({
         {importOpen && (
           <div className="watchlist-import-box">
             <div className="panel-header" style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>导入关注与偏好配置（version: 1）</div>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>导入关注与偏好</div>
               <div className="tag-row">
                 <div className="segmented">
                   <button
@@ -555,7 +553,7 @@ export function WatchlistTab({
             <textarea
               className="text-input admin-textarea mono"
               rows={5}
-              placeholder='粘贴 JSON 内容，例如：{"version":1,"watched_skus":["dmit:lax-eb-wee"],"watched_users":["seller_a"],"read_alerts":[]}'
+              placeholder="粘贴之前导出的 JSON 内容"
               value={importText}
               onChange={(e) => {
                 setImportText(e.target.value);
@@ -594,7 +592,7 @@ export function WatchlistTab({
       </div>
 
       {loading ? (
-        <div className="panel empty-state">正在聚合关注数据与相关预警...</div>
+        <div className="panel empty-state">正在加载关注列表…</div>
       ) : (
         <>
           {/* 1. 已关注机型卡片 */}
@@ -628,7 +626,7 @@ export function WatchlistTab({
                           className="btn btn-ghost btn-sm"
                           disabled={busyKey === `sku:${sk}` || !canDeleteCurrent}
                           title={
-                            canDeleteCurrent ? "取消关注" : "移除关注接口当前未开放写入权限"
+                            canDeleteCurrent ? "取消关注" : "暂时无法取消关注"
                           }
                           onClick={() => void handleUnwatchSku(sk)}
                         >
@@ -695,7 +693,7 @@ export function WatchlistTab({
 
             {watchedUserNames.length === 0 ? (
               <div className="empty-state">
-                尚未关注任何交易用户，可在「倒手特征雷达榜」或「查人时间线」点击关注。
+                尚未关注任何交易用户，可在「倒手雷达榜」或「查人时间线」点击关注。
               </div>
             ) : (
               <div className="watchlist-card-grid">
@@ -722,7 +720,7 @@ export function WatchlistTab({
                           disabled={busyKey === `user:${creator}` || !canDeleteCurrent}
                           onClick={() => void handleUnwatchUser(creator)}
                           title={
-                            canDeleteCurrent ? "取消关注" : "移除关注接口当前未开放写入权限"
+                            canDeleteCurrent ? "取消关注" : "暂时无法取消关注"
                           }
                         >
                           <Trash2 size={13} />

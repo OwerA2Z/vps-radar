@@ -25,10 +25,10 @@ interface CalculatorTabProps {
 }
 
 function fxSourceBadgeText(source: CalculatorMetaResponse["fx_source"] | undefined): string {
-  if (source === "db") return "后台自定义汇率";
-  if (source === "env") return "环境变量汇率";
-  if (source === "error") return "汇率回退默认";
-  return "系统默认汇率";
+  if (source === "db") return "自定义汇率";
+  if (source === "env") return "预设汇率";
+  if (source === "error") return "汇率加载失败，使用默认值";
+  return "默认汇率";
 }
 
 function formatBaselineLabel(summary: SkuSummary | null): string {
@@ -36,10 +36,10 @@ function formatBaselineLabel(summary: SkuSummary | null): string {
   if (summary.baseline_fallback === "ineligible") return "非标准机型";
   if (summary.baseline_window_days && summary.baseline_window_days > 0) {
     return summary.baseline_fallback === "90d"
-      ? `${summary.baseline_window_days}D 基准（已回退）`
-      : `${summary.baseline_window_days}D 基准`;
+      ? `${summary.baseline_window_days} 天参考价（扩大范围）`
+      : `${summary.baseline_window_days} 天参考价`;
   }
-  return summary.baseline_fallback === "all" ? "全历史基准（已回退）" : "全历史基准";
+  return summary.baseline_fallback === "all" ? "全部历史（扩大范围）" : "全部历史";
 }
 
 export function CalculatorTab({
@@ -84,7 +84,7 @@ export function CalculatorTab({
       })
       .catch((err) => {
         if (isAbortError(err)) return;
-        onNotify(err instanceof Error ? err.message : "加载计算器元数据失败", true);
+        onNotify(err instanceof Error ? err.message : "计算器加载失败", true);
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -234,8 +234,8 @@ export function CalculatorTab({
         label: "样本不足",
         badgeClass: "badge-neutral",
         desc: selectedSkuKey
-          ? `该机型当前（${baselineLabel}）有效卖盘基准样本不足（< 2 条），暂无法自动定级。`
-          : "选择上方 SKU 预设并填写卖家一口价，可自动对比市场卖盘基准净溢价中位数。",
+          ? `该机型当前（${baselineLabel}）挂单不足 2 条，暂时无法比较。`
+          : "选择机型并填写卖家一口价，即可与同款挂单的净溢价中位数对比。",
         diff: null as number | null,
         marketMedian: med ?? null,
         sampleCnt,
@@ -314,7 +314,7 @@ export function CalculatorTab({
         <div className="panel-header">
           <div className="panel-title">
             <Calculator size={16} color="var(--accent-cyan)" />
-            残值 & 溢价评估计算器
+            残值计算器
           </div>
           <span className="badge badge-info">
             {loading ? (
@@ -328,7 +328,7 @@ export function CalculatorTab({
         </div>
 
         <div className="admin-field" style={{ marginBottom: 14 }}>
-          <label htmlFor="calc-sku-select">选择热门机型预设（自动填充官方续费与周期，并联动市场基准）</label>
+          <label htmlFor="calc-sku-select">选择机型，自动填写续费金额和周期</label>
           <select
             id="calc-sku-select"
             className="select-input"
@@ -461,7 +461,7 @@ export function CalculatorTab({
         )}
         {calc.capped && (
           <div className="admin-inline-info" style={{ marginBottom: 12 }}>
-            剩余天数已按 2 倍计费周期上限（{calc.cycleDays * 2} 天）封顶，与后端解析口径一致。
+            剩余天数已按 2 倍计费周期上限（{calc.cycleDays * 2} 天）封顶。
           </div>
         )}
 
@@ -469,7 +469,7 @@ export function CalculatorTab({
         <div className="calc-copy-box">
           <div className="panel-header" style={{ marginBottom: 8 }}>
             <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              论坛挂单残值文案模板（兼容本雷达解析器标准格式）
+              挂单文案
             </span>
             <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleCopyListing()}>
               <Copy size={13} />
@@ -569,7 +569,7 @@ export function CalculatorTab({
           {marketSummary && (
             <div className="stat-strip" style={{ marginBottom: 0 }}>
               <div className="stat-mini">
-                <div className="stat-mini-label">市场卖盘基准中位数（{baselineLabel}）</div>
+                <div className="stat-mini-label">挂单净溢价中位数（{baselineLabel}）</div>
                 <div className="stat-mini-value mono" style={{ color: "var(--accent-cyan)" }}>
                   {formatCny(marketSummary.median_ask_premium_cny, true)}
                 </div>
@@ -593,7 +593,7 @@ export function CalculatorTab({
                 </div>
               </div>
               <div className="stat-mini">
-                <div className="stat-mini-label">基准有效样本</div>
+                <div className="stat-mini-label">参考挂单数</div>
                 <div className="stat-mini-value mono">
                   {marketSummary.baseline_sample_count ?? 0} 条
                 </div>

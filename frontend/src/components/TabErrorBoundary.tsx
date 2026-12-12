@@ -16,7 +16,7 @@ function formatBoundaryMessage(error: Error): string {
   if (
     /dynamically imported module|loading chunk|failed to fetch|importing a module script/i.test(raw)
   ) {
-    return "视图模块加载失败，可能是网络波动或站点刚发布了新版本，请重新加载页面。";
+    return "请刷新页面后重试。";
   }
   return raw || "当前视图渲染发生意外错误，可切换其他标签页或重新加载页面。";
 }
@@ -52,7 +52,7 @@ export class TabErrorBoundary extends Component<TabErrorBoundaryProps, TabErrorB
             <div className="boot-state-icon error">
               <AlertCircle size={24} />
             </div>
-            <h2 className="boot-state-title">页面模块加载异常</h2>
+            <h2 className="boot-state-title">页面加载失败</h2>
             <p className="boot-state-desc">{this.state.errorMessage}</p>
             <button
               type="button"

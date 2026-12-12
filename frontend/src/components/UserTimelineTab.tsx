@@ -153,18 +153,18 @@ export function UserTimelineTab({
         onWatchChanged?.();
         onNotify(nextWatched ? `已关注用户 ${creator}` : `已取消关注用户 ${creator}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "保存用户关注状态失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "保存用户关注状态失败，请检查浏览器存储权限", true);
       }
       return;
     }
 
     const nextWatched = !isWatched;
     if (nextWatched && !effectiveWatchlistCap.can_create) {
-      onNotify("添加关注接口当前未开放写入权限", true);
+      onNotify("暂时无法添加关注", true);
       return;
     }
     if (!nextWatched && !effectiveWatchlistCap.can_delete) {
-      onNotify("移除关注接口当前未开放写入权限", true);
+      onNotify("暂时无法取消关注", true);
       return;
     }
     setWatchBusy(true);
@@ -244,7 +244,7 @@ export function UserTimelineTab({
               <input
                 className="text-input"
                 style={{ width: "100%", paddingLeft: 32 }}
-                placeholder="输入 NodeSeek 用户名查成分与交易时间线..."
+                placeholder="输入 NodeSeek 用户名"
                 value={inputVal}
                 onFocus={() => setShowDropdown(true)}
                 onBlur={() => window.setTimeout(() => setShowDropdown(false), 180)}
@@ -297,7 +297,7 @@ export function UserTimelineTab({
       </div>
 
       {loading ? (
-        <div className="panel empty-state">正在加载用户画像与历史时间线...</div>
+        <div className="panel empty-state">正在加载交易记录…</div>
       ) : profileError ? (
         <div className="panel empty-state">加载用户档案失败：{profileError}</div>
       ) : !activeData || !profile ? (
@@ -320,8 +320,8 @@ export function UserTimelineTab({
                   title={
                     !canToggleWatch
                       ? isWatched
-                        ? "移除关注接口当前未开放写入权限"
-                        : "添加关注接口当前未开放写入权限"
+                        ? "暂时无法取消关注"
+                        : "暂时无法添加关注"
                       : undefined
                   }
                 >
@@ -357,10 +357,10 @@ export function UserTimelineTab({
               {/* 四维可解释拆解条 */}
               <div className="breakdown-list">
                 {[
-                  { label: "同机低收高出闭环分", val: profile.breakdown.flip_score, max: 40 },
+                  { label: "同款低买高卖", val: profile.breakdown.flip_score, max: 40 },
                   { label: "交易帖占全站发帖比", val: profile.breakdown.ratio_score, max: 20 },
                   { label: "近 30 天出货频次", val: profile.breakdown.freq_score, max: 20 },
-                  { label: "相对同 SKU 溢价偏离度", val: profile.breakdown.premium_score, max: 20 },
+                  { label: "与同款溢价的差距", val: profile.breakdown.premium_score, max: 20 },
                 ].map((dim) => (
                   <div key={dim.label}>
                     <div className="breakdown-item-head">
@@ -400,7 +400,7 @@ export function UserTimelineTab({
             <div className="panel-header">
               <div className="panel-title">
                 <Repeat size={16} color="var(--accent-rose)" />
-                同机低收高出配对记录
+                同款低买高卖记录
                 <span className="badge badge-high mono">{activeData.flip_pairs.length} 组</span>
               </div>
               {profile.est_profit_cny > 0 && (
@@ -411,7 +411,7 @@ export function UserTimelineTab({
             </div>
 
             {activeData.flip_pairs.length === 0 ? (
-              <div className="empty-state">未检测到该用户在 30 天内的同 SKU 低收高出记录。</div>
+              <div className="empty-state">近 30 天暂无同款低买高卖记录。</div>
             ) : (
               <div className="flip-grid">
                 {activeData.flip_pairs.map((fp) => {
@@ -505,7 +505,7 @@ export function UserTimelineTab({
                                   : "badge-neutral"
                             }`}
                           >
-                            {item.direction === "sell" ? "出 Ask" : item.direction === "buy" ? "收 Bid" : "交易"}
+                            {item.direction === "sell" ? "挂单" : item.direction === "buy" ? "求购" : "交易"}
                           </span>
                         )}
                         {item.trade_status === "closed" && (

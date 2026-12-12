@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
-  Sparkles,
   Star,
   Sun,
   Trash2,
@@ -348,7 +347,7 @@ export default function App() {
               return;
             }
             setServicesSyncWarning(
-              "服务端最新访问策略尚未完全同步到当前节点，请点击右侧按钮重新拉取。"
+              "访问设置尚未更新，请重试。"
             );
             setServicesLoaded(true);
             return;
@@ -377,9 +376,7 @@ export default function App() {
           }
           if (minServiceRevisionRef.current > 0) {
             setServicesSyncWarning(
-              err instanceof Error
-                ? `服务策略同步未完成（${err.message}），请点击重新拉取。`
-                : "服务策略同步未完成，请点击重新拉取。"
+              "访问设置尚未更新，请重试。"
             );
           }
           setServicesLoaded(true);
@@ -481,7 +478,7 @@ export default function App() {
       setSyncPending(true);
       setSyncTrackUnmatched(false);
       setSyncPendingNotice(
-        "服务端已有 RSS 同步任务正在后台执行中，结果待确认。请勿重复提交，点击「刷新状态」查看最新进度。"
+        "行情正在更新，请勿重复提交。可点击「刷新状态」查看进度。"
       );
     } else {
       setSyncPending(false);
@@ -510,11 +507,11 @@ export default function App() {
         setSyncTrackUnmatched(false);
         setSyncPendingNotice(null);
         if (res.lease_lost) {
-          notify("RSS 同步任务租约已失效，已跳过陈旧写回，请稍后重试。", true);
+          notify("本次更新已过期，结果未保存。请稍后重试。", true);
         } else if (res.status === "ok") {
-          notify(`RSS 同步完成：拉取 ${res.fetched} 帖，新增 ${res.added} 帖，解析交易 ${res.parsed_trades} 条。`);
+          notify(`行情已更新：共获取 ${res.fetched} 帖，新增 ${res.added} 帖，识别出交易 ${res.parsed_trades} 条。`);
         } else {
-          notify(`RSS 同步失败：${res.error || "请检查服务端日志"}`, true);
+          notify(`行情更新失败：${res.error || "请稍后重试"}`, true);
         }
         bumpAll();
       } catch (err) {
@@ -528,22 +525,22 @@ export default function App() {
           }
           const notice =
             err.status === 409
-              ? "服务端已有 RSS 同步任务正在后台执行中，请勿重复提交，点击「刷新状态」核对最新进度。"
-              : "RSS 同步请求等待超时，后台任务可能仍在执行中，结果待确认。请勿重复提交，点击「刷新状态」核对本次提交的精确状态。";
+              ? "行情正在更新，请勿重复提交。可点击「刷新状态」查看进度。"
+              : "等待超时，行情可能仍在更新。请先点击「刷新状态」，不要重复提交。";
           setSyncPendingNotice(notice);
           notify(
             err.status === 409
-              ? "已有 RSS 同步任务在后台执行中，请勿重复提交"
-              : "RSS 同步仍在后台执行，结果待确认，请勿重复提交"
+              ? "行情正在更新，请勿重复提交"
+              : "尚未确认更新结果，请勿重复提交"
           );
           return;
         }
         if (onError) {
-          onError(err, "RSS 同步异常");
+          onError(err, "行情更新异常");
         } else if (err instanceof ApiError && err.status === 401) {
           notify(err.message || "该操作需要管理员权限，请先前往「管理后台」登录", true);
         } else {
-          notify(err instanceof Error ? err.message : "RSS 同步异常", true);
+          notify(err instanceof Error ? err.message : "行情更新异常", true);
         }
       } finally {
         setSyncing(false);
@@ -568,18 +565,18 @@ export default function App() {
               setSyncPending(true);
               setSyncTrackUnmatched(false);
               setSyncPendingNotice(
-                "本次 RSS 同步任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+                "行情正在更新，请勿重复提交。可点击「刷新状态」查看进度。"
               );
-              notify("本次 RSS 同步仍在后台执行中，请稍候再次刷新");
+              notify("本次行情仍在更新，请稍后刷新");
             } else {
               setSyncPending(false);
               setSyncPendingOpId(null);
               setSyncTrackUnmatched(false);
               setSyncPendingNotice(null);
               if (tracked.status === "ok") {
-                notify(tracked.message || "本次 RSS 同步已完成");
+                notify(tracked.message || "本次行情更新已完成");
               } else {
-                notify(tracked.message || "本次 RSS 同步执行失败", true);
+                notify(tracked.message || "本次行情更新失败", true);
               }
               bumpAll();
             }
@@ -588,7 +585,7 @@ export default function App() {
             setSyncPending(true);
             setSyncTrackUnmatched(true);
             const unmatchedMsg =
-              "未查到该次提交的终态记录，请核对最新同步时间后决定是否重新发起。";
+              "未找到更新结果，请先核对上次更新时间再决定是否重试。";
             setSyncPendingNotice(unmatchedMsg);
             notify(unmatchedMsg, true);
             bumpAll();
@@ -600,27 +597,27 @@ export default function App() {
           setSyncPending(true);
           setSyncTrackUnmatched(false);
           setSyncPendingNotice(
-            "RSS 同步任务仍在后台执行中，请勿重复提交，可稍后再次点击「刷新状态」。"
+            "行情正在更新，请勿重复提交。可点击「刷新状态」查看进度。"
           );
-          notify("RSS 同步仍在后台执行中，请稍候再次刷新");
+          notify("行情仍在更新，请稍后刷新");
         } else {
           setSyncPending(false);
           setSyncTrackUnmatched(false);
           setSyncPendingNotice(null);
           if (op.status === "ok") {
-            notify(op.message || "RSS 同步已完成");
+            notify(op.message || "行情更新已完成");
           } else if (op.status === "error") {
-            notify(op.message || "最近一次 RSS 同步执行失败", true);
+            notify(op.message || "最近一次行情更新失败", true);
           } else {
-            notify("当前无进行中的 RSS 同步任务");
+            notify("当前没有正在进行的更新");
           }
           bumpAll();
         }
       } catch (err) {
         if (onError) {
-          onError(err, "查询同步任务状态失败");
+          onError(err, "无法获取更新进度");
         } else {
-          notify(err instanceof Error ? err.message : "查询同步任务状态失败", true);
+          notify(err instanceof Error ? err.message : "无法获取更新进度", true);
         }
       } finally {
         setSyncChecking(false);
@@ -650,7 +647,7 @@ export default function App() {
     setDemoBusy(true);
     try {
       const res = await api.clearDemo();
-      notify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实 RSS 数据未受影响。`);
+      notify(`已清空演示数据（移除 ${res.deleted_posts} 帖），真实行情未受影响。`);
       bumpAll();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -788,9 +785,6 @@ export default function App() {
   const syncMeta = overview?.sync_meta;
   const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
   const unreadCount = overview?.stats.unread_alerts ?? 0;
-  const featuredNames = (overview?.featured_vendors ?? [])
-    .map((v) => v.vendor || v.display_name)
-    .filter(Boolean);
   // 从商家、预警或浏览器历史跳转时也要收起菜单，避免新页面被遮挡。
   useLayoutEffect(() => {
     setNavOpen(false);
@@ -807,11 +801,6 @@ export default function App() {
     }
   }, [activeTab, navOpen, servicesLoaded]);
 
-  const brandSubtitle =
-    featuredNames.length > 0
-      ? `${featuredNames.join(" · ")} 重点行情与交易特征观测（仅采集官方公开 RSS）`
-      : "NodeSeek VPS 实时行情与交易特征观测（仅采集官方公开 RSS）";
-
   return (
     <div className="app-shell">
       {/* 顶部全局栏 */}
@@ -825,20 +814,13 @@ export default function App() {
               <div className="brand-title">
                 <span className="mobile-brand">VPS 行情雷达</span>
                 <span className="desktop-title">{TAB_LABELS[activeTab]}</span>
-                {overview && (
-                  <span className={`status-pill ${overview.llm_enabled ? "llm-on" : ""}`}>
-                    <Sparkles size={11} />
-                    {overview.llm_enabled ? `AI 增强 (${overview.llm_model})` : "规则解析模式"}
-                  </span>
-                )}
                 {isBootReady && publicMode && (
                   <span className="status-pill">
                     <Globe size={11} />
-                    公开开放模式
+                    公开访问
                   </span>
                 )}
               </div>
-              <div className="brand-sub">{brandSubtitle}</div>
             </div>
           </div>
 
@@ -850,7 +832,7 @@ export default function App() {
             onClick={() => setToolsOpen(!toolsOpen)}
           >
             <SlidersHorizontal size={16} />
-            {syncPending ? "同步待确认" : syncing ? "同步中" : publicMode ? "工具" :
+            {syncPending ? "更新待确认" : syncing ? "更新中" : publicMode ? "工具" :
               mode === "real" ? "仅真实" : mode === "demo" ? "仅演示" : "全部数据"}
           </button>
           <div id="page-tools" className={`topbar-controls${toolsOpen ? " is-open" : ""}`}>
@@ -876,13 +858,13 @@ export default function App() {
             {!isBootReady ? (
               <span className="status-pill mono">
                 <span className="status-dot" />
-                正在连接雷达服务...
+                连接中…
               </span>
             ) : (
               <>
                 {/* 公开模式下隐藏演示开关与数据隔离切换 */}
                 {!publicMode && (
-                  <div className="segmented" title="切换真实数据与演示数据隔离视图">
+                  <div className="segmented" title="选择数据范围">
                     <button className={mode === "all" ? "active" : ""} onClick={() => setMode("all")}>
                       全部
                     </button>
@@ -896,20 +878,19 @@ export default function App() {
                 )}
 
                 {/* RSS 状态 */}
-                <span className="status-pill mono" title={syncMeta?.error_message || "NodeSeek 官方公开 RSS 状态"}>
+                <span className="status-pill mono" title={syncMeta?.error_message || "行情更新状态"}>
                   <span
                     className={`status-dot ${
                       syncMeta?.status === "ok" ? "ok" : syncMeta?.status === "error" ? "error" : ""
                     }`}
                   />
-                  RSS:{" "}
-                  {syncMeta?.last_sync_at ? formatShortDate(syncMeta.last_sync_at) : "等待同步"}
+                  {syncMeta?.last_sync_at ? `上次更新 ${formatShortDate(syncMeta.last_sync_at)}` : "尚未更新"}
                 </span>
 
                 {publicMode ? (
                   <button className="btn" onClick={bumpAll} title="刷新当前页面数据">
                     <RefreshCw size={13} />
-                    刷新视图
+                    刷新行情
                   </button>
                 ) : (
                   <>
@@ -920,7 +901,7 @@ export default function App() {
                       title={syncPendingNotice || undefined}
                     >
                       <RefreshCw size={13} className={syncing ? "spin" : ""} />
-                      {syncing ? "同步中..." : syncPending ? "同步待确认" : "立即同步 RSS"}
+                      {syncing ? "更新中..." : syncPending ? "更新待确认" : "更新行情"}
                     </button>
 
                     {syncPending && (
@@ -928,7 +909,7 @@ export default function App() {
                         className="btn"
                         onClick={() => void handleCheckSyncStatus()}
                         disabled={syncChecking}
-                        title="查询服务端同步任务最新状态"
+                        title="查看更新进度"
                       >
                         <RefreshCw size={13} className={syncChecking ? "spin" : ""} />
                         {syncChecking ? "查询中..." : "刷新状态"}
@@ -939,7 +920,7 @@ export default function App() {
                       <button
                         className="btn btn-ghost"
                         onClick={handleClearSyncPending}
-                        title="核对最新同步时间后手动解除待确认状态"
+                        title="核对上次更新时间后手动解除待确认状态"
                       >
                         清除待确认状态
                       </button>
@@ -1076,7 +1057,7 @@ export default function App() {
               onClick={refreshServicesStatus}
             >
               <RefreshCw size={12} />
-              重新同步策略
+              重试
             </button>
           </div>
         )}
@@ -1087,8 +1068,7 @@ export default function App() {
               <div className="boot-state-icon">
                 <Radar size={24} className="spin" />
               </div>
-              <h2 className="boot-state-title">正在初始化 VPS 行情雷达</h2>
-              <p className="boot-state-desc">正在同步服务状态与运行模式，请稍候...</p>
+              <h2 className="boot-state-title">正在加载行情…</h2>
             </div>
           </div>
         ) : activeRenderMode === "blocked_disabled" || activeRenderMode === "blocked_admin_only" ? (
@@ -1103,16 +1083,12 @@ export default function App() {
               </div>
               <h2 className="boot-state-title">
                 {activeRenderMode === "blocked_disabled"
-                  ? `「${TAB_LABELS[activeTab]}」服务已被管理员临时停用`
+                  ? `「${TAB_LABELS[activeTab]}」已暂停使用`
                   : `「${TAB_LABELS[activeTab]}」当前仅限管理员访问`}
               </h2>
               <p className="boot-state-desc">
-                {activeRenderMode === "blocked_disabled"
-                  ? "该服务模块已被管理员临时停用，相关接口已暂停响应。您可以切换到其他可用页面，或前往管理后台恢复启用。"
-                  : "该服务当前已被策略限制为仅管理员访问。请先前往管理后台登录管理员账号或配置访问令牌，或切换到其他可用页面。"}
-                {firstAvailableTab === null
-                  ? " 当前所有前台业务视图均不可用，您仍可前往管理后台调整服务开关与访问策略。"
-                  : ""}
+                {firstAvailableTab ? "请切换到其他页面。" : "暂无可用页面。"}
+                管理员可前往管理后台登录或调整设置。
               </p>
               <div className="svc-blocked-actions">
                 {firstAvailableTab !== null && (
@@ -1162,7 +1138,7 @@ export default function App() {
 
             {activeTab !== "overview" && (
               <TabErrorBoundary resetKey={activeTab}>
-                <Suspense fallback={<div className="panel empty-state">正在加载视图模块...</div>}>
+                <Suspense fallback={<div className="panel empty-state">加载中…</div>}>
                   {activeTab === "trends" && (
                     <TrendTab
                       mode={effectiveMode}
@@ -1268,13 +1244,7 @@ export default function App() {
       <footer className="site-footer">
         <div className="site-footer-inner">
           <span>
-            数据源自 NodeSeek 官方公开 RSS，特征分与标签仅基于公开交易帖统计计算，仅供参考，不构成任何主观定性。
-          </span>
-          <span className="mono">
-            {watchlistCap.use_server_storage && alertsReadCap.use_server_storage
-              ? "服务端持久化存储关注与已读状态"
-              : "免登录开放访问 · 关注与已读状态保存于本机浏览器"}
-            {overview?.db_backend ? ` · DB: ${overview.db_backend}` : ""}
+            数据来自 NodeSeek 公开交易帖。评分和标签仅供参考，不代表对用户的定性。
           </span>
         </div>
       </footer>

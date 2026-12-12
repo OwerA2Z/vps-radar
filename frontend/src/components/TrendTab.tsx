@@ -155,7 +155,7 @@ export function TrendRecordsTable({
                             : "badge-neutral"
                       }`}
                     >
-                      {rec.direction === "sell" ? "出 Ask" : rec.direction === "buy" ? "收 Bid" : "未知"}
+                      {rec.direction === "sell" ? "挂单" : rec.direction === "buy" ? "求购" : "未知"}
                     </span>
                     {isClosed && (
                       <span className="badge badge-closed">
@@ -554,7 +554,7 @@ export function TrendTab({
       })
       .catch((err) => {
         if (isAbortError(err)) return;
-        const msg = err instanceof Error ? err.message : "加载多 SKU 对比走势失败";
+        const msg = err instanceof Error ? err.message : "机型对比加载失败";
         setCompareData(null);
         setCompareLoadedKey(null);
         setCompareError(msg);
@@ -622,18 +622,18 @@ export function TrendTab({
         onWatchChanged?.();
         onNotify(nextWatched ? `已关注 ${skuLabel}` : `已取消关注 ${skuLabel}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "保存机型关注状态失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "保存机型关注状态失败，请检查浏览器存储权限", true);
       }
       return;
     }
 
     const nextWatched = !isCurrentWatched;
     if (nextWatched && !effectiveWatchlistCap.can_create) {
-      onNotify("添加关注接口当前未开放写入权限", true);
+      onNotify("暂时无法添加关注", true);
       return;
     }
     if (!nextWatched && !effectiveWatchlistCap.can_delete) {
-      onNotify("移除关注接口当前未开放写入权限", true);
+      onNotify("暂时无法取消关注", true);
       return;
     }
     setWatchBusy(true);
@@ -819,6 +819,8 @@ export function TrendTab({
   const chartOption: RadarChartOption = useMemo(() => {
     if (!activeTrend) return {};
     const metricLabel = metric === "net_premium" ? "净溢价 (¥)" : "一口总价 (¥)";
+    // 提示框与图例共用求购名称，避免改文案后把已收误标为已出。
+    const bidLabel = "求购";
     const formatAxisDate = createAxisDateFormatter(activeTrend.timezone);
     const pal = chartPalette;
 
@@ -867,19 +869,19 @@ export function TrendTab({
           if (!raw) return "";
           const transferSuffix = raw.transfer_type ? ` · ${escapeHtml(raw.transfer_type)}` : "";
           const isClosed = raw.trade_status === "closed";
-          const isBidSeries = p.seriesName.includes("Bid");
+          const isBidSeries = p.seriesName === bidLabel;
           const statusLine = isClosed
             ? `状态：<span style="color:${pal.accentAmber};font-weight:600">${isBidSeries ? "已收（完结）" : "已出（完结）"}</span><br/>`
             : "";
           const clickHint = safeHttpUrl(raw.link)
-            ? `<div style="margin-top:5px;font-size:11px;color:${pal.tooltipMuted}">点击散点打开原帖 ↗</div>`
+            ? `<div style="margin-top:5px;font-size:11px;color:${pal.tooltipMuted}">点击查看原帖 ↗</div>`
             : "";
           return [
             `<div style="font-weight:600;max-width:300px;white-space:normal;margin-bottom:6px">${escapeHtml(raw.title)}</div>`,
             `方向：<b>${escapeHtml(p.seriesName)}</b><br/>`,
             statusLine,
             `作者：<span style="color:${pal.accentCyan}">${escapeHtml(raw.creator)}</span><br/>`,
-            `口径：${escapeHtml(priceModeLabel(raw.price_mode))}<br/>`,
+            `价格类型：${escapeHtml(priceModeLabel(raw.price_mode))}<br/>`,
             `净溢价：<b>${escapeHtml(formatCny(raw.net_premium_cny, true))}</b> · 一口价：${escapeHtml(formatCny(raw.ask_price_cny))}<br/>`,
             `到期日：${escapeHtml(raw.expire_date || "未注明")}${transferSuffix}`,
             clickHint,
@@ -933,7 +935,7 @@ export function TrendTab({
       },
       series: [
         {
-          name: "Ask 挂单散点",
+          name: "挂单",
           type: "scatter",
           symbolSize: 10,
           itemStyle: { color: pal.askPointFill, borderColor: pal.askPointBorder, borderWidth: 1 },
@@ -945,7 +947,7 @@ export function TrendTab({
             .filter((item) => Number.isFinite(item.value[0])),
         },
         {
-          name: "Bid 求购散点",
+          name: bidLabel,
           type: "scatter",
           symbol: "diamond",
           symbolSize: 10,
@@ -958,7 +960,7 @@ export function TrendTab({
             .filter((item) => Number.isFinite(item.value[0])),
         },
         {
-          name: "Ask 日中位数",
+          name: "挂单日中位数",
           type: "line",
           smooth: 0.25,
           symbol: "circle",
@@ -974,7 +976,7 @@ export function TrendTab({
             .filter((item) => Number.isFinite(item.value[0])),
         },
         {
-          name: "Bid 日中位数",
+          name: "求购日中位数",
           type: "line",
           smooth: 0.25,
           symbol: "diamond",
@@ -1012,7 +1014,7 @@ export function TrendTab({
           ? `${item.sku_label} [${item.sku_key}]`
           : item.sku_label;
       seriesList.push({
-        name: `${displayLabel} (Ask)`,
+        name: `${displayLabel}（挂单）`,
         type: "line",
         smooth: 0.25,
         symbol: "circle",
@@ -1028,13 +1030,13 @@ export function TrendTab({
             dateLabel: d.date,
             count: d.count,
             skuLabel: displayLabel,
-            sideLabel: "Ask 卖盘",
+            sideLabel: "挂单",
           }))
           .filter((pt) => Number.isFinite(pt.value[0])),
       });
       if (item.bid_daily_median.length > 0) {
         seriesList.push({
-          name: `${displayLabel} (Bid)`,
+          name: `${displayLabel}（求购）`,
           type: "line",
           smooth: 0.25,
           symbol: "diamond",
@@ -1050,7 +1052,7 @@ export function TrendTab({
               dateLabel: d.date,
               count: d.count,
               skuLabel: displayLabel,
-              sideLabel: "Bid 求购",
+              sideLabel: "求购",
             }))
             .filter((pt) => Number.isFinite(pt.value[0])),
         });
@@ -1309,10 +1311,10 @@ export function TrendTab({
             {skusError ? `机型列表加载失败：${skusError}` : "正在加载机型列表..."}
           </div>
         ) : skus.length === 0 ? (
-          <div className="empty-state">该筛选下暂无已解析 SKU 行情</div>
+          <div className="empty-state">暂无相关行情</div>
         ) : visibleSkus.length === 0 ? (
           <div className="empty-state">
-            <div>当前搜索或关注筛选下暂无匹配机型</div>
+            <div>未找到匹配机型</div>
             <button
               type="button"
               className="btn btn-sm"
@@ -1387,11 +1389,11 @@ export function TrendTab({
                 <div>
                   <div className="panel-title">
                     <GitCompare size={16} color="var(--accent-cyan)" />
-                    多 SKU 同屏走势对比
+                    机型走势对比
                     <span className="badge badge-info mono">{compareSkus.length} 款机型</span>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                    实线为各机型 Ask 卖盘日中位数，虚线为 Bid 求购日中位数（按对比组内共同时间窗对齐）
+                    实线为挂单日中位数，虚线为求购日中位数。
                   </div>
                 </div>
 
@@ -1412,13 +1414,13 @@ export function TrendTab({
                       className={metric === "net_premium" ? "active" : ""}
                       onClick={() => setMetric("net_premium")}
                     >
-                      净溢价口径
+                      净溢价
                     </button>
                     <button
                       className={metric === "ask_price" ? "active" : ""}
                       onClick={() => setMetric("ask_price")}
                     >
-                      一口总价口径
+                      一口价
                     </button>
                   </div>
                   <button type="button" className="btn btn-sm" onClick={handleClearCompare}>
@@ -1433,7 +1435,7 @@ export function TrendTab({
               ) : compareError ? (
                 <div className="empty-state">对比趋势加载失败：{compareError}</div>
               ) : !hasCompareChartData ? (
-                <div className="empty-state">当前时间窗与口径下所选机型暂无可绘制日线数据。</div>
+                <div className="empty-state">暂无走势数据，试试其他时间范围或价格类型。</div>
               ) : (
                 <EChartBox option={compareChartOption} height={380} />
               )}
@@ -1443,7 +1445,7 @@ export function TrendTab({
               <div className="panel-header">
                 <div className="panel-title">对比机型横向指标汇总</div>
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  点击任意机型名可切回单机详细散点与明细
+                  点击机型查看交易明细
                 </span>
               </div>
 
@@ -1458,10 +1460,10 @@ export function TrendTab({
                       <tr>
                         <th>机型</th>
                         <th>商家 / 地区</th>
-                        <th>窗口样本</th>
-                        <th>Ask 中位数</th>
-                        <th>Bid 中位数</th>
-                        <th>最新 Ask</th>
+                        <th>期间记录数</th>
+                        <th>挂单中位数</th>
+                        <th>求购中位数</th>
+                        <th>最新挂单</th>
                         <th>区间变化</th>
                         <th>卖盘基准中位数</th>
                         <th>操作</th>
@@ -1526,7 +1528,7 @@ export function TrendTab({
                                 : s.baseline_window_days && s.baseline_window_days > 0
                                   ? `${s.baseline_window_days}D${s.baseline_fallback ? `(${s.baseline_fallback})` : ""}`
                                   : s.baseline_fallback === "all"
-                                    ? "全历史(回退)"
+                                    ? "全部历史"
                                     : s.baseline_sample_count > 0
                                       ? "全历史"
                                       : "暂无样本"}
@@ -1578,10 +1580,10 @@ export function TrendTab({
                   </span>
                 )}
                 {activeTrend?.sku.baseline_fallback === "90d" && (
-                  <span className="badge badge-medium">已回退 90D</span>
+                  <span className="badge badge-medium">样本不足，改用近 90 天</span>
                 )}
                 {activeTrend?.sku.baseline_fallback === "all" && (
-                  <span className="badge badge-neutral">已回退全历史</span>
+                  <span className="badge badge-neutral">样本不足，改用全部历史</span>
                 )}
                 {activeTrend?.sku.baseline_fallback === "ineligible" && (
                   <span className="badge badge-neutral">非标准机型 · 不参与预警基准</span>
@@ -1593,7 +1595,7 @@ export function TrendTab({
                 )}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                红色为卖家挂单 Ask，绿色为买家求购 Bid，折线为按日聚合中位数（支持滚轮/滑块缩放，点击散点直达原帖）
+                红点为挂单，绿点为求购，折线为每日中位价。点击红点或绿点查看原帖。
               </div>
             </div>
 
@@ -1614,13 +1616,13 @@ export function TrendTab({
                   className={metric === "net_premium" ? "active" : ""}
                   onClick={() => setMetric("net_premium")}
                 >
-                  净溢价口径
+                  净溢价
                 </button>
                 <button
                   className={metric === "ask_price" ? "active" : ""}
                   onClick={() => setMetric("ask_price")}
                 >
-                  一口总价口径
+                  一口价
                 </button>
               </div>
               {activeTrend && (
@@ -1631,8 +1633,8 @@ export function TrendTab({
                   title={
                     !canToggleCurrentWatch
                       ? isCurrentWatched
-                        ? "移除关注接口当前未开放写入权限"
-                        : "添加关注接口当前未开放写入权限"
+                        ? "暂时无法取消关注"
+                        : "暂时无法添加关注"
                       : undefined
                   }
                 >
@@ -1650,19 +1652,19 @@ export function TrendTab({
           {activeTrend && (
             <div className="stat-strip">
               <div className="stat-mini">
-                <div className="stat-mini-label">Ask 挂单中位数</div>
+                <div className="stat-mini-label">挂单中位数</div>
                 <div className="stat-mini-value mono" style={{ color: "var(--status-ask-text)" }}>
                   {formatCny(activeTrend.sku.ask_median, metric === "net_premium")}
                 </div>
               </div>
               <div className="stat-mini">
-                <div className="stat-mini-label">Bid 求购中位数</div>
+                <div className="stat-mini-label">求购中位数</div>
                 <div className="stat-mini-value mono" style={{ color: "var(--status-bid-text)" }}>
                   {formatCny(activeTrend.sku.bid_median, metric === "net_premium")}
                 </div>
               </div>
               <div className="stat-mini">
-                <div className="stat-mini-label">最新 Ask 挂单</div>
+                <div className="stat-mini-label">最新 挂单</div>
                 <div className="stat-mini-value mono">
                   {formatCny(activeTrend.sku.latest_ask, metric === "net_premium")}
                 </div>
@@ -1706,18 +1708,18 @@ export function TrendTab({
             <div className="empty-state">行情趋势加载失败：{trendError}</div>
           ) : !hasChartData ? (
             <div className="empty-state">
-              当前口径下暂无可绘制价格样本（部分帖子可能未标明总价或溢价，可切换口径查看）。
+              暂无报价，试试切换价格类型。
             </div>
           ) : (
             <EChartBox option={chartOption} height={360} onPointClick={handleChartPointClick} />
           )}
         </div>
 
-        {/* 原始交易记录表 */}
+        {/* 交易记录表 */}
         <div className="panel">
           <div className="panel-header">
             <div className="panel-title">
-              原始交易记录
+              交易记录
               <span className="badge badge-neutral mono">
                 {visibleRecords.length}
                 {hideClosedRecords && closedRecordsCount > 0
@@ -1767,7 +1769,7 @@ export function TrendTab({
           )}
 
           {loadingTrend ? (
-            <div className="empty-state">加载原始交易记录中...</div>
+            <div className="empty-state">加载交易记录中...</div>
           ) : !activeTrend || visibleRecords.length === 0 ? (
             <div className="empty-state">
               {hideClosedRecords && (activeTrend?.records.length ?? 0) > 0

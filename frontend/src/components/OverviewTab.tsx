@@ -150,13 +150,13 @@ export function OverviewTab({
           const updated = localPrefs.setAlertRead(getAlertKey(item), nextRead);
           setReadKeys(new Set(updated));
         } catch (err) {
-          onNotify(err instanceof Error ? err.message : "保存预警已读状态失败（本地存储异常）", true);
+          onNotify(err instanceof Error ? err.message : "保存预警已读状态失败，请检查浏览器存储权限", true);
         }
         return;
       }
 
       if (!effectiveAlertsCap.can_mark_read) {
-        onNotify("单条预警已读接口当前未开放写入权限", true);
+        onNotify("暂时无法标为已读", true);
         return;
       }
 
@@ -192,13 +192,13 @@ export function OverviewTab({
           onNotify("已将最近 500 条预警标为已读（更早历史预警未计入本地统计）");
         }
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "批量保存已读状态失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "批量保存已读状态失败，请检查浏览器存储权限", true);
       }
       return;
     }
 
     if (!effectiveAlertsCap.can_mark_all_read) {
-      onNotify("全部预警已读接口当前未开放写入权限", true);
+      onNotify("暂时无法全部标为已读", true);
       return;
     }
 
@@ -279,8 +279,7 @@ export function OverviewTab({
             <div className="boot-state-icon">
               <Radar size={24} className="spin" />
             </div>
-            <h2 className="boot-state-title">正在加载总览与预警数据</h2>
-            <p className="boot-state-desc">请稍候，您也可以随时切换到顶部其他页面...</p>
+            <h2 className="boot-state-title">正在加载行情…</h2>
           </div>
         </div>
       );
@@ -292,49 +291,42 @@ export function OverviewTab({
       <section className="market-board">
         {/* 扫描图仅是品牌插画，数字仍按当前筛选口径展示。 */}
         <div className="board-heading">
-          <span>NODESEEK / RSS</span>
           <h1>市场概览</h1>
         </div>
         <div className="kpi-grid">
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>监控全站帖数</span>
+              <span>已收录帖子</span>
               <Radar size={15} color="var(--accent-cyan)" />
             </div>
             <div className="kpi-value mono">{stats?.total_posts ?? 0}</div>
-            <div className="kpi-sub mono">
-              {publicMode
-                ? "官方 RSS 持续实时积累"
-                : `真实 ${stats?.real_posts ?? 0} · 演示 ${stats?.demo_posts ?? 0}`}
-            </div>
+            {!publicMode && (
+              <div className="kpi-sub mono">真实 {stats?.real_posts ?? 0} · 演示 {stats?.demo_posts ?? 0}</div>
+            )}
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>结构化 VPS 交易</span>
+              <span>交易记录</span>
               <Server size={15} color="var(--accent-emerald)" />
             </div>
             <div className="kpi-value mono">{stats?.vps_trades ?? 0}</div>
-            <div className="kpi-sub">已<span className="kpi-detail">自动</span>剔除<span className="kpi-detail">礼品卡/拼车等</span>非 VPS 帖</div>
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>高特征账号<span className="kpi-detail"> / 低收高出记录</span></span>
+              <span>高特征分账号</span>
               <ShieldAlert size={15} color="var(--accent-amber)" />
             </div>
             <div className="kpi-value mono">
               {stats?.suspect_traders ?? 0}
-              <span style={{ fontSize: 14, color: "var(--text-muted)", marginLeft: 8 }}>
-                / {stats?.flip_pairs ?? 0} 组
-              </span>
             </div>
-            <div className="kpi-sub">同用户同 SKU 低收高出</div>
+            <div className="kpi-sub">同款低买高卖 {stats?.flip_pairs ?? 0} 组</div>
           </div>
 
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>未读雷达预警</span>
+              <span>未读预警</span>
               <Bell size={15} color="var(--accent-rose)" />
             </div>
             <div
@@ -344,13 +336,13 @@ export function OverviewTab({
               {displayUnread}
               {unreadHasPlus ? "+" : ""}
             </div>
-            <div className="kpi-sub">
-              {isPublicTruncated
-                ? `仅统计最近 500 条预警（全量 ${alertKeysTotal} 条）`
-                : publicMode
-                  ? "已读状态仅保存于当前浏览器"
-                  : "低收高出 / 高频 / 高溢价 / 低价漏油"}
-            </div>
+            {publicMode && (
+              <div className="kpi-sub">
+                {isPublicTruncated
+                  ? `仅统计最近 500 条，共 ${alertKeysTotal} 条`
+                  : "已读状态仅保存在此浏览器"}
+              </div>
+            )}
           </div>
         </div>
 
@@ -418,7 +410,7 @@ export function OverviewTab({
         <div className="panel-header">
           <div className="panel-title">
             <AlertTriangle size={16} color="var(--accent-amber)" />
-            Web 预警中心
+            预警中心
             <span className="badge badge-neutral mono">
               {isListReady ? `${effectiveAlerts.length} 条` : "—"}
             </span>
@@ -464,7 +456,7 @@ export function OverviewTab({
               disabled={readAllDisabled}
               title={
                 readAllBlockedByCap
-                  ? "全部预警已读接口当前未开放写入权限"
+                  ? "暂时无法全部标为已读"
                   : undefined
               }
             >
@@ -484,9 +476,7 @@ export function OverviewTab({
           <div className="empty-state">预警列表加载失败：{alertsError}</div>
         ) : effectiveAlerts.length === 0 ? (
           <div className="empty-state">
-            {publicMode
-              ? "当前筛选条件下暂无预警，后台 Worker 正在持续监控官方 RSS。"
-              : "当前筛选条件下暂无预警。可点击顶部「立即同步 RSS」拉取最新行情，或点击「导入演示数据」体验完整雷达。"}
+            暂无符合条件的预警。
           </div>
         ) : (
           <div className="alert-list">
@@ -537,7 +527,7 @@ export function OverviewTab({
                     disabled={!isListReady || markReadBlockedByCap}
                     title={
                       markReadBlockedByCap
-                        ? "单条预警已读接口当前未开放写入权限"
+                        ? "暂时无法标为已读"
                         : item.is_read
                           ? "标为未读"
                           : "标为已读"

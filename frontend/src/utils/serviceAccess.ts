@@ -162,7 +162,7 @@ export function evaluateWatchlistWriteGuard(params: {
     return {
       allowed: false,
       mismatch: false,
-      reason: "正在同步关注列表存储来源，请稍候...",
+      reason: "正在加载关注列表…",
     };
   }
   if (loadedStorage !== expectedStorage) {
@@ -171,8 +171,8 @@ export function evaluateWatchlistWriteGuard(params: {
       mismatch: true,
       reason:
         expectedStorage === "server"
-          ? "当前展示的并非服务端关注列表（可能命中旧进程缓存或策略刚切换），已锁定写入以防误覆盖全局数据，请先点击「重新拉取」。"
-          : "当前列表存储来源与最新策略不一致，请先重新同步后再操作。",
+          ? "为避免覆盖其他关注记录，已暂停修改。请点击「刷新列表」。"
+          : "关注列表已切换，请点击「刷新列表」后重试。",
     };
   }
   return {

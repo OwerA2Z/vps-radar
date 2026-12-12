@@ -194,7 +194,8 @@ describe("serviceAccess capabilities and boot render flow", () => {
     });
     expect(mismatchGuard.allowed).toBe(false);
     expect(mismatchGuard.mismatch).toBe(true);
-    expect(mismatchGuard.reason).toContain("锁定写入");
+    expect(mismatchGuard.reason).toContain("已暂停修改");
+    expect(mismatchGuard.reason).toContain("刷新列表");
 
     // 加载中同样禁止写入
     const loadingGuard = evaluateWatchlistWriteGuard({

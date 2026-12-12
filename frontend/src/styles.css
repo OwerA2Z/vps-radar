@@ -154,10 +154,6 @@ a:hover {
   gap: 8px;
 }
 
-.brand-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-}
 
 .topbar-controls {
   display: flex;
@@ -416,7 +412,6 @@ a:hover {
 .rail-logo, .desktop-title { display: none; }
 .topbar { position: static; background: var(--bg-surface); }
 .brand-title { flex-wrap: wrap; }
-.brand-sub { margin-top: 4px; font-size: 12px; }
 .panel { border-radius: 16px; padding: 20px; }
 .panel-title { font-size: 17px; }
 @media (min-width: 1100px) {
@@ -489,7 +484,6 @@ a:hover {
     conic-gradient(transparent 0 20deg, #58ffcb55 65deg, #92ffdc 66deg, transparent 67deg),
     repeating-conic-gradient(#84ffdf21 0 0.4deg, transparent 0.5deg 30deg);
 }
-.board-heading span { font: 600 11px var(--font-mono); letter-spacing: 2px; color: #79efd4; }
 .board-heading h1 { margin: 4px 0 22px; font-size: 28px; }
 .kpi-grid {
   display: grid;
@@ -527,7 +521,6 @@ a:hover {
   box-shadow: inset 0 0 0 1px #13847621;
 }
 [data-theme="light"] .market-board::before { filter: brightness(.52); opacity: .58; }
-[data-theme="light"] .board-heading span { color: #08685c; }
 [data-theme="light"] .kpi-grid { background: #ffffffcf; border-color: #ffffff; }
 [data-theme="light"] .kpi-label { color: #244c49; }
 @media (min-width: 1100px) {
@@ -2905,9 +2898,6 @@ table.data-table tbody tr:hover {
     flex-wrap: wrap;
     gap: 6px;
   }
-  .brand-sub {
-    display: none;
-  }
   .mobile-tools {
     display: inline-flex;
     min-height: 40px;
@@ -3854,12 +3844,10 @@ table.data-table tbody tr:hover {
   .market-board, .vendor-card { padding: 14px; }
   .market-board::before { right: -206px; }
   .board-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-  .board-heading span { letter-spacing: 1px; font-size: 10px; }
   .board-heading h1 { order: -1; font-size: 20px; margin: 0; }
   .kpi-card { padding: 12px 10px; }
   .kpi-card:nth-child(even) { border-left: 1px solid var(--border-subtle); }
   .kpi-card:nth-child(n+3) { border-top: 1px solid var(--border-subtle); }
-  .kpi-detail { display: none; }
   .kpi-value { font-size: 25px; margin: 4px 0; }
   .kpi-label { font-size: 12px; gap: 5px; }
   .market-title { font-size: 16px; margin: 18px 0 10px; }

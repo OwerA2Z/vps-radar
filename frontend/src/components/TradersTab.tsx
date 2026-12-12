@@ -136,7 +136,7 @@ export function TradersTab({
               onNotify(
                 batched.items.length > 0
                   ? `部分关注用户评分加载失败（${batched.failedBatches}/${batched.totalBatches} 批），已展示其余成功数据`
-                  : batched.firstError || "加载倒手特征雷达榜失败",
+                  : batched.firstError || "加载倒手雷达榜失败",
                 true
               );
             }
@@ -161,7 +161,7 @@ export function TradersTab({
           setTotalPages(res.total_pages ?? 0);
         } catch (err) {
           if (isAbortError(err)) return;
-          onNotify(err instanceof Error ? err.message : "加载倒手特征雷达榜失败", true);
+          onNotify(err instanceof Error ? err.message : "加载倒手雷达榜失败", true);
         } finally {
           if (!controller.signal.aborted) {
             setLoading(false);
@@ -207,18 +207,18 @@ export function TradersTab({
         onWatchChanged?.();
         onNotify(nextWatched ? `已关注用户 ${item.creator}` : `已取消关注用户 ${item.creator}`);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : "保存用户关注状态失败（本地存储异常）", true);
+        onNotify(err instanceof Error ? err.message : "保存用户关注状态失败，请检查浏览器存储权限", true);
       }
       return;
     }
 
     const nextWatched = !item.is_watched;
     if (nextWatched && !effectiveWatchlistCap.can_create) {
-      onNotify("添加关注接口当前未开放写入权限", true);
+      onNotify("暂时无法添加关注", true);
       return;
     }
     if (!nextWatched && !effectiveWatchlistCap.can_delete) {
-      onNotify("移除关注接口当前未开放写入权限", true);
+      onNotify("暂时无法取消关注", true);
       return;
     }
     setWatchBusyCreator(item.creator);
@@ -245,7 +245,7 @@ export function TradersTab({
       <div className="panel-header">
         <div className="panel-title">
           <ShieldAlert size={16} color="var(--accent-rose)" />
-          倒手特征人物雷达榜
+          倒手雷达榜
           <span className="badge badge-neutral mono">{total} 人</span>
         </div>
 
@@ -296,14 +296,14 @@ export function TradersTab({
       </div>
 
       {loading ? (
-        <div className="empty-state">加载倒手特征评分榜中...</div>
+        <div className="empty-state">正在加载榜单…</div>
       ) : visibleTraders.length === 0 ? (
         <div className="empty-state">
           {onlyWatched
             ? useLocalWatchlist
               ? "当前浏览器尚未关注任何用户。"
               : "暂无已关注的用户。"
-            : "当前筛选条件下暂无 VPS 交易人物记录。"}
+            : "暂无符合条件的用户。"}
         </div>
       ) : (
         <>
@@ -318,7 +318,7 @@ export function TradersTab({
                   <th>交易帖占比</th>
                   <th>近 30 天 收 / 出</th>
                   <th>溢价偏离</th>
-                  <th>行为特征标签</th>
+                  <th>交易标签</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -418,8 +418,8 @@ export function TradersTab({
                               ? !effectiveWatchlistCap.can_delete
                               : !effectiveWatchlistCap.can_create)
                               ? t.is_watched
-                                ? "移除关注接口当前未开放写入权限"
-                                : "添加关注接口当前未开放写入权限"
+                                ? "暂时无法取消关注"
+                                : "暂时无法添加关注"
                               : t.is_watched
                                 ? "取消关注"
                                 : useLocalWatchlist
