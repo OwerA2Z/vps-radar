@@ -799,7 +799,8 @@ export default function App() {
             </div>
             <div>
               <div className="brand-title">
-                VPS 行情雷达
+                <span className="mobile-brand">VPS 行情雷达</span>
+                <span className="desktop-title">{TAB_LABELS[activeTab]}</span>
                 {overview && (
                   <span className={`status-pill ${overview.llm_enabled ? "llm-on" : ""}`}>
                     <Sparkles size={11} />
@@ -921,7 +922,8 @@ export default function App() {
       </header>
 
       {/* 主视图 Tab 导航（按服务模块开关动态显示，管理后台始终可见） */}
-      <nav className="tabbar-wrap">
+      <nav className="tabbar-wrap" aria-label="主导航">
+        <div className="rail-logo"><Radar size={30} /> VPS 行情雷达</div>
         <div className="tabbar">
           {isTabVisibleInNav("overview") && (
             <button

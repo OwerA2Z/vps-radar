@@ -289,67 +289,76 @@ export function OverviewTab({
 
   return (
     <div>
-      {/* 核心指标卡 */}
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>监控全站帖数</span>
-            <Radar size={15} color="var(--accent-cyan)" />
+      <section className="market-board">
+        {/* 扫描图仅是品牌插画，数字仍按当前筛选口径展示。 */}
+        <div className="board-heading">
+          <span>NODESEEK / RSS</span>
+          <h1>市场概览</h1>
+        </div>
+        <div className="kpi-grid">
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>监控全站帖数</span>
+              <Radar size={15} color="var(--accent-cyan)" />
+            </div>
+            <div className="kpi-value mono">{stats?.total_posts ?? 0}</div>
+            <div className="kpi-sub mono">
+              {publicMode
+                ? "官方 RSS 持续实时积累"
+                : `真实 ${stats?.real_posts ?? 0} · 演示 ${stats?.demo_posts ?? 0}`}
+            </div>
           </div>
-          <div className="kpi-value mono">{stats?.total_posts ?? 0}</div>
-          <div className="kpi-sub mono">
-            {publicMode
-              ? "官方 RSS 持续实时积累"
-              : `真实 ${stats?.real_posts ?? 0} · 演示 ${stats?.demo_posts ?? 0}`}
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>结构化 VPS 交易</span>
+              <Server size={15} color="var(--accent-emerald)" />
+            </div>
+            <div className="kpi-value mono">{stats?.vps_trades ?? 0}</div>
+            <div className="kpi-sub">已自动剔除礼品卡/拼车等非 VPS 帖</div>
+          </div>
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>高特征账号 / 低收高出记录</span>
+              <ShieldAlert size={15} color="var(--accent-amber)" />
+            </div>
+            <div className="kpi-value mono">
+              {stats?.suspect_traders ?? 0}
+              <span style={{ fontSize: 14, color: "var(--text-muted)", marginLeft: 8 }}>
+                / {stats?.flip_pairs ?? 0} 组
+              </span>
+            </div>
+            <div className="kpi-sub">同用户同 SKU 先收后出自动配对</div>
+          </div>
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>未读雷达预警</span>
+              <Bell size={15} color="var(--accent-rose)" />
+            </div>
+            <div
+              className="kpi-value mono"
+              style={{ color: displayUnread > 0 ? "var(--status-danger-text)" : undefined }}
+            >
+              {displayUnread}
+              {unreadHasPlus ? "+" : ""}
+            </div>
+            <div className="kpi-sub">
+              {isPublicTruncated
+                ? `仅统计最近 500 条预警（全量 ${alertKeysTotal} 条）`
+                : publicMode
+                  ? "已读状态仅保存于当前浏览器"
+                  : "低收高出 / 高频 / 高溢价 / 低价漏油"}
+            </div>
           </div>
         </div>
 
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>结构化 VPS 交易</span>
-            <Server size={15} color="var(--accent-emerald)" />
-          </div>
-          <div className="kpi-value mono">{stats?.vps_trades ?? 0}</div>
-          <div className="kpi-sub">已自动剔除礼品卡/拼车等非 VPS 帖</div>
-        </div>
+      </section>
 
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>高特征账号 / 低收高出记录</span>
-            <ShieldAlert size={15} color="var(--accent-amber)" />
-          </div>
-          <div className="kpi-value mono">
-            {stats?.suspect_traders ?? 0}
-            <span style={{ fontSize: 14, color: "var(--text-muted)", marginLeft: 8 }}>
-              / {stats?.flip_pairs ?? 0} 组
-            </span>
-          </div>
-          <div className="kpi-sub">同用户同 SKU 先收后出自动配对</div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-label">
-            <span>未读雷达预警</span>
-            <Bell size={15} color="var(--accent-rose)" />
-          </div>
-          <div
-            className="kpi-value mono"
-            style={{ color: displayUnread > 0 ? "var(--status-danger-text)" : undefined }}
-          >
-            {displayUnread}
-            {unreadHasPlus ? "+" : ""}
-          </div>
-          <div className="kpi-sub">
-            {isPublicTruncated
-              ? `仅统计最近 500 条预警（全量 ${alertKeysTotal} 条）`
-              : publicMode
-                ? "已读状态仅保存于当前浏览器"
-                : "低收高出 / 高频 / 高溢价 / 低价漏油"}
-          </div>
-        </div>
-      </div>
-
-      {/* 重点商家快捷卡 */}
+      {!!overview?.featured_vendors?.length && (
+        <h2 className="market-title">重点商家行情</h2>
+      )}
       <div className="vendor-grid">
         {(overview?.featured_vendors ?? []).map((vc) => (
           <button
@@ -358,10 +367,9 @@ export function OverviewTab({
             onClick={() => onNavigateSku(vc.vendor, vc.hot_sku?.sku_key)}
           >
             <div className="vendor-card-head">
+              <span className="vendor-mark" aria-hidden="true">{vc.display_name.slice(0, 1)}</span>
               <div className="vendor-name">{vc.display_name}</div>
-              <span className="badge badge-info">
-                重点追踪 <ArrowRight size={12} />
-              </span>
+
             </div>
             <div className="vendor-metrics">
               <div>
@@ -390,6 +398,7 @@ export function OverviewTab({
               </span>
               {vc.hot_sku && <span className="mono">{vc.hot_sku.count} 条</span>}
             </div>
+            <ArrowRight className="vendor-arrow" size={17} />
           </button>
         ))}
       </div>
