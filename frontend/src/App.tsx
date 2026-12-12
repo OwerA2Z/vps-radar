@@ -792,14 +792,20 @@ export default function App() {
     if (window.matchMedia?.("(max-width: 640px)").matches) window.scrollTo(0, 0);
   }, [activeTab]);
 
-  // 只移动标签栏自身，不能让页面随选中标签跳动。
+  // 未读角标异步出现、屏幕旋转都会改变标签位置，只滚动导航本身。
   useLayoutEffect(() => {
     const strip = tabStrip.current;
     const selected = strip?.querySelector<HTMLElement>(".active");
-    if (!navOpen && strip && selected && strip.scrollWidth > strip.clientWidth) {
-      strip.scrollLeft = selected.offsetLeft - (strip.clientWidth - selected.offsetWidth) / 2;
-    }
-  }, [activeTab, navOpen, servicesLoaded]);
+    if (navOpen || !strip || !selected) return;
+    const centerTab = () => {
+      if (strip.scrollWidth > strip.clientWidth) {
+        strip.scrollLeft = selected.offsetLeft - (strip.clientWidth - selected.offsetWidth) / 2;
+      }
+    };
+    centerTab();
+    window.addEventListener("resize", centerTab);
+    return () => window.removeEventListener("resize", centerTab);
+  }, [activeTab, navOpen, servicesLoaded, unreadCount]);
 
   return (
     <div className="app-shell">

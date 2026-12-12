@@ -669,54 +669,54 @@ a:hover {
   gap: 8px;
 }
 
+/* 级别只控制强调色；已读与未读都保留主题文字的完整对比度。 */
 .alert-item {
+  --severity: var(--accent-emerald);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 10px;
+  gap: 16px;
+  padding: 15px 16px;
+  border-radius: 12px;
   border: 1px solid var(--border-subtle);
-  background: rgba(22, 32, 48, 0.55);
-  transition: border-color 0.15s ease;
+  background: var(--bg-surface-2);
+  transition: border-color .15s ease;
 }
-
+.alert-item.sev-high { --severity: var(--accent-rose); }
+.alert-item.sev-medium { --severity: var(--accent-amber); }
 .alert-item.unread {
-  border-left: 3px solid var(--accent-cyan);
-  background: rgba(22, 32, 48, 0.9);
+  background: color-mix(in srgb, var(--severity) 4%, var(--bg-surface));
+  box-shadow: inset 3px 0 var(--severity);
 }
-
-.alert-item.unread.sev-high {
-  border-left-color: var(--accent-rose);
-}
-
-.alert-item.unread.sev-medium {
-  border-left-color: var(--accent-amber);
-}
-
-.alert-item:hover {
-  border-color: var(--border-strong);
-}
-
-.alert-main {
-  flex: 1;
-  min-width: 0;
-}
-
+.alert-item:hover { border-color: var(--border-strong); }
+.alert-item .tag-row { align-items: center; gap: 7px; }
+.alert-item .badge { border: none; font-size: 12px; }
+.alert-item .badge-info { color: var(--text-secondary); background: var(--bg-hover); }
+.alert-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .alert-title {
+  display: block;
+  font: inherit;
   font-weight: 600;
+  font-size: 15px;
   color: var(--text-primary);
-  margin: 4px 0 2px;
+  margin: 7px 0 3px;
+}
+button.alert-title {
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
   cursor: pointer;
+  overflow-wrap: anywhere;
 }
-
-.alert-title:hover {
+button.alert-title:hover { color: var(--accent-cyan); }
+.alert-summary { font-size: 13px; color: var(--text-secondary); line-height: 1.6; }
+.alert-item .btn-ghost { color: var(--accent-cyan); }
+.alert-center .alert-item:not(.unread) .alert-title { font-weight: 500; }
+.alert-center .unread .alert-actions .btn:last-child {
+  background: var(--bg-surface);
   color: var(--accent-cyan);
-}
-
-.alert-summary {
-  font-size: 12px;
-  color: var(--text-secondary);
+  border-color: color-mix(in srgb, var(--accent-cyan) 38%, var(--border-subtle));
 }
 
 .alert-actions {
@@ -855,12 +855,12 @@ table.data-table th {
 
 table.data-table td {
   padding: 10px 10px;
-  border-bottom: 1px solid rgba(31, 46, 66, 0.65);
+  border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
 }
 
 table.data-table tbody tr:hover {
-  background: rgba(27, 40, 59, 0.45);
+  background: var(--bg-hover);
 }
 
 .link-btn {
@@ -1157,29 +1157,21 @@ table.data-table tbody tr:hover {
   gap: 16px;
 }
 
-.admin-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(22, 32, 48, 0.72);
-}
-
-.admin-banner-left {
+.admin-banner, .admin-banner-left {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
-
-.admin-banner-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
+.admin-banner { justify-content: space-between; }
+.admin-banner h2 { margin: 0; font-size: 18px; }
+.admin-banner .badge { white-space: normal; overflow-wrap: anywhere; }
+.admin-page .panel { min-width: 0; }
+.admin-page .panel-title { font-size: 16px; }
+.admin-page .admin-field-hint { font-size: 12px; line-height: 1.65; }
+.admin-page .admin-field label { font-size: 13px; }
+.admin-page .admin-field :is(input,select) { min-height: 36px; }
+.admin-op-head > div:first-child { flex: 1 1 185px; }
 
 .admin-auth-wrap {
   display: flex;
@@ -1414,7 +1406,7 @@ table.data-table tbody tr:hover {
 .ai-model-chip.active {
   border-color: rgba(56, 189, 248, 0.6);
   background: rgba(56, 189, 248, 0.15);
-  color: #7dd3fc;
+  color: var(--status-info-text);
 }
 
 .admin-field-hint code {
@@ -1615,7 +1607,7 @@ table.data-table tbody tr:hover {
 }
 
 .admin-op-card {
-  background: var(--bg-base);
+  background: var(--bg-surface-2);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 13px;
@@ -1633,7 +1625,7 @@ table.data-table tbody tr:hover {
 }
 
 .admin-op-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -1915,6 +1907,7 @@ table.data-table tbody tr:hover {
 
 .admin-status-card {
   background: var(--bg-surface);
+  box-shadow: 0 3px 12px rgb(8 26 54 / 5%);
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   padding: 12px 14px;
@@ -1980,7 +1973,7 @@ table.data-table tbody tr:hover {
 
 .admin-status-card.active {
   border-color: var(--accent-cyan);
-  background: var(--bg-surface-2);
+  background: color-mix(in srgb, var(--accent-cyan) 6%, var(--bg-surface));
 }
 
 .admin-status-card:focus-visible {
@@ -2005,21 +1998,16 @@ table.data-table tbody tr:hover {
 }
 
 .admin-status-card-value {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 650;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
-
 .admin-status-card-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.4;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .status-text-ok {
@@ -2034,16 +2022,30 @@ table.data-table tbody tr:hover {
   color: var(--status-danger-text);
 }
 
-.admin-subnav {
+/* 后台八个入口在手机上显示两行，避免嵌套横向滚动。 */
+.admin-subnav-tabs {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  padding: 5px;
+  border-radius: 14px;
+  gap: 4px;
+}
+.admin-subnav-tabs button {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  flex-wrap: wrap;
+  justify-content: center;
+  padding: 10px 2px;
+  border-radius: 9px;
+  font-size: 13px;
 }
-
-.admin-subnav-tabs {
-  flex-wrap: wrap;
-  gap: 4px;
+.admin-subnav-tabs button:hover { background: var(--bg-hover); }
+.admin-subnav-tabs button.active {
+  color: var(--bg-base);
+  background: var(--accent-cyan);
+  box-shadow: none;
+}
+@media (max-width: 1100px) {
+  .admin-subnav-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 .admin-stack-section {
@@ -2164,9 +2166,17 @@ table.data-table tbody tr:hover {
 }
 
 @media (max-width: 640px) {
-  .admin-status-grid {
-    grid-template-columns: 1fr;
-  }
+  .admin-status-grid { gap: 8px; }
+  .admin-status-card { padding: 10px; }
+  .admin-status-card-head { flex-direction: column; align-items: flex-start; gap: 6px; }
+  .admin-status-card-value { font-size: 14px; }
+  .admin-status-card-meta { font-size: 12px; }
+  .admin-subnav-tabs button { flex-direction: column; gap: 5px; font-size: 12px; }
+  .admin-subnav-tabs button svg { margin: 0 !important; width: 16px; height: 16px; }
+  .admin-page .btn { min-height: 36px; }
+  .admin-page .badge { white-space: normal; overflow-wrap: anywhere; }
+  .admin-op-card { padding: 11px; }
+  .admin-page { gap: 12px; overflow-wrap: anywhere; }
 }
 
 @media (max-width: 1024px) {
@@ -2196,7 +2206,7 @@ table.data-table tbody tr:hover {
 /* ==================== Route B: Closed Badge, AI Usage, Parser Quality & Sandbox ==================== */
 .badge-closed {
   background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
+  color: var(--status-warn-text);
   border: 1px solid rgba(245, 158, 11, 0.36);
 }
 
@@ -2359,7 +2369,7 @@ table.data-table tbody tr:hover {
   padding: 1px 6px;
   border-radius: 999px;
   background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
+  color: var(--status-warn-text);
   font-size: 11px;
 }
 
@@ -2976,7 +2986,16 @@ table.data-table tbody tr:hover {
   .watchlist-card-grid {
     grid-template-columns: 1fr;
   }
+  .alert-center .filter-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .alert-center .filter-row > * { min-width: 0; min-height: 38px; justify-content: center; }
+  .alert-item .btn { min-height: 36px; }
   .alert-item {
+    padding: 12px;
+    align-items: stretch;
     flex-direction: column;
     align-items: stretch;
   }

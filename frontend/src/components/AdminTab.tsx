@@ -1621,7 +1621,7 @@ export function AdminTab({
         } else if (runner === "unknown") {
           onNotify("配置已保存（运行状态暂未确认）");
         } else {
-          onNotify(`已保存：每 ${saved.interval_seconds} 秒自动采集，调度器将热生效`);
+          onNotify(`已保存：每 ${saved.interval_seconds} 秒自动采集，调度器将自动应用设置`);
         }
       }
     } catch (err) {
@@ -1674,7 +1674,7 @@ export function AdminTab({
       } else if (resetRunner === "unknown") {
         onNotify("已恢复默认配置（运行状态暂未确认）");
       } else {
-        onNotify(`已恢复默认：每 ${reset.interval_seconds} 秒自动采集，调度器将热生效`);
+        onNotify(`已恢复默认：每 ${reset.interval_seconds} 秒自动采集，调度器将自动应用设置`);
       }
     } catch (err) {
       if (!isRssSyncReqStillCurrent(reqSeq, reqEpoch)) {
@@ -1726,7 +1726,7 @@ export function AdminTab({
         } else if (runner === "unknown") {
           onNotify("配置已保存（运行状态暂未确认）");
         } else {
-          onNotify(`已开启定时自动采集（每 ${saved.interval_seconds} 秒），调度器将热生效`);
+          onNotify(`已开启定时自动采集（每 ${saved.interval_seconds} 秒），调度器将自动应用设置`);
         }
       }
     } catch (err) {
@@ -1851,7 +1851,7 @@ export function AdminTab({
       setRuntimeLoaded(true);
       setRuntimeLoadError(null);
       onDataChanged();
-      onNotify("系统运行参数已保存并实时热生效");
+      onNotify("系统运行参数已保存并立即生效");
     } catch (err) {
       if (!isRuntimeReqStillCurrent(reqSeq, reqEpoch)) {
         return;
@@ -2134,7 +2134,7 @@ export function AdminTab({
           </div>
           <h2 className="admin-auth-title">无法获取管理后台权限状态</h2>
           <p className="admin-auth-desc">
-            {authError || "服务端状态探针暂不可达，请确认后端 API 正常运行后重试。"}
+            {authError || "暂时无法连接管理服务，请稍后重试。"}
           </p>
           <button
             type="button"
@@ -2220,7 +2220,7 @@ export function AdminTab({
           {activeLoginMode === "password" ? (
             <form className="admin-form" onSubmit={handlePasswordLogin}>
               <p className="admin-auth-desc">
-                请使用管理员用户名和密码登录。登录成功后由服务端签发安全的 HttpOnly 会话 Cookie，无需在浏览器存储明文密钥。
+                请输入管理员账号和密码。
               </p>
               <div className="admin-field">
                 <label htmlFor="admin-username-input">管理员用户名</label>
@@ -2261,7 +2261,7 @@ export function AdminTab({
           ) : (
             <form className="admin-form" onSubmit={handleTokenLogin}>
               <p className="admin-auth-desc">
-                当前服务端已配置 <code>ADMIN_TOKEN</code>，验证通过后可管理 AI API 配置、厂家词典与运维任务。令牌仅保存在当前标签页会话（sessionStorage）中。
+                令牌仅保存在当前标签页，关闭标签页后需重新验证。
               </p>
               <div className="admin-field">
                 <label htmlFor="admin-token-input">管理员令牌（ADMIN_TOKEN）</label>
@@ -2390,7 +2390,7 @@ export function AdminTab({
       ? `账号密码已登录（${authStatus.username || "admin"}）`
       : authMethod === "token"
         ? "管理员令牌已认证"
-        : "本地模式 · 免登录直通";
+        : "本地免登录";
   const hasDemo = (overview?.stats.demo_posts ?? 0) > 0;
   const parsedAliasesPreview = splitAliases(draft.aliasesText);
   const aiSourceError = aiSettings?.source === "error";
@@ -2417,7 +2417,7 @@ export function AdminTab({
     : runtimeLoading && !runtimeLoaded
       ? "加载中..."
       : runtimeSettings?.source === "db"
-        ? "数据库热配置"
+        ? "已保存设置"
         : runtimeSettings?.source === "env"
           ? "环境变量默认"
           : "系统默认";
@@ -2450,7 +2450,7 @@ export function AdminTab({
       ? `账号密码 · ${authStatus.username || "admin"}`
       : authMethod === "token"
         ? "管理员令牌"
-        : "本地免登录";
+        : "本地访问";
 
   const rssEffectiveRunner: SchedulerEffectiveRunner =
     rssSyncSettings?.runtime_status_error
@@ -2468,9 +2468,9 @@ export function AdminTab({
     rssRunnerMissing && (rssSyncEnabled || Boolean(rssSyncSettings?.enabled));
   const rssRunnerStatusText =
     rssEffectiveRunner === "external_worker"
-      ? "独立 Worker 运行中（约 5 秒内热生效）"
+      ? "独立 Worker 运行中（约 5 秒内生效）"
       : rssEffectiveRunner === "web_scheduler"
-        ? "Web 内置调度器运行中（实时热生效）"
+        ? "Web 调度器运行中（立即生效）"
         : rssEffectiveRunner === "none"
           ? "未检测到运行中的调度器"
           : "运行状态未知";
@@ -2480,12 +2480,10 @@ export function AdminTab({
       {/* 顶部模式状态栏 */}
       <div className="admin-banner">
         <div className="admin-banner-left">
+          <h2>运行概览</h2>
           {effectivePublic && <span className="badge badge-info">公开模式</span>}
           <span className={`badge ${isLocalBypass ? "badge-low" : "badge-info"}`}>
             {authBadgeText}
-          </span>
-          <span className="admin-banner-hint">
-            配置修改持久化至数据库，Web 与独立 Worker 进程无需重启即可实时同步生效。
           </span>
         </div>
         {!isLocalBypass && (
@@ -2550,7 +2548,7 @@ export function AdminTab({
               ) : rssSyncLoaded && rssSyncSettings ? (
                 rssSyncSettings.enabled ? (
                   rssEnabledWithoutRunner ? (
-                    <span className="status-text-danger">已开启 · 未检测到调度器</span>
+                    <span className="status-text-danger">已启用 · 未运行</span>
                   ) : rssEnabledUnknownRunner ? (
                     <span className="status-text-warn">已开启 · 运行状态未知</span>
                   ) : (
@@ -2571,9 +2569,6 @@ export function AdminTab({
                 {overview?.sync_meta?.last_sync_at
                   ? formatDateTime(overview.sync_meta.last_sync_at)
                   : "暂无"}
-              </span>
-              <span className={rssEnabledWithoutRunner ? "status-text-danger" : undefined}>
-                {rssRunnerStatusText}
               </span>
             </div>
           </button>
@@ -2620,7 +2615,6 @@ export function AdminTab({
                   ? "读取中..."
                   : "0"}
             </span>
-            <span>前往「AI 与运行参数」配置</span>
           </div>
         </button>
 
@@ -2658,9 +2652,8 @@ export function AdminTab({
             <span>
               {digestSettingsSummary?.auto_push
                 ? "已开启自动推送"
-                : "支持手动一键生成与推送"}
+                : "可手动生成和推送"}
             </span>
-            <span>前往「行情简报」管理</span>
           </div>
         </button>
 
@@ -2692,19 +2685,14 @@ export function AdminTab({
             <span>
               {runtimeLoaded && runtimeSettings
                 ? `登录有效期 ${runtimeSettings.session_ttl_hours} 小时`
-                : "HttpOnly 会话安全保护"}
-            </span>
-            <span>
-              {authStatus.can_setup_account
-                ? "前往初始化管理员账号"
-                : "前往修改密码 / 用户名"}
+                : "登录有效期暂不可用"}
             </span>
           </div>
         </button>
       </div>
 
-      {/* 管理后台 7 个聚焦子导航 Tab */}
-      <div className="admin-subnav">
+      {/* 各设置分区共用同一导航，切换时保留表单草稿 */}
+      <div className="admin-subnav" role="group" aria-label="管理功能">
         <div className="segmented admin-subnav-tabs">
           <button
             type="button"
@@ -2720,7 +2708,7 @@ export function AdminTab({
             onClick={() => setAdminSection("system")}
           >
             <SlidersHorizontal size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            AI 与运行参数
+            AI 与参数
           </button>
           <button
             type="button"
@@ -2736,7 +2724,7 @@ export function AdminTab({
             onClick={() => setAdminSection("notify")}
           >
             <Bell size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            推送通知与订阅
+            通知订阅
           </button>
           <button
             type="button"
@@ -2744,7 +2732,7 @@ export function AdminTab({
             onClick={() => setAdminSection("vendors")}
           >
             <Server size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            厂家与机型词典
+            商家与机型
           </button>
           <button
             type="button"
@@ -2752,7 +2740,7 @@ export function AdminTab({
             onClick={() => setAdminSection("parser")}
           >
             <Beaker size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            解析质量与调试
+            解析调试
           </button>
           <button
             type="button"
@@ -2760,7 +2748,7 @@ export function AdminTab({
             onClick={() => setAdminSection("services")}
           >
             <Shield size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            服务开关与白名单
+            服务与权限
           </button>
           <button
             type="button"
@@ -2778,12 +2766,12 @@ export function AdminTab({
         className="admin-grid-top"
         style={{ display: adminSection === "ops" ? undefined : "none" }}
       >
-        {/* 左侧：定时自动采集控制卡 */}
+        {/* 左侧：定时采集卡 */}
         <section className="panel">
           <div className="panel-header">
             <div className="panel-title">
               <Activity size={16} color="var(--accent-emerald)" />
-              定时自动采集控制
+              定时采集
             </div>
             <div className="rss-sync-badges">
               {rssSyncLoading && !rssSyncLoaded ? (
@@ -2804,7 +2792,7 @@ export function AdminTab({
                     } mono`}
                   >
                     {rssEnabledWithoutRunner
-                      ? "已开启 · 未检测到调度器"
+                      ? "已启用 · 未运行"
                       : rssEnabledUnknownRunner
                         ? "已开启 · 运行状态未知"
                         : rssSyncSettings.enabled
@@ -2813,9 +2801,9 @@ export function AdminTab({
                   </span>
                   <span className="badge badge-info">
                     {rssSyncSettings.source === "db"
-                      ? "数据库热配置"
+                      ? "已保存设置"
                       : rssSyncSettings.source === "env"
-                        ? "环境变量兜底"
+                        ? "环境配置"
                         : "系统默认"}
                   </span>
                   <button
@@ -2869,11 +2857,7 @@ export function AdminTab({
           <form className="admin-form" onSubmit={handleSaveRssSyncSettings}>
             <div className="admin-toggle-row">
               <div>
-                <div className="admin-toggle-label">启用定时自动采集</div>
-                <div className="admin-field-hint">
-                  在线控制后台 RSS 自动拉取启停与频次；当前状态：{rssRunnerStatusText}
-                  ，也可直接在顶部总览卡一键切换开关。
-                </div>
+                <div className="admin-toggle-label">启用定时采集</div>
               </div>
               <label className="toggle-switch">
                 <input
@@ -2891,7 +2875,7 @@ export function AdminTab({
                 <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                 <div className="test-result-body">
                   <div className="test-result-msg">
-                    当前未检测到活跃的采集调度器或独立 Worker 进程，定时采集暂不会自动执行（请确认已使用最新配置重建启动 web 或 worker 服务）。
+                    未检测到调度器，定时采集不会执行。请检查 Web 调度器或独立 Worker 是否已启动。
                   </div>
                 </div>
               </div>
@@ -2920,7 +2904,7 @@ export function AdminTab({
             )}
 
             <div className="admin-field">
-              <label>快捷频次选择</label>
+              <label>采集间隔</label>
               <div className="rss-sync-preset-row">
                 {RSS_SYNC_INTERVAL_PRESETS.map((preset) => {
                   const active =
@@ -2958,7 +2942,7 @@ export function AdminTab({
                   {rssSyncLoaded
                     ? formatRssSyncIntervalHint(rssSyncInterval)
                     : rssSyncLoading
-                      ? "正在加载服务端采集配置..."
+                      ? "正在加载采集设置…"
                       : "加载完成后可编辑"}
                 </span>
               </div>
@@ -3005,7 +2989,7 @@ export function AdminTab({
           <div className="panel-header">
             <div className="panel-title">
               <Wrench size={16} color="var(--accent-emerald)" />
-              手动采集与数据运维
+              数据维护
             </div>
             <span className="badge badge-neutral mono">
               真实 {overview?.stats.real_posts ?? 0} 帖 · 演示{" "}
@@ -3018,9 +3002,9 @@ export function AdminTab({
             <div className="admin-op-card">
               <div className="admin-op-head">
                 <div>
-                  <div className="admin-op-title">手动触发 RSS 采集</div>
+                  <div className="admin-op-title">手动采集</div>
                   <div className="admin-field-hint">
-                    立即拉取当前配置的 RSS 源并按最新词典与 AI 配置增量解析入库。
+                    获取新帖并更新行情。
                   </div>
                 </div>
                 <button
@@ -3078,9 +3062,9 @@ export function AdminTab({
             <div className="admin-op-card">
               <div className="admin-op-head">
                 <div>
-                  <div className="admin-op-title">重解析历史真实帖子</div>
+                  <div className="admin-op-title">重新解析历史帖子</div>
                   <div className="admin-field-hint">
-                    仅作用于真实交易帖子（不含演示数据）。修改厂家/SKU 规则或行情窗口后，可立即回刷历史原帖并重算中位数、闭环配对与预警。
+                    按最新规则重新计算中位价、低买高卖记录和预警。仅处理真实交易帖。
                   </div>
                 </div>
                 <button
@@ -3095,7 +3079,7 @@ export function AdminTab({
               </div>
               <div className="reparse-filter-grid">
                 <div className="admin-field">
-                  <label htmlFor="reparse-scope">范围（scope）</label>
+                  <label htmlFor="reparse-scope">处理范围</label>
                   <select
                     id="reparse-scope"
                     className="select-input"
@@ -3159,7 +3143,7 @@ export function AdminTab({
                   checked={reparseAllowLlm}
                   onChange={(e) => setReparseAllowLlm(e.target.checked)}
                 />
-                <span>重解析时允许调用 AI 提纯（默认关闭，仅使用本地规则高速回刷）</span>
+                <span>使用 AI 辅助解析（可能产生费用）</span>
               </label>
               {(reparsePending || reparsePendingNotice) && (
                 <div className="test-result-box warn">
@@ -3211,9 +3195,9 @@ export function AdminTab({
               <div className="admin-op-card">
                 <div className="admin-op-head">
                   <div>
-                    <div className="admin-op-title">演示数据管理（本地模式）</div>
+                    <div className="admin-op-title">演示数据</div>
                     <div className="admin-field-hint">
-                      演示数据与真实 RSS 数据完全隔离存储，可随时导入或一键清理。
+                      导入或清空演示数据不会影响真实行情。
                     </div>
                   </div>
                   <div className="tag-row">
@@ -3923,7 +3907,7 @@ export function AdminTab({
             <form className="admin-form" onSubmit={handleSetupAdminAccount}>
               <div className="admin-inline-info">
                 {isLocalBypass
-                  ? "当前处于本地免登录直通模式。设置管理员账号密码后，管理后台及受保护写接口将切换为账号密码保护，并自动为当前浏览器签发登录会话。"
+                  ? "当前本地访问无需登录。设置账号密码后，管理后台和受保护的写入操作将要求登录，当前浏览器会自动登录。"
                   : "当前使用 ADMIN_TOKEN 登录，尚未初始化管理员账号密码。创建后即可直接使用账号密码登录后台，原有 ADMIN_TOKEN 仍可作为 API/运维令牌保留使用。"}
               </div>
               <div className="admin-field">
@@ -4124,7 +4108,7 @@ export function AdminTab({
         </section>
       </div>
 
-      {/* 分区 2：监听的 VPS 厂家与机型词典 */}
+      {/* 分区 2：商家与机型 */}
       <section
         className="panel"
         style={{ display: adminSection === "vendors" ? undefined : "none" }}
@@ -4132,7 +4116,7 @@ export function AdminTab({
         <div className="panel-header">
           <div className="panel-title">
             <Server size={16} color="var(--accent-violet)" />
-            监听的 VPS 厂家与机型词典
+            商家与机型
             <span className="badge badge-neutral mono">共 {vendors.length} 家</span>
           </div>
           <div className="filter-row">

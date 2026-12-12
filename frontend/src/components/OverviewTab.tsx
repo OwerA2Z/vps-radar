@@ -406,7 +406,7 @@ export function OverviewTab({
       )}
 
       {/* 预警中心 */}
-      <div className="panel">
+      <div className="panel alert-center">
         <div className="panel-header">
           <div className="panel-title">
             <AlertTriangle size={16} color="var(--accent-amber)" />
@@ -419,6 +419,7 @@ export function OverviewTab({
           <div className="filter-row">
             <select
               className="select-input"
+              aria-label="预警类型"
               value={alertType}
               onChange={(e) => setAlertType(e.target.value)}
             >
@@ -431,6 +432,7 @@ export function OverviewTab({
 
             <select
               className="select-input"
+              aria-label="预警级别"
               value={severity}
               onChange={(e) => setSeverity(e.target.value)}
             >
@@ -442,6 +444,7 @@ export function OverviewTab({
 
             <select
               className="select-input"
+              aria-label="已读状态"
               value={readFilter}
               onChange={(e) => setReadFilter(e.target.value)}
             >
@@ -498,9 +501,9 @@ export function OverviewTab({
                       {formatShortDate(item.created_at)}
                     </span>
                   </div>
-                  <div className="alert-title" onClick={() => handleAlertClick(item)}>
+                  <button type="button" className="alert-title" onClick={() => handleAlertClick(item)}>
                     {item.title}
-                  </div>
+                  </button>
                   <div className="alert-summary">{item.summary}</div>
                 </div>
 
