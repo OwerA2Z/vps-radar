@@ -11,7 +11,6 @@ import {
   Lock,
   Monitor,
   Moon,
-  Radar,
   RefreshCw,
   Settings,
   ShieldAlert,
@@ -697,6 +696,15 @@ export default function App() {
     [buildCurrentRoute]
   );
 
+  function returnHome() {
+    // 在首页再次点击也要收起菜单并回到顶部，不重复写入历史。
+    setNavOpen(false);
+    setToolsOpen(false);
+    const home = overviewAccessState === "ok" ? "overview" : firstAvailableTab ?? "overview";
+    if (activeTab !== home) handleSelectTab(home);
+    window.scrollTo(0, 0);
+  }
+
   const navigateToSku = useCallback(
     (vendor: string, skuKey?: string, days: TrendDays = trendDaysRef.current) => {
       const nextVendor = vendor || "ALL";
@@ -831,12 +839,12 @@ export default function App() {
       <header className="topbar">
         <div className="topbar-inner">
           <div className="brand">
-            <div className="brand-icon">
-              <Radar size={20} />
-            </div>
+            <button type="button" className="mobile-brand home-logo" onClick={returnHome} aria-label="VPS 行情雷达，返回首页">
+              <img className="brand-icon" src="/favicon.svg" alt="" />
+              VPS 行情雷达
+            </button>
             <div>
               <div className="brand-title">
-                <span className="mobile-brand">VPS 行情雷达</span>
                 <span className="desktop-title">{TAB_LABELS[activeTab]}</span>
                 {isBootReady && publicMode && (
                   <span className="status-pill">
@@ -975,7 +983,9 @@ export default function App() {
 
       {/* 主视图 Tab 导航（按服务模块开关动态显示，管理后台始终可见） */}
       <nav className="tabbar-wrap" aria-label="主导航">
-        <div className="rail-logo"><Radar size={30} /> VPS 行情雷达</div>
+        <button type="button" className="rail-logo home-logo" onClick={returnHome} aria-label="VPS 行情雷达，返回首页">
+          <img src="/favicon.svg" width={32} height={32} alt="" /> VPS 行情雷达
+        </button>
         <div
           ref={tabStrip}
           id="page-tabs"

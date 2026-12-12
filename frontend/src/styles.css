@@ -134,15 +134,22 @@ a:hover {
   gap: 10px;
 }
 
+.home-logo {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.home-logo:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: -2px; }
+.home-logo:hover img { filter: brightness(1.1); }
+.mobile-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
 .brand-icon {
   width: 40px;
   height: 40px;
-  display: grid;
-  place-items: center;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #12aa8e, #00655e);
-  color: white;
-  box-shadow: 0 4px 14px rgb(3 105 194 / 22%);
+  display: block;
+  border-radius: 24%;
 }
 
 .brand-title {
@@ -437,7 +444,6 @@ a:hover {
     font-size: 17px;
     font-weight: 750;
   }
-  .rail-logo svg { color: #58ecc4; }
   .tabbar { flex-direction: column; gap: 7px; padding: 0 14px; }
   .tab-btn {
     border: 0;
@@ -526,7 +532,6 @@ a:hover {
 @media (min-width: 1100px) {
   [data-theme="light"] .tabbar-wrap { background: white; border-color: var(--border-subtle); }
   [data-theme="light"] .rail-logo { color: #143d38; }
-  [data-theme="light"] .rail-logo svg { color: var(--accent-cyan); }
   [data-theme="light"] .tab-btn { color: var(--text-secondary); }
   [data-theme="light"] .tab-btn:hover { background: #edf7f4; }
   [data-theme="light"] .tab-btn.active { background: #d2f5ea; color: #006352; }
@@ -2931,7 +2936,8 @@ table.data-table tbody tr:hover {
   .topbar-controls .segmented button { flex: 1; white-space: nowrap; }
   .brand { flex: 1; }
   .brand-title .status-pill { white-space: normal; overflow-wrap: anywhere; padding: 2px 5px; font-size: 10px; }
-  .brand-icon { flex: 0 0 34px; height: 34px; }
+  .mobile-brand { font-size: 16px; }
+  .brand-icon { width: 34px; height: 34px; }
   .brand > div:last-child { min-width: 0; }
 
   /* 导航常驻；展开后仍沿用同一组动态权限按钮。 */
