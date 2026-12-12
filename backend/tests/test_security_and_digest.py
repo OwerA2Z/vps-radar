@@ -65,6 +65,15 @@ def _mock_notifier_httpx(monkeypatch, handler):
     monkeypatch.setattr(notifier.httpx, "Client", _make_client)
 
 
+def test_notifier_mock_does_not_replace_rss_client(monkeypatch):
+    from app import collector
+
+    rss_client = collector.httpx.Client
+    _mock_notifier_httpx(monkeypatch, lambda **kw: (500, b"boom"))
+    assert notifier.httpx.Client is not rss_client
+    assert collector.httpx.Client is rss_client
+
+
 def test_overview_truncates_alert_keys_at_500_with_total_and_flag(tmp_path):
     """D-1: /api/overview 超过 500 条预警时截断至 500，并返回 alert_keys_total 与 alert_keys_truncated。"""
     db_path = tmp_path / "overview_limit.db"

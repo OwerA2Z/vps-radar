@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
+from app import notifier
 from app.admin_store import invalidate_fx_rates_cache, invalidate_vendor_catalog_cache
 from app.cache import api_cache
 from app.db import dispose_all_engines
@@ -49,6 +53,10 @@ def _isolate_test_environment(tmp_path, monkeypatch):
         monkeypatch.delenv(env_key, raising=False)
 
     monkeypatch.setenv("RADAR_DB_PATH", str(tmp_path / "isolated_default.db"))
+    # 普通 TestClient 不启动后台采集，调度器测试自行显式开启。
+    monkeypatch.setenv("ENABLE_SCHEDULER", "0")
+    # 通知测试替换 Client 时只修改本模块的命名空间，避免 RSS 重试被计为推送。
+    monkeypatch.setattr(notifier, "httpx", SimpleNamespace(**vars(httpx)))
     invalidate_vendor_catalog_cache()
     invalidate_fx_rates_cache()
     invalidate_service_access_cache()
