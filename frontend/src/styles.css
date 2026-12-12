@@ -765,7 +765,7 @@ button.alert-title:hover { color: var(--accent-cyan); }
   .trend-layout > .panel > .sku-list { min-height: 120px; max-height: none; flex: 1 1 auto; }
   .trend-detail { overflow-y: auto; overscroll-behavior-y: contain; padding-right: 4px; }
   .trend-detail:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: 3px; }
-  .trend-detail #daily-records { scroll-margin-top: 8px; }
+  .trend-detail #daily-records { scroll-margin-top: 132px; }
   .trend-layout .back-top { bottom: 58px; right: 40px; }
   .main-content:has(.trend-layout) ~ .site-footer { margin-top: 0; }
   .main-content:has(.trend-layout) ~ .site-footer .site-footer-inner { padding-block: 8px; }
@@ -4007,11 +4007,11 @@ body:has(.trend-picker[open]) { overflow: hidden; }
     color: var(--text-secondary);
   }
   .compare-cards td:first-child, .compare-cards td:last-child,
-  .record-cards td:nth-child(3), .record-cards td:nth-child(n+8),
+  .record-cards td:first-child, .record-cards td:nth-child(2),
   .trader-cards td:nth-child(3), .trader-cards td:nth-child(n+8) { grid-column: 1 / -1; }
   .compare-cards .link-btn { font-size: 15px; text-align: left; }
-  .record-cards td:nth-child(3) { font-weight: 600; font-size: 14px; }
-  .record-cards td:nth-child(2) .tag-row { justify-content: flex-end; flex-wrap: wrap !important; }
+  .record-cards td:first-child { font-size: 14px; }
+  .record-cards .record-actions { grid-column: 1/-1; }
   .trader-cards td:first-child { grid-area: 1 / 2; text-align: right; align-self: start; }
   .trader-cards td:first-child::before { content: "#"; }
   .trader-cards td:nth-child(2) { grid-area: 1 / 1 / 2 / 3; padding-right: 34px; }
@@ -4219,3 +4219,117 @@ button.vendor-line:hover, .vendor-line[aria-pressed=true] { color:var(--accent-c
   font-size:13px; color:var(--text-secondary); margin:16px 0;
 }
 .quality-complete strong { color:var(--text-primary); }
+
+/* 详情滚动时保留当前报价和筛选条件。 */
+.trend-tools {
+  display:grid; gap:10px; padding:12px 16px; background:var(--bg-surface);
+  border:1px solid var(--border-subtle); border-radius:14px; box-shadow:0 3px 12px rgb(8 26 54 / 5%);
+}
+.trend-tools-title { display:flex; gap:9px; align-items:center; flex-wrap:wrap; color:var(--text-secondary); font-size:13px; }
+.trend-tools-title strong { color:var(--text-primary); font-size:16px; overflow-wrap:anywhere; }
+.trend-tools-title span:last-child { margin-left:auto; }
+.trend-tools-title b { color:var(--status-ask-text); font-family:var(--font-mono); }
+.trend-tools .filter-row, .trend-fullscreen .filter-row { display:flex; gap:7px; flex-wrap:wrap; }
+.trend-tools .segmented button { padding-inline:9px; }
+.recent-toggle { margin-left:auto; }
+.recent-toggle[aria-pressed=true], .quick-search .quick-row[aria-current=true] {
+  color:var(--accent-cyan); background:var(--bg-hover);
+}
+.quick-search .quote-head:first-child { position:sticky; top:0; z-index:1; background:var(--bg-surface); }
+.trend-fullscreen {
+  box-sizing:border-box; width:100vw; max-width:none; height:100dvh; max-height:none;
+  background:var(--bg-surface); color:var(--text-primary); border:0; padding:clamp(12px,3vw,32px);
+  margin:0; grid-template-rows:auto auto minmax(230px,1fr); gap:12px;
+}
+.trend-fullscreen[open] { display:grid; }
+body:has(.trend-fullscreen[open]) { overflow:hidden; }
+.record-meta,.record-extra { font-size:12px; color:var(--text-secondary); }
+.record-extra,.record-actions details { margin-top:5px; }
+.record-extra summary,.record-actions summary { cursor:pointer; }
+.record-actions summary { color:var(--text-secondary); }
+.record-actions .btn { padding:5px; font-size:12px; }
+.record-actions a { white-space:nowrap; }
+.record-cards .trade-record-title-cell { margin:5px 0; line-height:1.55; font-weight:600; }
+.record-cards .link-btn,.record-cards td { overflow-wrap:anywhere; white-space:normal; }
+@media (min-width:1025px) {
+  .trend-layout.is-wide { grid-template-columns:minmax(0,1fr); }
+  .trend-layout.is-wide > .panel { display:none; }
+  .trend-tools { position:sticky; top:0; z-index:7; }
+  table.record-cards { table-layout:fixed; }
+  table.record-cards th, table.record-cards td { padding:12px 6px; }
+  .record-cards th:nth-child(2) { width:16%; }
+  .record-cards th:nth-child(3), .record-cards th:nth-child(4) { width:14%; }
+  .record-cards th:last-child { width:82px; }
+}
+@media (max-width:1024px) {
+  .record-actions { display:flex !important; gap:18px; align-items:baseline; }
+  .record-actions .btn, .record-actions summary, .record-actions a { padding-block:8px; }
+  .trend-tools { padding:12px; }
+  .trend-tools .btn { min-height:34px; }
+}
+
+/* 新帖较多时限制列表高度，避免把下方预警推到数屏以外。 */
+.market-feed { grid-column: 1 / -1; }
+.market-feed .quote-head { flex-wrap: wrap; gap: 8px; }
+.market-feed p { color: var(--text-secondary); font-size: 12px; margin: 10px 0; }
+.feed-list { max-height: 285px; overflow: auto; }
+.feed-list .pulse-row { grid-template-columns: 18px minmax(0, 1fr) auto 14px; min-height: 56px; }
+.feed-list strong { min-width: 0; }
+.feed-list b { text-align: right; }
+.feed-list small { display: block; margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; }
+.watch-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
+.watch-group .select-input { width: auto; max-width: 80%; }
+
+.feed-controls, .history-band, .target-editor, .target-editor label {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.feed-controls, .history-band { margin-top: 12px; }
+.feed-controls .select-input, .feed-controls .text-input, .target-editor .text-input {
+  width: auto; max-width: 100%; min-width: 0; font-size: 13px;
+}
+.feed-controls .text-input, .target-editor .text-input { width: 110px; }
+.history-band, .target-editor, .quote-timeline { color: var(--text-secondary); font-size: 12px; }
+.history-band b, .quote-timeline summary { color: var(--accent-cyan); }
+.quote-timeline summary { cursor: pointer; }
+.target-editor { order: 10; flex-basis: 100%; padding: 12px; background: var(--bg-surface-2); border-radius: 10px; }
+.target-editor small { flex-basis: 100%; font-size: 12px; }
+@media (max-width: 540px) {
+  .feed-controls { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .feed-controls .segmented { grid-column: 1 / -1; justify-self: start; }
+  .feed-controls .text-input { width: 100%; }
+  .feed-list strong small:not(:first-child) { white-space: normal; }
+}
+
+/* 捡漏列表按报价、差价和卖家纵向对齐，窄屏保留首行机型与原帖入口。 */
+.deals .select-input { width: auto; max-width: 48%; }
+.deals p, .estimate p, .deals small, .estimate small {
+  color: var(--text-secondary); font-size: 12px; line-height: 1.65;
+}
+.deal-row {
+  display:grid; grid-template-columns:minmax(0,2fr) 1.25fr 1fr 1fr auto; gap:16px;
+  padding: 18px 0; align-items:center; border-top:1px solid var(--border-subtle); font-size:13px;
+}
+.deal-row > div { min-width:0; overflow-wrap:anywhere; }
+.deal-row .link-btn { font-weight: 650; text-align:left; overflow-wrap:anywhere; }
+.deal-row .badge { margin-left:6px; }
+.deal-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-secondary); }
+.deal-row small { display:block; margin:3px 0; }
+.deal-row strong { font: 700 18px var(--font-mono); }
+.deal-actions { display:flex; gap:6px; flex-wrap:wrap; }
+.estimate-prices { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.estimate-prices span { background:var(--bg-surface-2); padding:12px; border-radius:10px; font-size:12px; }
+.estimate-prices b { display:block; margin-top:6px; font:700 20px var(--font-mono); overflow-wrap:anywhere; }
+.estimate-prices span:first-child b { color:var(--accent-cyan); }
+.estimate-ref { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:10px; align-items:center;
+  padding:10px 0; border-top:1px solid var(--border-subtle); font-size:12px; }
+.estimate-ref a, .estimate-ref span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.estimate-ref a { color:var(--accent-cyan); }
+@media(max-width:1050px) {
+  .deal-row { grid-template-columns:1fr 1fr; gap:10px; }
+  .deal-row > div:first-child { grid-column:1/-1; }
+  .deal-actions { justify-content:flex-end; }
+  .deals .segmented { display:flex; flex-wrap:wrap; }
+  .deals .segmented button { flex:1; padding-inline:4px; }
+  .estimate-ref { grid-template-columns:minmax(0,1fr) auto; gap:4px; }
+  .estimate-ref small { grid-column:1/-1; }
+}

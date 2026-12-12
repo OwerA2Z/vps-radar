@@ -32,6 +32,7 @@ type RouteStatusFilter = "all" | "public" | "admin_only" | "disabled" | "customi
 const FRONTEND_TAB_LABELS: Record<TabId, string> = {
   overview: "总览预警",
   trends: "价格趋势",
+  deals: "捡漏中心",
   traders: "倒手雷达榜",
   timeline: "查人时间线",
   watchlist: "我的关注",

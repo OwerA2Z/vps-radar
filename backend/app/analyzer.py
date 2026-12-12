@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -1624,6 +1625,8 @@ def get_sku_trend(
 
     # 评价与买卖盘采用相同的近30自然日；已结束的历史报价仅参与分布。
     start = (today - timedelta(days=29)).isoformat()
+    history_prices = [float(row[value_col]) for row, dt in parsed_rows
+                      if dt and dt <= now and row[value_col] is not None and row["direction"] == "sell"]
     samples, asks, bids = [], [], []
     for row, dt in parsed_rows:
         if not dt or dt > now or row[value_col] is None or _format_local_day(dt, display_tz) < start:
@@ -1637,6 +1640,10 @@ def get_sku_trend(
             bids.append(price)
     ask, bid = min(asks, default=None), max(bids, default=None)
     market = {
+        "history_low": min(history_prices, default=None), "history_high": max(history_prices, default=None),
+        "history_count": len(history_prices),
+        "history_rank": round(100 * sum((x < ask) + (x == ask) / 2 for x in history_prices) / len(history_prices))
+        if ask is not None and len(history_prices) >= 5 else None,
         "ask": ask, "bid": bid, "asks": len(asks), "bids": len(bids),
         "count": len(samples), "median": round(median(samples), 2) if samples else None,
         "low": min(samples, default=None), "high": max(samples, default=None),
@@ -1653,6 +1660,8 @@ def get_sku_trend(
     for r, dt_utc in limited_pairs:
         tr_status = str(r.get("trade_status") or "active")
         rec_item: dict[str, Any] = {
+            "quote_history": json.loads(r["quote_history_json"] or "[]"),
+            "previous_quote_cny": r["previous_quote_cny"],
             "local_day": _format_local_day(dt_utc, display_tz) if dt_utc else None,
             "post_id": r["post_id"],
             "title": r["title"],
@@ -2151,6 +2160,79 @@ def get_user_profile(
     }
 
 
+def _offer_band(offers: list[dict[str, Any]]) -> dict[str, Any]:
+    """同一卖家仅计最近一帖；保留有效样本中的近三帖，便于核对报价。"""
+    by_seller = {}
+    for row in offers:
+        by_seller.setdefault(row["creator"].casefold(), row)
+    values, _ = _filter_iqr_outliers([row["net_premium_cny"] for row in by_seller.values()])
+    valid = set(values)
+    refs = [row for row in by_seller.values() if row["net_premium_cny"] in valid][:3]
+    result = {"count": len(values), "refs": refs, "low": None, "median": None, "high": None}
+    if len(values) >= 3:
+        low, mid, high = quantiles(values, n=4, method="inclusive")
+        result.update(low=round(low, 2), median=round(mid, 2), high=round(high, 2))
+    return result
+
+
+def market_offers(conn: Connection, mode: str, sku: str | None = None,
+                  exclude: str | None = None) -> dict[str, Any]:
+    """近 90 天按机型和数据域独立估价。捡漏只看 30 天内在售帖，排除卖家自己的所有报价。"""
+    now = datetime.now(timezone.utc)
+    catalog = get_sku_catalog_from_conn(conn)
+    t = trade_records.c
+    query = (select(t.post_id, t.creator, t.sku_key, t.sku_label, t.vendor, t.region, t.pub_date,
+                    t.trade_status, t.is_demo, t.net_premium_cny, t.ask_price_cny, t.expire_date,
+                    t.price_mode, t.renew_price, t.renew_currency, t.billing_cycle, raw_posts.c.link, raw_posts.c.title)
+             .select_from(trade_records.join(raw_posts, t.post_id == raw_posts.c.post_id))
+             .where(mode_condition(mode, t.is_demo), t.asset_type == "vps", t.direction == "sell",
+                    t.net_premium_cny.is_not(None), t.pub_date >= (now - timedelta(days=92)).date().isoformat()))
+    if sku:
+        query = query.where(t.sku_key == sku)
+    groups = defaultdict(list)
+    for row in conn.execute(query).mappings():
+        dt = _try_parse_utc_datetime(row["pub_date"])
+        if not dt or not now - timedelta(days=90) <= dt <= now or not math.isfinite(row["net_premium_cny"]):
+            continue
+        if not _is_concrete_sku(row["sku_key"], row["vendor"], sku_catalog=catalog):
+            continue
+        groups[(row["sku_key"], row["is_demo"])].append((dt, dict(row)))
+    deals, estimates = [], []
+    for (_, demo), pairs in groups.items():
+        pairs.sort(key=lambda p: (p[0], p[1]["post_id"]), reverse=True)
+        offers = [row for _, row in pairs]
+        if sku:
+            owner = next((r["creator"].casefold() for r in offers if r["post_id"] == exclude), None)
+            estimates.append({"demo": bool(demo), **_offer_band(
+                [r for r in offers if r["creator"].casefold() != owner])})
+            continue
+        # 先按卖家压缩参考集，重复发帖不会增加权重。
+        sellers = {}
+        for row in offers:
+            sellers.setdefault(row["creator"].casefold(), row)
+        if len(sellers) < 4:
+            continue
+        bands = {}
+        for dt, row in pairs:
+            if dt < now - timedelta(days=30):
+                break
+            if row["trade_status"] != "active" or (row["expire_date"] and row["expire_date"] <= now.date().isoformat()):
+                continue
+            seller = row["creator"].casefold()
+            if seller not in bands:
+                bands[seller] = _offer_band([r for name, r in sellers.items() if name != seller])
+            band = bands[seller]
+            mid = band["median"]
+            if mid is None or row["net_premium_cny"] >= mid:
+                continue
+            gap = round(mid - row["net_premium_cny"], 2)
+            if gap > 0:
+                deals.append({**row, "median": mid, "count": band["count"], "gap": gap,
+                              "discount": round(gap / mid * 100, 1) if mid > 0 else None,
+                              "timestamp": dt.timestamp()})
+    return {"items": deals, "estimates": sorted(estimates, key=lambda e: e["demo"])}
+
+
 def _market_pulse(
     conn: Connection, mode: str, display_tz: tzinfo, now: datetime,
     catalog: dict[str, dict[str, str]],
@@ -2163,6 +2245,9 @@ def _market_pulse(
     names: dict[str, dict[str, str]] = {}
     prices: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     bargains = []
+    listings = []
+    # 两个相邻等长窗口分别统计发帖量和卖单中位数，避免自然日跨零点造成跳变。
+    windows = {hours: defaultdict(lambda: [[0, []], [0, []]]) for hours in (24, 168)}
     t = trade_records.c
     # RSS 记录为 UTC ISO；先宽取候选，再按展示时区精确切日，兼容历史带偏移的时间。
     # 预警表按帖子去重，避免同一挂单有多条预警时重复计数。
@@ -2171,10 +2256,11 @@ def _market_pulse(
     )
     rows = conn.execute(
         select(t.sku_key, t.sku_label, t.vendor, t.pub_date, t.direction, t.net_premium_cny,
-               t.trade_status, raw_posts.c.link, t.post_id.in_(low_posts).label("bargain"))
+               t.trade_status, t.ask_price_cny, t.price_mode, t.previous_quote_cny, t.region, t.quote_history_json,
+               raw_posts.c.link, raw_posts.c.title, t.post_id.in_(low_posts).label("bargain"))
         .select_from(trade_records.outerjoin(raw_posts, raw_posts.c.post_id == t.post_id))
         .where(mode_condition(mode, t.is_demo), t.asset_type == "vps",
-               t.pub_date >= (today - timedelta(days=8)).isoformat())
+               t.pub_date >= (today - timedelta(days=16)).isoformat())
         .order_by(desc(t.pub_date), desc(t.post_id))
     ).mappings()
     for row in rows:
@@ -2182,15 +2268,33 @@ def _market_pulse(
         if dt is None or dt > now:
             continue
         day = _format_local_day(dt, display_tz)
-        if day not in counts:
-            continue
-        counts[day] += 1
+        if day in counts:
+            counts[day] += 1
         key = row["sku_key"]
         if not _is_concrete_sku(key, row["vendor"], sku_catalog=catalog):
             continue
         names.setdefault(key, {field: row[field] for field in ("sku_key", "sku_label", "vendor")})
-        activity[key] += 1
         price = row["net_premium_cny"]
+        age = (now - dt).total_seconds()
+        for hours, buckets in windows.items():
+            period = int(age // (hours * 3600))
+            if period < 2:
+                bucket = buckets[key][period]
+                bucket[0] += 1
+                if row["direction"] == "sell" and price is not None:
+                    bucket[1].append(price)
+        if day not in counts:
+            continue
+        activity[key] += 1
+        if row["direction"] == "sell" and row["trade_status"] == "active":
+            total = row["price_mode"] == "total"
+            changes_for_post = json.loads(row["quote_history_json"] or "[]")
+            cuts = [item for item in changes_for_post if item["before"] > item["after"]]
+            listings.append((dt, {**names[key], "region": row["region"],
+                                  "cuts": len(cuts), "last_cut": cuts[-1]["at"] if cuts else None,
+                                  "saved": round(sum(c["before"] - c["after"] for c in cuts), 2), "posted": row["pub_date"], "link": row["link"],
+                                  "title": row["title"], "previous": row["previous_quote_cny"],
+                                  "total": total, "value": row["ask_price_cny"] if total else price}))
         if row["direction"] != "sell" or price is None:
             continue
         prices[key][day].append(price)
@@ -2207,9 +2311,29 @@ def _market_pulse(
             movers.append({**names[key], "value": delta})
     movers.sort(key=lambda item: (-abs(item["value"]), item["sku_key"]))
     bargains.sort(key=lambda pair: pair[0], reverse=True)
+    listings.sort(key=lambda pair: pair[0], reverse=True)
+    changes = {}
+    for hours, buckets in windows.items():
+        ranking = []
+        for key, ((count, asks), (prev_count, prev_asks)) in buckets.items():
+            delta = round(median(asks) - median(prev_asks), 2) if asks and prev_asks else None
+            if delta or count != prev_count:
+                ranking.append({**names[key], "value": delta, "heat": count - prev_count, "count": count,
+                                "samples": len(asks), "prior_samples": len(prev_asks)})
+        ranking.sort(key=lambda r: (-abs(r["value"] or 0), -abs(r["heat"]), r["sku_key"]))
+        # 按不同维度分别取候选，避免大幅涨价挤掉跌幅榜和纯热度变化。
+        leaders = ranking[:10]
+        for sign in (1, -1):
+            leaders.extend([r for r in ranking if (r["value"] or 0) * sign > 0][:10])
+        leaders.extend(sorted(ranking, key=lambda r: -abs(r["heat"]))[:10])
+        changes[str(hours)] = list({r["sku_key"]: r for r in leaders}.values())
+
     return {
         "days": [{"date": day, "count": count} for day, count in counts.items()],
         "hot": [{**names[key], "value": count} for key, count in activity.most_common(5)],
+        "changes": changes,
+        "latest": [item for _, item in listings[:200]],
+        "drops": [item for _, item in listings if item["previous"] is not None or item["cuts"]][:200],
         "movers": movers[:5],
         "bargains": [item for _, item in bargains[:5]],
     }

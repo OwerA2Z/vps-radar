@@ -10,6 +10,7 @@ export type FrontendTabId = Exclude<TabId, "admin">;
 export const FRONTEND_TAB_ORDER: FrontendTabId[] = [
   "overview",
   "trends",
+  "deals",
   "traders",
   "timeline",
   "watchlist",
@@ -19,6 +20,7 @@ export const FRONTEND_TAB_ORDER: FrontendTabId[] = [
 export const TAB_TO_MODULE_ID: Record<FrontendTabId, string> = {
   overview: "overview",
   trends: "trends",
+  deals: "trends",
   traders: "traders",
   timeline: "timeline",
   watchlist: "watchlist",

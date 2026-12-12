@@ -6,7 +6,8 @@ import {
   ManualTradeRecordsList,
 } from "./ManualTradeRecordsModal";
 import { TradeRecordEditModal } from "./TradeRecordEditModal";
-import { TrendRecordsTable, TrendTab } from "./TrendTab";
+import { newPosts } from "./WatchlistTab";
+import { filterTrades, TrendRecordsTable, TrendTab } from "./TrendTab";
 
 const baseRecord: TradeRecordItem = {
   post_id: "10001",
@@ -34,6 +35,23 @@ const baseRecord: TradeRecordItem = {
   manual_edited_by: null,
   manual_edited_at: null,
 };
+
+it("按帖子标识统计新增，删除旧帖不抵消新帖，首次访问不回填", () => {
+  const rows: [string, string][] = [["keep", "buy"], ["new", "sell"], ["other", "buy"]];
+  expect(newPosts(undefined, rows)).toEqual({asks: 0, bids: 0});
+  expect(newPosts(["keep", "deleted"], rows)).toEqual({asks: 1, bids: 1});
+});
+
+it("在售过滤已完结，按价格排序始终将缺价置后", () => {
+  const rows: TradeRecordItem[] = [
+    baseRecord,
+    {...baseRecord, post_id: "b", direction: "buy", net_premium_cny: null},
+    {...baseRecord, post_id: "c", trade_status: "closed", net_premium_cny: -15},
+  ];
+  expect(filterTrades(rows, "sell", "latest", false, "net_premium")).toEqual([baseRecord]);
+  expect(filterTrades(rows, "all", "asc", false, "net_premium").map(x => x.post_id)).toEqual(["c", "10001", "b"]);
+  expect(filterTrades(rows, "all", "desc", true, "net_premium").map(x => x.post_id)).toEqual(["10001", "b"]);
+});
 
 const manualDetails: AdminTradeRecordDetail[] = [
   {

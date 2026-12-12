@@ -76,6 +76,8 @@ trade_records = Table(
     Column("sku_label", String(160), nullable=False, server_default="未知机型"),
     Column("region", String(32), nullable=False, server_default=""),
     Column("price_mode", String(24), nullable=False, server_default="unknown"),
+    Column("quote_history_json", Text, nullable=True),
+    Column("previous_quote_cny", Float, nullable=True),
     Column("ask_price_cny", Float, nullable=True),
     Column("renew_price", Float, nullable=True),
     Column("renew_currency", String(16), nullable=True),
@@ -572,6 +574,8 @@ def _ensure_trade_records_columns(conn: Connection) -> bool:
     added_trade_status = False
     migrations = [
         ("trade_status", "VARCHAR(16) NOT NULL DEFAULT 'active'"),
+        ("quote_history_json", "TEXT"),
+        ("previous_quote_cny", "FLOAT"),
         ("manual_override", "INTEGER NOT NULL DEFAULT 0"),
         ("manual_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("manual_note", "TEXT"),

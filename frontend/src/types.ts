@@ -2,6 +2,7 @@ export type DataMode = "all" | "real" | "demo";
 export type TabId =
   | "overview"
   | "trends"
+  | "deals"
   | "traders"
   | "timeline"
   | "watchlist"
@@ -38,6 +39,24 @@ export interface MarketPulse {
   hot: PulseEntry[];
   movers: PulseEntry[];
   bargains: PulseEntry[];
+  changes?: Record<string, MarketUpdate[]>;
+  latest?: MarketUpdate[];
+  drops?: MarketUpdate[];
+}
+
+export interface MarketUpdate extends Omit<PulseEntry, "value"> {
+  value: number | null;
+  region?: string;
+  saved?: number;
+  cuts?: number;
+  last_cut?: string;
+  samples?: number;
+  prior_samples?: number;
+  heat?: number;
+  count?: number;
+  total?: boolean;
+  previous?: number | null;
+  title?: string;
 }
 
 export interface PulseEntry {
@@ -132,6 +151,8 @@ export interface DailyMedianPoint {
 }
 
 export interface TradeRecordItem {
+  quote_history?: {at: string; before: number; after: number}[];
+  previous_quote_cny?: number | null;
   local_day?: string;
   post_id: string;
   title: string;
@@ -213,6 +234,7 @@ export interface AdminManualTradeRecordsResponse {
 export interface SkuTrendResponse {
   daily_ranges?: Record<"ask" | "bid", Record<string, {low: number; high: number}>>;
   market?: {
+    history_count?: number; history_low?: number; history_high?: number; history_rank?: number | null;
     ask: number | null; bid: number | null; asks: number; bids: number;
     low: number | null; high: number | null; median: number | null;
     count: number; rank: number | null;
@@ -682,6 +704,7 @@ export interface NotifyCustomSubscription {
   sku_key: string;
   direction: NotifySubDirection;
   max_net_premium_cny: number | null;
+  historical_low?: boolean;
   min_discount_below_median_cny: number | null;
 }
 
@@ -836,7 +859,23 @@ export interface CalculatorMetaResponse {
   sku_presets: CalculatorSkuPreset[];
 }
 
+export interface MarketOffer extends CalculatorPrefill {
+  sku_key: string; sku_label: string; vendor: string; region: string;
+  creator: string; post_id: string; pub_date: string; link: string; title: string;
+  net_premium_cny: number; trade_status: string; is_demo: number;
+}
+export interface Deal extends MarketOffer {
+  median: number; gap: number; count: number; discount: number | null; timestamp: number;
+}
+export interface EstimateBand {
+  demo: boolean; count: number; low: number | null; median: number | null;
+  high: number | null; refs: MarketOffer[];
+}
 export interface CalculatorPrefill {
+  price_mode?: string;
+  net_premium_cny?: number | null;
+  post_id?: string;
+  is_demo?: number;
   sku_key?: string | null;
   ask_price_cny?: number | null;
   expire_date?: string | null;

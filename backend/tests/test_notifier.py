@@ -2458,3 +2458,62 @@ def test_post_notify_json_rejects_late_empty_204_and_tightens_timeout_from_entry
 
 
 
+
+
+def test_historical_low_and_same_post_drop(tmp_path):
+    from app.db import trade_records
+
+    path = tmp_path / "low.db"
+    init_db(path)
+    sub = dict(id="low", name="低价", enabled=True, sku_key="test:plan", direction="sell",
+               historical_low=True, max_net_premium_cny=90)
+    save_notify_settings({"rules": {"custom_subscriptions": [sub]}}, db_path=path)
+    rules = get_effective_notify_config(db_path=path)["rules"]["custom_subscriptions"]
+    assert rules[0]["historical_low"]
+    tr = dict(post_id="post", creator="a", sku_key="test:plan", vendor="Test", direction="sell",
+              asset_type="vps", price_mode="premium", pub_date="2026-05-10T00:00:00+00:00",
+              net_premium_cny=90)
+    with get_conn(path) as conn:
+        for i in range(4):
+            conn.execute(trade_records.insert().values(
+                **{**tr, "post_id": str(i), "pub_date": "2026-05-01T00:00:00+00:00",
+                   "net_premium_cny": 1 if i == 3 else 90 + i, "is_demo": int(i == 3)}
+            ))
+        for price in (120, 90):
+            collector.upsert_posts_and_analyze(conn, [{**tr, "title": f"出 {price}", "link": "https://example.com"}],
+                preparsed_records={"post": {**tr, "net_premium_cny": price}}, allow_llm=False)
+        # 后台按原价重解析，不应创建新事件或抹掉已采集的降价。
+        collector._upsert_trade_record(conn, tr)
+        assert conn.execute(select(trade_records.c.previous_quote_cny).where(
+            trade_records.c.post_id == "post")).scalar_one() == 120
+        history = json.loads(conn.scalar(select(trade_records.c.quote_history_json).where(
+            trade_records.c.post_id == "post")))
+        assert [(r["before"], r["after"]) for r in history] == [(120, 90)]
+        item = {"alert_key": "sub:low:post:post", "post_id": "post", "event": "subscription"}
+        assert notifier._refresh_subscription(conn, item, {"custom_subscriptions": rules})
+        assert item["detail"]["net_premium_cny"] == 90
+        assert not notifier._refresh_subscription(conn, item, {"custom_subscriptions": [{**sub, "max_net_premium_cny": 80}]})
+        assert not notifier._refresh_subscription(conn, item, {"custom_subscriptions": []})
+    assert notifier._valid_history([-1000, 100, 105, 110, 120]) == [100, 105, 110, 120]
+    assert len(notifier._match_custom_subscriptions([tr], rules, db_path=path)) == 1
+    assert not notifier._match_custom_subscriptions([{**tr, "net_premium_cny": 91}], rules, db_path=path)
+    assert not notifier._match_custom_subscriptions([{**tr, "pub_date": "2026-04-01T00:00:00Z"}], rules, db_path=path)
+
+
+def test_quick_target_preserves_settings(tmp_path, monkeypatch):
+    path = tmp_path / "targets.db"
+    init_db(path)
+    _mock_dns(monkeypatch, ["8.8.8.8"])
+    target = {"sku_key": "dmit:lax-eb-wee", "ceiling": 100}
+    with pytest.raises(AdminValidationError):
+        save_notify_settings({}, db_path=path, price_target=target)
+    save_notify_settings({"enabled": True, "channels": {"webhook": {
+        "enabled": True, "url": "https://hooks.example.com/target"}},
+        "rules": {"max_per_round": 6, "custom_subscriptions": [
+            {"name": "保留", "sku_key": "*", "direction": "sell"}]}}, db_path=path)
+    for value in (100, 50):
+        cfg = save_notify_settings({}, db_path=path, price_target={**target, "ceiling": value})
+    assert cfg["enabled"] and cfg["channels"]["webhook"]["enabled"]
+    assert cfg["rules"]["max_per_round"] == 6
+    first, second = cfg["rules"]["custom_subscriptions"]
+    assert first["name"] == "保留" and second["max_net_premium_cny"] == 50

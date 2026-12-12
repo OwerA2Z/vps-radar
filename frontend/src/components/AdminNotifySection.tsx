@@ -36,6 +36,7 @@ interface EditableSub {
   sku_key: string;
   direction: NotifySubDirection;
   max_net_premium_cny: string;
+  historical_low: boolean;
   min_discount_below_median_cny: string;
 }
 
@@ -53,6 +54,7 @@ function subToEditable(s: NotifyCustomSubscription): EditableSub {
     enabled: s.enabled,
     sku_key: s.sku_key,
     direction: s.direction,
+    historical_low: !!s.historical_low,
     max_net_premium_cny:
       s.max_net_premium_cny !== null && s.max_net_premium_cny !== undefined
         ? String(s.max_net_premium_cny)
@@ -288,6 +290,7 @@ export function AdminNotifySection({
         sku_key: "watched",
         direction: "sell",
         max_net_premium_cny: "",
+        historical_low: false,
         min_discount_below_median_cny: "",
       },
     ]);
@@ -411,6 +414,7 @@ export function AdminNotifySection({
         sku_key: skuKey,
         direction: s.direction,
         max_net_premium_cny: maxPrem,
+        historical_low: s.historical_low,
         min_discount_below_median_cny: minDisc,
       });
     }
@@ -1063,6 +1067,7 @@ export function AdminNotifySection({
               </button>
             </div>
 
+            <p className="admin-field-hint">启用推送后，采集到符合全部条件的挂单时会通过已配置渠道通知，无需打开网页。每条规则对同一帖只通知一次。</p>
             {hasWatchedSub && (
               <div className="admin-inline-info" style={{ marginBottom: 12 }}>
                 说明：目标机型设为 <code>watched</code>（已关注机型）时，仅读取服务端关注列表（watchlist），公开模式下访客浏览器本地星标不会驱动服务端推送。
@@ -1138,16 +1143,21 @@ export function AdminNotifySection({
                           className="select-input"
                           value={sub.direction}
                           onChange={(e) =>
-                            updateSub(idx, { direction: e.target.value as NotifySubDirection })
+                            updateSub(idx, { direction: e.target.value as NotifySubDirection, historical_low: false })
                           }
                         >
                           <option value="sell">仅卖单 (Ask)</option>
                           <option value="buy">仅求购 (Bid)</option>
                           <option value="any">买卖不限</option>
                         </select>
+                        {sub.direction === "sell" && <>
+                          <label><input type="checkbox" checked={sub.historical_low}
+                            onChange={e => updateSub(idx, { historical_low: e.target.checked })} /> 仅历史低价</label>
+                          <div className="admin-field-hint">净溢价不高于此前同款最低值，至少 3 条有效卖单。满 5 条后过滤异常报价。</div>
+                        </>}
                       </div>
                       <div className="admin-field">
-                        <label>净溢价上限 (¥，留空不限)</label>
+                        <label>到价提醒 · 净溢价上限 (¥，留空不限)</label>
                         <input
                           type="number"
                           step="any"

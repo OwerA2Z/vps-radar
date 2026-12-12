@@ -62,5 +62,5 @@ export default function ChartCanvas({ option, height = 340, onPointClick }: ECha
     }
   }, [option]);
 
-  return <div ref={containerRef} style={{ width: "100%", height: `${height}px` }} />;
+  return <div ref={containerRef} style={{ width: "100%", height }} />;
 }

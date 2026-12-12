@@ -18,7 +18,7 @@ from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
-from sqlalchemy import and_, delete, desc, func, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from app.admin_store import (
@@ -370,12 +370,42 @@ def _update_sync_meta_if_newer(
     return True
 
 
+def _quote_changes(conn: Connection, record: dict[str, Any], observed_at: str) -> dict[str, Any]:
+    """仅采集到的同款同口径卖家改价写入时间线，避免剩余价值自然衰减造成误报。"""
+    old = conn.execute(select(trade_records).where(
+        trade_records.c.post_id == record["post_id"], trade_records.c.is_demo == record.get("is_demo", 0),
+    )).mappings().first()
+    mode = record.get("price_mode")
+    if not old or any(old[k] != record.get(k) for k in ("sku_key", "creator", "direction", "price_mode", "asset_type")):
+        return {"quote_history_json": None}
+    if (mode not in ("total", "premium", "residual_plus") or record.get("direction") != "sell"
+            or old["trade_status"] != "active" or record.get("trade_status", "active") != "active"):
+        return {}
+    field = "ask_price_cny" if mode == "total" else "net_premium_cny"
+    before, after = old[field], record.get(field)
+    if before is None or after is None:
+        return {}
+    if before == after:
+        return {"previous_quote_cny": old["previous_quote_cny"]}
+    history = json.loads(old["quote_history_json"] or "[]")
+    history.append({"at": observed_at, "before": before, "after": after})
+    return {"previous_quote_cny": before if before > after else None,
+            "quote_history_json": json.dumps(history, separators=(",", ":"))}
+
+
 def _upsert_trade_record(conn: Connection, record: dict[str, Any]) -> None:
     # 兼容 trade_records.region NOT NULL 列约束与 trade_status 合法枚举规范化
     raw_status = str(record.get("trade_status") or "active").strip().lower()
     norm_status = raw_status if raw_status in {"active", "closed"} else "active"
     db_record = {**record, "region": record.get("region") or "", "trade_status": norm_status}
     tr_stmt = dialect_insert(conn, trade_records).values(**db_record)
+    # 重解析没有卖家改价事件。同款且实际报价未变时，保留最近一次降价标记。
+    current, incoming = trade_records.c, tr_stmt.excluded
+    same_offer = and_(current.sku_key == incoming.sku_key, current.creator == incoming.creator,
+                      current.price_mode == incoming.price_mode, current.direction == incoming.direction,
+                      current.asset_type == incoming.asset_type)
+    unchanged = case((incoming.price_mode == "total", current.ask_price_cny == incoming.ask_price_cny),
+                     else_=current.net_premium_cny == incoming.net_premium_cny)
     tr_stmt = tr_stmt.on_conflict_do_update(
         index_elements=["post_id"],
         set_={
@@ -388,6 +418,10 @@ def _upsert_trade_record(conn: Connection, record: dict[str, Any]) -> None:
             "sku_label": tr_stmt.excluded.sku_label,
             "region": tr_stmt.excluded.region,
             "price_mode": tr_stmt.excluded.price_mode,
+            "quote_history_json": incoming.quote_history_json if "quote_history_json" in record
+            else case((same_offer, current.quote_history_json)),
+            "previous_quote_cny": incoming.previous_quote_cny if "previous_quote_cny" in record
+            else case((and_(same_offer, unchanged), current.previous_quote_cny)),
             "ask_price_cny": tr_stmt.excluded.ask_price_cny,
             "renew_price": tr_stmt.excluded.renew_price,
             "renew_currency": tr_stmt.excluded.renew_currency,
@@ -1439,6 +1473,7 @@ def admin_update_trade_record(
             if fname not in merged_fields:
                 merged_fields.append(fname)
 
+        updates["previous_quote_cny"] = None
         updates["manual_override"] = 1
         updates["manual_fields_json"] = json.dumps(merged_fields, ensure_ascii=False)
         updates["manual_edited_by"] = editor
@@ -1731,6 +1766,9 @@ def upsert_posts_and_analyze(
 
                     if record is not None:
                         parsed_trades += 1
+                        # 只有采集到正文或标题变更才追踪报价，不把后台批量重解析当作改价。
+                        if prev and (prev["title"], prev["description"]) != (norm["title"], norm["description"]):
+                            record = {**record, **_quote_changes(conn, record, now_iso)}
                         _upsert_trade_record(conn, record)
                         rec_status = str(record.get("trade_status") or "active").strip().lower()
                         if (

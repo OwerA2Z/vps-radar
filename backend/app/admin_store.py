@@ -3657,6 +3657,7 @@ def _normalize_loaded_notify_config(raw: dict[str, Any] | None) -> dict[str, Any
                     "id": sid,
                     "name": sname,
                     "enabled": bool(s.get("enabled", True)),
+                    "historical_low": s.get("historical_low") is True,
                     "sku_key": sku_key,
                     "direction": direction,
                     "max_net_premium_cny": float(max_prem) if isinstance(max_prem, (int, float)) and not isinstance(max_prem, bool) else None,
@@ -4045,11 +4046,15 @@ def _validate_notify_rules(raw: Any, existing: dict[str, Any]) -> dict[str, Any]
                 )
             min_disc = round(v, 2)
 
+        historical_low = s.get("historical_low", False)
+        if not isinstance(historical_low, bool) or (historical_low and direction != "sell"):
+            raise AdminValidationError("历史低价仅支持卖单，开关必须为布尔值")
         validated_subs.append(
             {
                 "id": sid,
                 "name": name,
                 "enabled": sub_enabled,
+                "historical_low": historical_low,
                 "sku_key": sku_key,
                 "direction": direction,
                 "max_net_premium_cny": max_prem,
@@ -4068,7 +4073,7 @@ def _validate_notify_rules(raw: Any, existing: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def save_notify_settings(payload: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
+def save_notify_settings(payload: dict[str, Any], db_path: Path | None = None, *, price_target: dict | None = None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AdminValidationError("推送配置请求体必须是 JSON 对象")
 
@@ -4130,7 +4135,22 @@ def save_notify_settings(payload: dict[str, Any], db_path: Path | None = None) -
                         f"未启用静态加密时，凭据不能以系统保留前缀 {ENCRYPTED_PREFIX} 开头"
                     )
 
-            merged_rules = _validate_notify_rules(payload.get("rules"), existing_cfg["rules"])
+            raw_rules = payload.get("rules")
+            if price_target is not None:
+                # 快捷订阅在锁内只更新本机型的专属规则，保留其他管理员规则、渠道与开关。
+                enabled = existing_cfg["enabled"]
+                if not enabled or not any(ch.get("enabled") for ch in merged_channels.values()):
+                    raise AdminValidationError("请先在管理后台启用推送和至少一个通知渠道")
+                key = price_target["sku_key"]
+                if key in ("*", "watched", "unknown") or key.endswith(":general"):
+                    raise AdminValidationError("请选择具体机型")
+                import hashlib
+                sid = "target_" + hashlib.blake2s(key.encode(), digest_size=12).hexdigest()
+                subs = [s for s in existing_cfg["rules"]["custom_subscriptions"] if s["id"] != sid]
+                subs.append({"id": sid, "name": ("到价 · " + key)[:80], "enabled": True, "sku_key": key,
+                             "direction": "sell", "max_net_premium_cny": price_target["ceiling"]})
+                raw_rules = {"custom_subscriptions": subs}
+            merged_rules = _validate_notify_rules(raw_rules, existing_cfg["rules"])
 
             to_store = _encrypt_notify_store_dict(
                 {

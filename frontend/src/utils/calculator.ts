@@ -170,6 +170,7 @@ export interface CalculatorInput {
   billingCycle: BillingCycleKey;
   expireDate: string;
   askPriceText: string;
+  quotedPremium?: number | null;
   fxRates: Record<string, number>;
   cycles?: BillingCycleOption[];
   nowMs: number;
@@ -250,7 +251,10 @@ export function computeCalculatorResult(input: CalculatorInput): CalculatorResul
   const askRawNum = Number(askClean);
   const validAsk = askClean !== "" && Number.isFinite(askRawNum) && askRawNum >= 0;
   // 对用户输入总价先按精确十进制 ROUND_HALF_UP 归一到分（如 1.005 -> 1.01），再算净溢价与文案，保证完全自洽
-  const askNum = validAsk ? roundHalfUp(askClean, 2) : null;
+  // 卖家按残值加溢价报价时，总价随剩余天数变化，不能沿用采集时的折算金额。
+  const derived = input.quotedPremium != null && residualCny !== null
+    ? subRoundHalfUp(residualCny, -input.quotedPremium, 2) : null;
+  const askNum = validAsk ? roundHalfUp(askClean, 2) : derived != null && derived > 0 ? derived : null;
   const netPremiumCny =
     askNum !== null && residualCny !== null ? subRoundHalfUp(askNum, residualCny, 2) : null;
   const premiumRatioPct =

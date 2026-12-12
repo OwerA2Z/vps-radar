@@ -8,6 +8,14 @@ import {
 } from "./calculator";
 
 describe("calculator pure math & listing copy", () => {
+  it("原帖溢价随残值折算为总价，手填一口价优先", () => {
+    const input = {renewPriceText:"365", renewCurrency:"CNY", billingCycle:"yearly" as const,
+      expireDate:"2027-01-01", askPriceText:"", quotedPremium:55, fxRates:{CNY:1}, nowMs:Date.UTC(2026,11,22)};
+    expect(computeCalculatorResult(input).askNum).toBe(65);
+    expect(computeCalculatorResult({...input, nowMs:Date.UTC(2026,11,23)}).askNum).toBe(64);
+    expect(computeCalculatorResult({...input, askPriceText:"70"}).netPremiumCny).toBe(60);
+  });
+
   it("validates strict UTC calendar dates (rejects 2027-02-30, accepts 2030-01-01)", () => {
     expect(parseStrictUtcDateMs("")).toEqual({ ms: null, invalid: false });
     expect(parseStrictUtcDateMs("2027-02-30")).toEqual({ ms: null, invalid: true });

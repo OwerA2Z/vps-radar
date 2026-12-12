@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Calculator, Copy, RefreshCw, TrendingUp } from "lucide-react";
-import { api, formatCny, formatDateTime, isAbortError } from "../api";
+import { safeHttpUrl } from "../utils/sanitize";
+import { api, formatCny, formatDateTime, formatShortDate, isAbortError } from "../api";
 import type {
   BillingCycleKey,
   CalculatorMetaResponse,
   CalculatorPrefill,
   DataMode,
+  EstimateBand,
   SkuSummary,
 } from "../types";
 import {
@@ -62,6 +64,7 @@ export function CalculatorTab({
     prefill ? "" : formatUtcDateOffset(180)
   );
   const [askPriceText, setAskPriceText] = useState<string>("");
+  const [quotedPremium, setQuotedPremium] = useState<number | null>(null);
   const [customTitle, setCustomTitle] = useState<string>("");
 
   // 每分钟刷新当前精确 UTC 时刻，与后端 calculate_residual_value 保持同一参考时钟语义
@@ -129,8 +132,11 @@ export function CalculatorTab({
     }
 
     setExpireDate(prefill.expire_date ? prefill.expire_date : "");
+    const premium = prefill.price_mode === "premium" || prefill.price_mode === "residual_plus"
+      ? prefill.net_premium_cny ?? null : null;
+    setQuotedPremium(premium);
     setAskPriceText(
-      prefill.ask_price_cny !== undefined && prefill.ask_price_cny !== null
+      premium == null && prefill.ask_price_cny !== undefined && prefill.ask_price_cny !== null
         ? String(prefill.ask_price_cny)
         : ""
     );
@@ -171,6 +177,7 @@ export function CalculatorTab({
   const handleSelectPreset = (skuKey: string) => {
     setNowMs(Date.now());
     setSelectedSkuKey(skuKey);
+    setQuotedPremium(null);
     const preset = presets.find((p) => p.sku_key === skuKey);
     if (!preset) return;
     if (preset.default_renew_price !== null && preset.default_renew_price !== undefined) {
@@ -192,14 +199,30 @@ export function CalculatorTab({
         renewCurrency,
         billingCycle,
         expireDate,
-        askPriceText,
+        askPriceText, quotedPremium,
         fxRates,
         cycles,
         nowMs,
       }),
-    [renewPriceText, renewCurrency, billingCycle, expireDate, askPriceText, fxRates, cycles, nowMs]
+    [renewPriceText, renewCurrency, billingCycle, expireDate, askPriceText, quotedPremium, fxRates, cycles, nowMs]
   );
 
+  // 从原帖进入时排除同一卖家。数据域切换或选择其他机型后不沿用旧报价。
+  const [bands, setBands] = useState<EstimateBand[]>();
+  const [estimateError, setEstimateError] = useState(false);
+  const [retryEstimate, setRetryEstimate] = useState(0);
+  const source = prefill?.sku_key === selectedSkuKey ? prefill : null;
+  const estimateMode = mode === "all" && source?.is_demo != null ? (source.is_demo ? "demo" : "real") : mode;
+  useEffect(() => {
+    setBands(undefined);
+    setEstimateError(false);
+    if (!selectedSkuKey) return;
+    const controller = new AbortController();
+    api.getOffers(estimateMode, controller.signal, selectedSkuKey, source?.post_id).then(result => {
+      if (!controller.signal.aborted) setBands(result.estimates);
+    }).catch(() => { if (!controller.signal.aborted) setEstimateError(true); });
+    return () => controller.abort();
+  }, [selectedSkuKey, estimateMode, source?.post_id, refreshKey, retryEstimate]);
   const baselineLabel = formatBaselineLabel(marketSummary);
 
   // 对比市场基准中位数评估（参数缺失时不强行给评级）
@@ -439,12 +462,13 @@ export function CalculatorTab({
               step="0.01"
               min="0"
               className="text-input mono"
-              value={askPriceText}
-              onChange={(e) => setAskPriceText(e.target.value)}
+              value={quotedPremium == null ? askPriceText : calc.askNum ?? ""}
+              onChange={(e) => { setQuotedPremium(null); setAskPriceText(e.target.value); }}
               placeholder="输入总价自动计算净溢价与评级"
             />
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 6 }}>
-              汇率更新时间：{meta?.fx_updated_at ? formatDateTime(meta.fx_updated_at) : "沿用默认/环境变量"}
+              {quotedPremium != null ? "按当前残值与原帖净溢价 " + formatCny(quotedPremium,true) + " 折算，手动输入可改为一口价"
+                : "汇率更新时间：" + (meta?.fx_updated_at ? formatDateTime(meta.fx_updated_at) : "使用默认汇率")}
             </div>
           </div>
         </div>
@@ -539,6 +563,37 @@ export function CalculatorTab({
             </div>
           </div>
         </div>
+
+        <section className="panel estimate" aria-label="智能估价">
+          <h2 className="panel-title">智能估价</h2>
+          {!selectedSkuKey ? <p>选择机型后，按近期同款挂单估算买入和挂牌总价。</p> :
+            estimateError ? <button className="btn btn-sm" onClick={() => setRetryEstimate(n => n+1)}>行情加载失败 · 重试</button> :
+            !bands ? <p>正在核对同款报价…</p> : !bands.length ? <p>近 90 天暂无可参考的其他卖家挂单。</p> :
+            bands.map(band => {
+              const residual = calc.residualCny;
+              return <div key={String(band.demo)}>
+                <p>{band.demo ? "演示数据" : "真实行情"} · 近 90 天 · {band.count} 位卖家{source?.post_id && " · 排除原卖家"}</p>
+                {band.low == null || band.high == null || band.median == null ?
+                  <p>少于 3 位卖家，仅展示参考帖。</p> : <>
+                  <div className="estimate-prices">
+                    <span>参考买入总价<b>{residual != null && residual + band.low > 0 ? formatCny(residual + band.low) : "—"}</b></span>
+                    <span>参考挂牌总价<b>{residual != null && residual + band.median > 0 ? formatCny(residual + band.median) : "—"}</b></span>
+                  </div>
+                  <p>常见净溢价 {formatCny(band.low,true)} ～ {formatCny(band.high,true)}（中间 50%）</p>
+                  <p>{residual == null ? "请填写有效续费金额、周期和到期日以计算总价。" :
+                    "买入按残值加下四分位溢价，挂牌按残值加中位溢价。参考挂单，非成交价。"}</p>
+                </>}
+                {band.refs.map(ref => {
+                  const link = safeHttpUrl(ref.link);
+                  return <div className="estimate-ref" key={ref.post_id}>
+                    <small>{formatShortDate(ref.pub_date)} · {ref.trade_status === "active" ? "在售" : "已完结"}</small>
+                    {link ? <a href={link} target="_blank" rel="noopener noreferrer">{ref.title} ↗</a> : <span>{ref.title}</span>}
+                    <b>{formatCny(ref.net_premium_cny,true)}</b>
+                  </div>;
+                })}
+              </div>;
+            })}
+        </section>
 
         {/* 市场对标徽章卡 */}
         <div className="panel">

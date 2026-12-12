@@ -6,6 +6,7 @@ import {
   Calculator,
   ChevronDown,
   SlidersHorizontal,
+  Tags,
   Database,
   Globe,
   Lock,
@@ -33,6 +34,7 @@ import type {
   ServicesStatusResponse,
   TabId,
   TrendDays,
+  PriceMetric,
 } from "./types";
 import {
   FRONTEND_TAB_ORDER,
@@ -47,6 +49,7 @@ import {
   shouldAcceptServicesStatusSnapshot,
 } from "./utils/serviceAccess";
 
+const DealsTab = lazy(() => import("./components/DealsTab"));
 const TrendTab = lazy(() =>
   import("./components/TrendTab").then((m) => ({ default: m.TrendTab }))
 );
@@ -69,6 +72,7 @@ const AdminTab = lazy(() =>
 const VALID_TABS = new Set<TabId>([
   "overview",
   "trends",
+  "deals",
   "traders",
   "timeline",
   "watchlist",
@@ -79,6 +83,7 @@ const VALID_TABS = new Set<TabId>([
 const TAB_LABELS: Record<TabId, string> = {
   overview: "总览预警",
   trends: "价格趋势",
+  deals: "捡漏中心",
   traders: "倒手雷达榜",
   timeline: "查人时间线",
   watchlist: "我的关注",
@@ -99,6 +104,8 @@ const MANAGED_QUERY_KEYS = [
 
 interface UrlRouteState {
   tab: TabId;
+  metric: PriceMetric;
+  source: DataMode;
   vendor: string;
   sku: string | null;
   days: TrendDays;
@@ -134,12 +141,15 @@ function parseUrlState(search: string): UrlRouteState {
   const params = new URLSearchParams(search);
   const rawTab = (params.get("tab") || "").trim();
   const tab: TabId = VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : "overview";
+  const source = params.get("market_source");
   const rawVendor = (params.get("vendor") || "").trim();
   const rawSku = (params.get("sku") || "").trim();
   const rawUser = (params.get("user") || "").trim();
   const rawCalcSku = (params.get("calc_sku") || "").trim();
   return {
     tab,
+    source: tab === "trends" && (source === "real" || source === "demo") ? source : "all",
+    metric: tab === "trends" && params.get("market_metric") === "ask_price" ? "ask_price" : "net_premium",
     vendor: tab === "trends" && rawVendor ? rawVendor : "ALL",
     sku: tab === "trends" && rawSku ? rawSku : null,
     days: tab === "trends" ? parseTrendDays(params.get("days")) : 90,
@@ -159,6 +169,8 @@ function buildUrlForState(state: UrlRouteState): string {
     params.set("tab", state.tab);
   }
   if (state.tab === "trends") {
+    if (state.source !== "all") params.set("market_source", state.source);
+    if (state.metric !== "net_premium") params.set("market_metric", state.metric);
     if (state.vendor && state.vendor !== "ALL") {
       params.set("vendor", state.vendor);
     }
@@ -208,13 +220,8 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
   const tabStrip = useRef<HTMLDivElement>(null);
-  // 分享参数仅在进入链接时读取，避免切换页面后沿用过期的筛选条件。
-  const [sharedMetric] = useState(() => initialRouteRef.current?.tab === "trends" &&
-    new URLSearchParams(window.location.search).get("market_metric") === "ask_price");
-  const [mode, setMode] = useState<DataMode>(() => {
-    const source = new URLSearchParams(window.location.search).get("market_source");
-    return initialRouteRef.current?.tab === "trends" && (source === "demo" || source === "real") ? source : "all";
-  });
+  const [trendMetric, setTrendMetric] = useState(initialRouteRef.current.metric);
+  const [mode, setMode] = useState<DataMode>(initialRouteRef.current.source);
   const [preference, setPreference] = useState<ThemePreference>(readStoredTheme);
   // DOM 与图表使用同一份实际配色，固定主题不随系统变化。
   const theme = useSyncExternalStore(subscribeSystemTheme, () => resolveTheme(preference), () => resolveTheme(preference));
@@ -327,6 +334,10 @@ export default function App() {
       setTrendVendor(parsed.vendor);
       setTrendSku(parsed.sku);
       setTrendDays(parsed.days);
+      if (parsed.tab === "trends") {
+        setMode(parsed.source);
+        setTrendMetric(parsed.metric);
+      }
       setTrendCompareSkus(parsed.compare);
       setSelectedUser(parsed.user);
       setCalcPrefill(parsed.calcSku ? { sku_key: parsed.calcSku } : null);
@@ -674,8 +685,12 @@ export default function App() {
     }
   };
 
+  // 异步加载完成时仍使用当前筛选，避免机型自动补齐覆盖分享参数。
+  const marketRef = useRef({ source: effectiveMode, metric: trendMetric });
+  marketRef.current = { source: effectiveMode, metric: trendMetric };
   const buildCurrentRoute = useCallback(
     (overrides: Partial<UrlRouteState>): UrlRouteState => ({
+      ...marketRef.current,
       tab: activeTabRef.current,
       vendor: trendVendorRef.current,
       sku: trendSkuRef.current,
@@ -687,6 +702,14 @@ export default function App() {
     }),
     []
   );
+
+  function updateMarket(source: DataMode, metric: PriceMetric) {
+    setMode(source);
+    setTrendMetric(metric);
+    if (activeTab === "trends" && (source !== effectiveMode || metric !== trendMetric)) {
+      syncBrowserUrl(buildCurrentRoute({source, metric}), "push");
+    }
+  }
 
   const handleSelectTab = useCallback(
     (tab: TabId) => {
@@ -734,10 +757,13 @@ export default function App() {
         }
         return;
       }
+      // 跨商家对比不复用上次单机的商家与机型，退出时回到首个勾选项。
+      setTrendVendor("ALL");
+      setTrendSku(cleaned[0]);
       setTrendCompareSkus(cleaned);
       trendCompareRef.current = cleaned;
       setActiveTab("trends");
-      syncBrowserUrl(buildCurrentRoute({ tab: "trends", compare: cleaned }), "push");
+      syncBrowserUrl(buildCurrentRoute({ tab: "trends", vendor: "ALL", sku: cleaned[0], compare: cleaned }), "push");
     },
     [buildCurrentRoute, navigateToSku]
   );
@@ -901,13 +927,13 @@ export default function App() {
                 {/* 公开模式下隐藏演示开关与数据隔离切换 */}
                 {!publicMode && (
                   <div className="segmented" title="选择数据范围">
-                    <button className={mode === "all" ? "active" : ""} onClick={() => setMode("all")}>
+                    <button className={mode === "all" ? "active" : ""} onClick={() => updateMarket("all", trendMetric)}>
                       全部
                     </button>
-                    <button className={mode === "real" ? "active" : ""} onClick={() => setMode("real")}>
+                    <button className={mode === "real" ? "active" : ""} onClick={() => updateMarket("real", trendMetric)}>
                       仅真实
                     </button>
-                    <button className={mode === "demo" ? "active" : ""} onClick={() => setMode("demo")}>
+                    <button className={mode === "demo" ? "active" : ""} onClick={() => updateMarket("demo", trendMetric)}>
                       仅演示
                     </button>
                   </div>
@@ -1015,6 +1041,11 @@ export default function App() {
             </button>
           )}
 
+          {isTabVisibleInNav("deals") && (
+            <button className={activeTab === "deals" ? "tab-btn active" : "tab-btn"} onClick={() => handleSelectTab("deals")}>
+              <Tags size={14} /> 捡漏中心
+            </button>
+          )}
           {isTabVisibleInNav("traders") && (
             <button
               className={`tab-btn ${activeTab === "traders" ? "active" : ""}`}
@@ -1170,6 +1201,8 @@ export default function App() {
             {activeTab !== "overview" && (
               <TabErrorBoundary resetKey={activeTab}>
                 <Suspense fallback={<LoadingRows />}>
+                  {activeTab === "deals" && <DealsTab key={effectiveMode} mode={effectiveMode} refreshKey={refreshKey}
+                    onSku={navigateToSku} onUser={navigateToUser} onEstimate={handleOpenCalculator} />}
                   {activeTab === "trends" && (
                     <TrendTab
                       mode={effectiveMode}
@@ -1180,7 +1213,8 @@ export default function App() {
                       initialVendor={trendVendor}
                       initialSkuKey={trendSku}
                       initialDays={trendDays}
-                      initialMetric={sharedMetric ? "ask_price" : "net_premium"}
+                      initialMetric={trendMetric}
+                      onMetricChange={metric => updateMarket(effectiveMode, metric)}
                       initialCompareSkus={trendCompareSkus}
                       refreshKey={refreshKey}
                       prefsVersion={prefsVersion}

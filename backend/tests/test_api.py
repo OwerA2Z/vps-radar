@@ -763,6 +763,12 @@ def test_skus_compare_route_validation_cache_and_alignment(tmp_path, monkeypatch
             == 422
         )
 
+        activity = client.post("/api/skus/activity?mode=real", json={"skus": ["dmit:lax-eb-wee", "empty"]})
+        assert activity.status_code == 200
+        rows = activity.json()["items"]
+        assert ["c1", "sell"] in rows["dmit:lax-eb-wee"] and rows["empty"] == []
+        assert client.post("/api/skus/activity?mode=demo", json={"skus": ["dmit:lax-eb-wee"]}).json()["items"]["dmit:lax-eb-wee"] == []
+
         # 3. 排序去重缓存复用且保持请求返回顺序
         api_cache.clear()
         r_cmp1 = client.get(

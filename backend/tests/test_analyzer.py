@@ -7,6 +7,7 @@ from sqlalchemy import inspect, select, update
 from app.analyzer import (
     _compute_sku_sell_medians,
     _market_pulse,
+    market_offers,
     compute_trader_scores,
     get_sku_trend,
     list_skus,
@@ -1903,6 +1904,9 @@ def test_market_pulse_local_calendar_and_mode(tmp_path, monkeypatch):
         assert [d["count"] for d in pulse["days"]] == [0, 0, 0, 0, 0, 2, 1]
         assert pulse["hot"][0]["value"] == 3
         assert pulse["movers"][0]["value"] == -20
+        assert pulse["changes"]["168"][0]["value"] == -100
+        assert pulse["changes"]["24"][0]["heat"] == 3
+        assert [item["link"] for item in pulse["latest"]] == [f"https://example.com/{i}" for i in range(3)]
         assert pulse["bargains"][0]["value"] == 90
         conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(trade_status="closed"))
         assert _market_pulse(conn, "real", tz, now, catalog)["bargains"] == []
@@ -1910,3 +1914,30 @@ def test_market_pulse_local_calendar_and_mode(tmp_path, monkeypatch):
         demo = _market_pulse(conn, "demo", tz, now, catalog)
         assert demo["hot"][0]["value"] == 1
         assert not demo["movers"] and not demo["bargains"]
+
+
+def test_market_offers_independent_sellers_and_modes(tmp_path, monkeypatch):
+    path = tmp_path / "offers.db"
+    init_db(path)
+    monkeypatch.setattr("app.analyzer.get_sku_catalog_from_conn", lambda _: {"test:plan": {"vendor": "Test"}})
+    now = datetime.now(timezone.utc)
+    with get_conn(path) as conn:
+        # 同卖家旧帖、演示、过旧、未来和求购均不能改变这条挂单的独立参考价。
+        for i, (creator, price, days) in enumerate([
+            ("seller", 60, 1), ("seller", 20, 35), ("a", 100, 2), ("b", 120, 3), ("c", 140, 4),
+            ("a", 600, 10), ("demo", 1, 1), ("stale", 1, 92), ("future", 1, -1), ("buyer", 1, 1)
+        ]):
+            dt = (now - timedelta(days=days)).isoformat()
+            conn.execute(raw_posts.insert().values(post_id=str(i), title="Test", creator=creator, description="",
+                category="trade", link="https://example.com", pub_date=dt, fetched_at=dt, is_demo=int(i == 6)))
+            conn.execute(trade_records.insert().values(post_id=str(i), creator=creator, vendor="Test",
+                sku_key="test:plan", sku_label="Plan", asset_type="vps", direction="buy" if i == 9 else "sell",
+                trade_status="active" if i in (0, 1, 6, 7, 8, 9) else "closed",
+                net_premium_cny=price, pub_date=dt, is_demo=int(i == 6)))
+        deal, = market_offers(conn, "all")["items"]
+        assert (deal["post_id"], deal["count"], deal["median"], deal["discount"]) == ("0", 3, 120, 50)
+        band, = market_offers(conn, "real", "test:plan", "0")["estimates"]
+        assert (band["low"], band["median"], band["high"]) == (110, 120, 130)
+        assert [r["creator"] for r in band["refs"]] == ["a", "b", "c"]
+        demo, = market_offers(conn, "demo", "test:plan")["estimates"]
+        assert demo["count"] == 1 and demo["median"] is None

@@ -64,6 +64,15 @@ describe("storage localPrefs & backup import/export", () => {
     }
   });
 
+  it("分组仅随本次导出的机型和用户往返", () => {
+    const backup = exportLocalPrefsWithMeta({watched_skus:["test:sku"], watched_users:["alice"],
+      groups: {"sku:test:sku":"准备入手", "user:alice":"老朋友", "user:bob":"其他"}});
+    expect(parseAndValidatePrefsImport(backup.json, "replace").groups)
+      .toEqual({"sku:test:sku":"准备入手", "user:alice":"老朋友"});
+    expect(() => parseAndValidatePrefsImport(JSON.stringify({version:1, watched_users:["alice"],
+      groups:{"user:bob":"其他"}}))).toThrow(/未关注/);
+  });
+
   it("seamlessly migrates v1 keys into v2 atomic key", () => {
     memStorage.setItem("ns_radar_watch_skus_v1", JSON.stringify(["dmit:lax-eb-wee", "dmit:lax-eb-wee"]));
     memStorage.setItem("ns_radar_watch_users_v1", JSON.stringify(["alice"]));

@@ -39,6 +39,19 @@ import {
   type WatchlistStorageKind,
 } from "../utils/serviceAccess";
 
+// 同一帖改价或修正方向不算新帖，旧帖被删除也不能抵消新增。
+export function newPosts(previous: string[] | undefined, rows: [string, string][]) {
+  const seen = new Set(previous);
+  let asks = 0, bids = 0;
+  if (previous) for (const [id, direction] of rows) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (direction === "sell") asks++;
+    if (direction === "buy") bids++;
+  }
+  return { asks, bids };
+}
+
 interface WatchlistTabProps {
   mode: DataMode;
   publicMode: boolean;
@@ -225,6 +238,59 @@ export function WatchlistTab({
 
   // 浏览器本地规则按数据模式隔离，不写入共享关注列表。
   const watchKey = "radar.watch." + mode + (useLocalWatchlist ? ".local" : ".server");
+  // 分组属于浏览器个人偏好，按模式和关注来源隔离，不修改共享关注列表。
+  const [groups, setGroups] = useState<Record<string, string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(watchKey + ".groups") || "{}");
+      return Object.fromEntries(Object.entries(saved).filter(([, v]) => typeof v === "string" && v.trim())) as Record<string, string>;
+    } catch { return {}; }
+  });
+  const [group, setGroup] = useState("");
+  const groupNames = Array.from(new Set(["准备入手", "长期观察", "已持有", ...Object.values(groups)]));
+  const visibleSkus = watchedSkuKeys.filter(sk => !group || groups["sku:" + sk] === group);
+  const visibleUsers = watchedUserNames.filter(name => !group || groups["user:" + name] === group);
+
+  const [batch, setBatch] = useState<string[]>([]);
+  const [editingGroups, setEditingGroups] = useState(false);
+  function saveGroups(next: Record<string, string>) {
+    try {
+      localStorage.setItem(watchKey + ".groups", JSON.stringify(next));
+      setGroups(next);
+      if (group && !Object.values(next).includes(group)) setGroup("");
+      return true;
+    } catch {
+      onNotify("浏览器未能保存分组，请检查存储权限", true);
+      return false;
+    }
+  }
+  function moveGroups(ids: string[], value: string) {
+    const name = value === ":new:" ? window.prompt("分组名称（最多 20 字）")?.trim() : value;
+    if (name == null || (value === ":new:" && !name)) return;
+    if (name.length > 20 || name === ":new:" || name === ":select:") return onNotify("请输入有效的分组名称，最多 20 字", true);
+    const next = { ...groups };
+    for (const id of ids) {
+      if (name) next[id] = name;
+      else delete next[id];
+    }
+    if (saveGroups(next)) {
+      setBatch([]);
+      setEditingGroups(false);
+    }
+  }
+  function groupPicker(id: string) {
+    if (editingGroups) return <label className="watch-group">
+      <input type="checkbox" checked={batch.includes(id)} onChange={e =>
+        setBatch(e.target.checked ? [...batch, id] : batch.filter(key => key !== id))} /> 选中移组
+    </label>;
+    return <label className="watch-group">分组
+      <select className="select-input" aria-label={id + " 分组"} value={groups[id] || ""}
+        onChange={e => moveGroups([id], e.target.value)}>
+        <option value="">未分组</option>
+        {groupNames.map(name => <option key={name}>{name}</option>)}
+        <option value=":new:">＋ 自定义分组</option>
+      </select>
+    </label>;
+  }
   const [targets, setTargets] = useState<Record<string, number>>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(watchKey + ".prices") || "{}");
@@ -286,33 +352,51 @@ export function WatchlistTab({
   }, [loadedStorage, mode, watchedSkuKeys, watchedUserNames, offset, alertScope, alertRetry]);
 
   // 保留进入页面时的基线，组件重绘或轮询不会提前清空本次变化。
-  type Visit = Record<string, {ask: number; bid: number; low: number | null}>;
+  type Visit = Record<string, {ids: string[]; low: number | null}>;
+  const [activity, setActivity] = useState<Record<string, [string, string][]> | null>(null);
+  const [activityError, setActivityError] = useState(false);
+  const [activityRetry, retryActivity] = useState(0);
+  const [storageError, setStorageError] = useState(false);
+  useEffect(() => {
+    setActivity(null);
+    setActivityError(false);
+    if (!loadedStorage || !watchedSkuKeys.length) return;
+    const c = new AbortController();
+    api.watchActivity(mode, watchedSkuKeys, c.signal).then(res => {
+      if (!c.signal.aborted) setActivity(res.items);
+    }).catch(() => { if (!c.signal.aborted) setActivityError(true); });
+    return () => c.abort();
+  }, [mode, watchedSkuKeys, loadedStorage, refreshKey, activityRetry]);
   const previous = useMemo<Visit>(() => {
-    try { return JSON.parse(localStorage.getItem(watchKey + ".visit") || "{}") ?? {}; }
+    try { return JSON.parse(localStorage.getItem(watchKey + ".visit.v2") || "{}") ?? {}; }
     catch { return {}; }
   }, [watchKey]);
   const observed = useMemo(() => watchedSkuKeys.flatMap(sk => {
     const s = skuMap.get(sk);
     if (!s) return [];
     const old = previous[sk];
+    const fresh = newPosts(old?.ids, activity?.[sk] ?? []);
     const low = s.active_low;
     return [{
       ...s,
       hit: low != null && low <= targets[sk],
       drop: low != null && old?.low != null && low < old.low,
-      asks: old ? Math.max(0, s.ask_count - old.ask) : 0,
-      bids: old ? Math.max(0, s.bid_count - old.bid) : 0,
+      ...fresh,
     }];
-  }), [watchedSkuKeys, skuMap, previous, targets]);
+  }), [watchedSkuKeys, skuMap, previous, targets, activity]);
   useEffect(() => {
-    if (!loadedStorage || skuState || !allSkus.length) return;
+    // 两个请求均成功后才提交快照；空机型也存下基线，便于识别第一条新帖。
+    if (!loadedStorage || skuState || !activity || !watchedSkuKeys.length) return;
     const visit: Visit = {};
-    for (const s of observed) {
-      visit[s.sku_key] = {ask: s.ask_count, bid: s.bid_count, low: s.active_low ?? null};
+    for (const sk of watchedSkuKeys) {
+      if (!Array.isArray(activity[sk])) return;
+      visit[sk] = {ids: activity[sk].map(([id]) => id), low: skuMap.get(sk)?.active_low ?? null};
     }
-    try { localStorage.setItem(watchKey + ".visit", JSON.stringify(visit)); }
-    catch { /* 禁用本地存储时仍可查看行情 */ }
-  }, [observed, loadedStorage, skuState, watchKey, allSkus]);
+    try {
+      localStorage.setItem(watchKey + ".visit.v2", JSON.stringify(visit));
+      setStorageError(false);
+    } catch { setStorageError(true); }
+  }, [activity, watchedSkuKeys, loadedStorage, skuState, watchKey, skuMap]);
   const hits = observed.filter(s => s.hit);
 
   const handleUnwatchSku = async (skuKey: string) => {
@@ -391,6 +475,7 @@ export function WatchlistTab({
 
   const handleExportJson = () => {
     const exported = exportLocalPrefsWithMeta({
+      groups,
       watched_skus: watchedSkuKeys,
       watched_users: watchedUserNames,
     });
@@ -459,14 +544,22 @@ export function WatchlistTab({
       return;
     }
 
+    // 服务端只接收关注对象；成功后再将分组应用到当前浏览器。
+    const importedGroups = parsed.groups;
+    const applyGroups = () => {
+      setBatch([]); setEditingGroups(false); setGroup("");
+      return !importedGroups || saveGroups(importMode === "replace" ? importedGroups : {...groups, ...importedGroups});
+    };
     if (useLocalWatchlist) {
       try {
         const updated = importLocalPrefs(parsed, importMode);
         setWatchedSkuKeys(Array.from(updated.skus));
         setWatchedUserNames(Array.from(updated.users));
+        const savedGroups = applyGroups();
         setImportOpen(false);
         setImportText("");
         onPrefsChanged();
+        if (!savedGroups) return;
         onNotify(
           `已完成本地偏好${importMode === "replace" ? "覆盖" : "合并"}导入：${updated.skus.size} 机型 / ${updated.users.size} 用户`
         );
@@ -508,6 +601,7 @@ export function WatchlistTab({
       setImportOpen(false);
       setImportText("");
       onPrefsChanged();
+      if (!applyGroups()) return;
       onNotify(
         `关注列表已完成${importMode === "replace" ? "覆盖" : "合并"}导入：${res.imported_skus} 机型 / ${res.imported_users} 用户`
       );
@@ -687,28 +781,49 @@ export function WatchlistTab({
               <strong>关注动态</strong>
               <span className="badge badge-info">{hits.length} 款已到价</span>
             </div>
-            {observed.some(s => previous[s.sku_key]) ? (
+            {storageError && <p>浏览器无法保存本次记录，下次仍会与旧记录比较。</p>}
+            {activityError ? <button className="btn" onClick={() => retryActivity(t => t + 1)}>动态加载失败，重试</button>
+              : !activity ? <p>正在检查新帖…</p> : observed.some(s => previous[s.sku_key]) ? (
               <div className="quote-grid">
-                <span>挂单净增<b>{observed.reduce((n, s) => n + s.asks, 0)} 条</b></span>
-                <span>求购净增<b>{observed.reduce((n, s) => n + s.bids, 0)} 条</b></span>
+                <span>新增挂单<b>{observed.reduce((n, s) => n + s.asks, 0)} 条</b></span>
+                <span>新增求购<b>{observed.reduce((n, s) => n + s.bids, 0)} 条</b></span>
                 <span>最低价下降<b>{observed.filter(s => s.drop).length} 款</b></span>
               </div>
             ) : <p>下次访问时显示挂单、求购和价格变化。</p>}
             {hits.map(s => <button key={s.sku_key} className="quick-row" onClick={() => onNavigateSku(s.vendor, s.sku_key)}>
               {s.sku_label}<strong className="status-text-ok">{formatCny(s.active_low, true)} →</strong>
             </button>)}
-            <small>与上次访问本页相比 · 到价提醒仅在此浏览器打开或刷新本页时检查</small>
+            <small>与上次访问本页相比 · 本地到价仅打开或刷新时检查。离线推送需管理员在通知订阅中另设净溢价上限。</small>
           </section>}
+          <div className="watch-group">
+            <select className="select-input" aria-label="筛选关注分组" value={group} onChange={e => { setGroup(e.target.value); setBatch([]); }}>
+              <option value="">全部分组</option>
+              {groupNames.map(name => <option key={name}>{name}</option>)}
+            </select>
+            {group && !editingGroups && <button className="btn btn-sm" onClick={() =>
+              moveGroups(Object.keys(groups).filter(id => groups[id] === group), ":new:")}>重命名分组</button>}
+            <button className="btn btn-sm" onClick={() => { setBatch([]); setEditingGroups(!editingGroups); }}>
+              {editingGroups ? "取消移组" : "批量移组"}
+            </button>
+            {editingGroups && <select className="select-input" aria-label="批量移动至" disabled={!batch.length}
+              value=":select:" onChange={e => moveGroups(batch, e.target.value)}>
+              <option value=":select:" disabled>移动 {batch.length} 项至…</option>
+              <option value="">未分组</option>
+              {groupNames.map(name => <option key={name}>{name}</option>)}
+              <option value=":new:">＋ 自定义分组</option>
+            </select>}
+            <span>分组仅保存在此浏览器，可随关注导出</span>
+          </div>
           {/* 1. 已关注机型卡片 */}
           <div className="panel">
             <div className="panel-header">
               <div className="panel-title">
                 已关注机型
-                <span className="badge badge-neutral mono">{watchedSkuKeys.length} 台</span>
+                <span className="badge badge-neutral mono">{visibleSkus.length} 台</span>
               </div>
             </div>
 
-            {watchedSkuKeys.length === 0 ? (
+            {group && !visibleSkus.length ? <EmptyState>此分组暂无机型</EmptyState> : watchedSkuKeys.length === 0 ? (
               recommendations.length > 0 ? (
                 <>
                   <p className="watch-hint">热门机型 · 选一个查看走势，再点「关注机型」</p>
@@ -726,7 +841,7 @@ export function WatchlistTab({
               ) : <EmptyState>在价格趋势页关注机型后，可在这里追踪报价。</EmptyState>
             ) : (
               <div className="watchlist-card-grid">
-                {watchedSkuKeys.map((sk) => {
+                {visibleSkus.map((sk) => {
                   const info = skuMap.get(sk);
                   return (
                     <div key={sk} className="watchlist-card">
@@ -756,6 +871,7 @@ export function WatchlistTab({
                         </button>
                       </div>
 
+                      {groupPicker("sku:" + sk)}
                       <div className="watchlist-card-metrics sku-metrics">
                         <div>
                           <div className="vendor-metric-label">挂单溢价中位数</div>
@@ -824,7 +940,7 @@ export function WatchlistTab({
             <div className="panel-header">
               <div className="panel-title">
                 已关注用户
-                <span className="badge badge-neutral mono">{watchedUserNames.length} 人</span>
+                <span className="badge badge-neutral mono">{visibleUsers.length} 人</span>
               </div>
               {tradersLoading && (
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>加载评分中...</span>
@@ -837,11 +953,11 @@ export function WatchlistTab({
               </div>
             )}
 
-            {watchedUserNames.length === 0 ? (
+            {group && !visibleUsers.length ? <EmptyState>此分组暂无用户</EmptyState> : watchedUserNames.length === 0 ? (
               <EmptyState>在倒手雷达榜或查人时间线关注用户后，可在这里查看动态。</EmptyState>
             ) : (
               <div className="watchlist-card-grid">
-                {watchedUserNames.map((creator) => {
+                {visibleUsers.map((creator) => {
                   const info = traderMap.get(creator);
                   const trade = info?.latest_trade;
                   return (
@@ -872,6 +988,7 @@ export function WatchlistTab({
                         </button>
                       </div>
 
+                      {groupPicker("user:" + creator)}
                       <div className="watchlist-card-metrics">
                         <div>
                           <div className="vendor-metric-label">特征分</div>

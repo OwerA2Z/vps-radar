@@ -1,5 +1,6 @@
 import type {
   AdminAuthStatus,
+  Deal, EstimateBand,
   AdminChangePasswordPayload,
   AdminChangePasswordResponse,
   AdminFxSettingsResponse,
@@ -530,10 +531,23 @@ export const api = {
     return requestJson("/api/calculator/meta", { signal });
   },
 
+  getOffers(mode: DataMode, signal: AbortSignal, sku?: string, exclude?: string): Promise<{items: Deal[]; estimates: EstimateBand[]}> {
+    const qs = new URLSearchParams({mode});
+    if (sku) qs.set("sku", sku);
+    if (exclude) qs.set("exclude", exclude);
+    return requestJson("/api/skus/offers?" + qs, {signal});
+  },
+
   getSkus(mode: DataMode, vendor?: string, signal?: AbortSignal): Promise<{ items: SkuSummary[] }> {
     const qs = new URLSearchParams({ mode });
     if (vendor && vendor !== "ALL") qs.set("vendor", vendor);
     return requestJson(`/api/skus?${qs.toString()}`, { signal });
+  },
+
+  watchActivity(mode: DataMode, skus: string[], signal: AbortSignal) {
+    return requestJson<{items: Record<string, [string, string][]>}>(`/api/skus/activity?mode=${mode}`, {
+      method: "POST", body: JSON.stringify({ skus }), signal,
+    });
   },
 
   getSkusCompare(
@@ -887,6 +901,12 @@ export const api = {
       headers,
       body: JSON.stringify(body),
       timeoutMs: ADMIN_LONG_TIMEOUT_MS,
+    });
+  },
+
+  setPriceTarget(sku_key: string, ceiling: number): Promise<{ok: boolean}> {
+    return requestJson("/api/admin/settings/notify/target", {
+      method: "PUT", body: JSON.stringify({sku_key, ceiling}),
     });
   },
 

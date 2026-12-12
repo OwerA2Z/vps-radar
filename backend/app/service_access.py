@@ -350,6 +350,8 @@ BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     RouteDef("POST", "/api/alerts/{alert_id}/read", "overview", "标记单条预警已读", "更新单条预警的服务端已读状态", "public", "public", local_state_write=True),
     RouteDef("POST", "/api/alerts/read-all", "overview", "全部预警标为已读", "批量更新服务端预警已读状态", "public", "public", local_state_write=True),
     # --- trends ---
+    RouteDef("POST", "/api/skus/activity", "trends", "关注机型动态", "按机型查询帖子标识及买卖方向", "public", "public"),
+    RouteDef("GET", "/api/skus/offers", "trends", "捡漏与估价", "同款挂单参考及低于中位数的在售帖", "public", "public"),
     RouteDef("GET", "/api/skus", "trends", "获取机型列表", "获取全部 SKU 统计与溢价中位数摘要", "public", "public"),
     RouteDef("GET", "/api/skus/compare", "trends", "多机型走势对比", "同时对比 2~4 个 SKU 的历史走势曲线", "public", "public"),
     RouteDef("GET", "/api/skus/{sku_key:path}/trend", "trends", "获取单机型走势", "获取指定 SKU 的历史交易点与日级中位数走势", "public", "public"),
@@ -406,6 +408,7 @@ BUILTIN_ROUTES: tuple[RouteDef, ...] = (
     # --- notify ---
     RouteDef("GET", "/api/admin/settings/notify", "notify", "读取推送通知配置", "查看 Telegram/Bark/飞书/Webhook 渠道与规则配置", "admin_only", "admin_only"),
     RouteDef("PUT", "/api/admin/settings/notify", "notify", "保存推送通知配置", "热更新推送渠道凭据与告警订阅规则", "admin_only", "admin_only"),
+    RouteDef("PUT", "/api/admin/settings/notify/target", "notify", "设置到价推送", "更新指定机型的卖单净溢价上限", "admin_only", "admin_only"),
     RouteDef("POST", "/api/admin/settings/notify/test", "notify", "测试推送通知渠道", "向指定渠道发送测试消息验证连通性", "admin_only", "admin_only"),
     RouteDef("GET", "/api/admin/notify/logs", "notify", "查询推送投递日志", "查看近期告警推送结果与重试记录", "admin_only", "admin_only"),
     # --- vendor_catalog ---

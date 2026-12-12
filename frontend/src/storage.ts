@@ -20,6 +20,7 @@ interface StoredPrefsV2 {
 }
 
 export interface ValidatedPrefsImport {
+  groups?: Record<string, string>;
   version: 1;
   watched_skus?: string[];
   watched_users?: string[];
@@ -182,6 +183,7 @@ function utf8ByteLength(text: string): number {
 }
 
 export function exportLocalPrefsWithMeta(overrides?: {
+  groups?: Record<string, string>;
   watched_skus?: string[];
   watched_users?: string[];
   read_alerts?: string[];
@@ -205,6 +207,10 @@ export function exportLocalPrefsWithMeta(overrides?: {
       {
         version: 1,
         exported_at: exportedAt,
+        // 体积裁剪后仅保留随本次关注一起导出的分组。
+        groups: overrides?.groups && Object.fromEntries(
+          [...skus.map(s => "sku:" + s), ...users.map(u => "user:" + u)]
+            .filter(id => overrides.groups?.[id]).map(id => [id, overrides.groups?.[id]])),
         watched_skus: skus,
         watched_users: users,
         read_alerts: readAlerts,
@@ -356,6 +362,17 @@ export function parseAndValidatePrefsImport(
     result.watched_users = validateStringList(obj.users, "users", MAX_IMPORT_USERS, 120);
   }
 
+  if (obj.groups !== undefined) {
+    if (!obj.groups || typeof obj.groups !== "object" || Array.isArray(obj.groups)) throw new Error("分组格式无效");
+    const ids = new Set([...(result.watched_skus ?? []).map(s => "sku:" + s),
+      ...(result.watched_users ?? []).map(u => "user:" + u)]);
+    result.groups = {};
+    for (const [id, value] of Object.entries(obj.groups)) {
+      if (!ids.has(id) || typeof value !== "string" || !value.trim() || [":new:", ":select:"].includes(value.trim()) || value.trim().length > 20)
+        throw new Error("分组名称无效或包含未关注的项目");
+      result.groups[id] = value.trim();
+    }
+  }
   if (hasReadAlerts) {
     result.read_alerts = validateStringList(
       obj.read_alerts,

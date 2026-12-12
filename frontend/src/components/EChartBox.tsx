@@ -6,7 +6,7 @@ export type RadarChartOption = EChartsCoreOption;
 
 export interface EChartBoxProps {
   option: RadarChartOption;
-  height?: number;
+  height?: number | "100%";
   onPointClick?: (params: unknown) => void;
 }
 

@@ -16,6 +16,11 @@ export function QuickSearch({ mode, plans, people, openSku, openUser }: Props) {
   const [open, setOpen] = useState(false);
   const [term, setTerm] = useState("");
   const [skus, setSkus] = useState<SkuSummary[]>([]);
+  const [expanded, setExpanded] = useState(false);
+  const [cursor, setCursor] = useState(0);
+  const [userPage, setUserPage] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [userTotal, setUserTotal] = useState(0);
   const [users, setUsers] = useState<string[]>([]);
   const [planStatus, setPlanStatus] = useState("");
   const [userStatus, setUserStatus] = useState("");
@@ -58,18 +63,28 @@ export function QuickSearch({ mode, plans, people, openSku, openUser }: Props) {
 
   // 用户名走服务端检索，不把整张榜单下载到浏览器。
   useEffect(() => {
+    setExpanded(false);
+    setCursor(0);
+    setUserTotal(0);
+    setUserPage(1);
     setUsers([]);
     setUserStatus("");
+  }, [q, open]);
+
+  useEffect(() => {
     if (!open || !people || !q) return;
     const c = new AbortController();
     setUserStatus("正在查找用户…");
     const timer = window.setTimeout(() => {
-      api.getTraders(mode, false, q, c.signal).then(res => {
-        if (!c.signal.aborted) { setUsers(res.items.map(x => x.creator)); setUserStatus(""); }
+      api.queryTraders({mode, q, page: userPage, page_size: 30}, c.signal).then(res => {
+        if (c.signal.aborted) return;
+        setUserTotal(res.total);
+        setUsers(prev => [...(userPage === 1 ? [] : prev), ...res.items.map(x => x.creator)]);
+        setUserStatus("");
       }).catch(err => { if (!isAbortError(err)) setUserStatus("用户暂不可用"); });
     }, 220);
     return () => { clearTimeout(timer); c.abort(); };
-  }, [mode, open, people, q]);
+  }, [mode, open, people, q, userPage, retry]);
 
   function save(items: string[]) {
     setRecent(items);
@@ -78,10 +93,11 @@ export function QuickSearch({ mode, plans, people, openSku, openUser }: Props) {
   const matches = skus.filter(s => q.split(/\s+/).every(word =>
     [s.vendor, s.sku_label, s.sku_key, s.region].join(" ").toLowerCase().includes(word)));
   const vendors = [...new Set(matches.map(s => s.vendor))].filter(v => v.toLowerCase().includes(q));
+  const count = vendors.length + matches.length + userTotal;
   const results = [
-    ...vendors.slice(0, 3).map(v => ({ label: v, type: "商家", go: () => openSku(v) })),
-    ...matches.slice(0, 10).map(s => ({ label: s.sku_label, type: s.region || "机型", go: () => openSku(s.vendor, s.sku_key) })),
-    ...users.slice(0, 6).map(u => ({ label: u, type: "用户", go: () => openUser(u) })),
+    ...vendors.slice(0, expanded ? undefined : 3).map(v => ({ label: v, type: "商家", go: () => openSku(v) })),
+    ...matches.slice(0, expanded ? undefined : 10).map(s => ({ label: s.sku_label, type: s.region || "机型", go: () => openSku(s.vendor, s.sku_key) })),
+    ...users.slice(0, expanded ? undefined : 6).map(u => ({ label: u, type: "用户", go: () => openUser(u) })),
   ];
   function choose(item: typeof results[number]) {
     save([term.trim(), ...recent.filter(x => x !== term.trim())].slice(0, 6));
@@ -99,7 +115,15 @@ export function QuickSearch({ mode, plans, people, openSku, openUser }: Props) {
         <input autoFocus type="search" placeholder="商家、机型、地区、用户名" aria-label="搜索关键词"
           maxLength={120} value={term} onChange={e => setTerm(e.target.value)}
           onKeyDown={e => {
-            if (!e.nativeEvent.isComposing && e.key === "Enter" && q && results.length) choose(results[0]);
+            // 拼音选词期间让输入法独占方向键和回车。
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || !q || !results.length) return;
+            if (e.key === "Enter") choose(results[cursor] ?? results[0]);
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const next = (cursor + (e.key === "ArrowDown" ? 1 : -1) + results.length) % results.length;
+              setCursor(next);
+              dialog.current?.querySelectorAll(".quick-row")[next]?.scrollIntoView({block: "nearest"});
+            }
           }} />
         <button className="btn" aria-label="关闭搜索" onClick={() => dialog.current?.close()}><X size={16}/></button>
       </div>
@@ -109,9 +133,18 @@ export function QuickSearch({ mode, plans, people, openSku, openUser }: Props) {
         </div>
         {recent.length ? recent.map(x => <button className="quick-row" key={x} onClick={() => setTerm(x)}>{x}</button>) : <p>暂无搜索记录</p>}
       </> : <>
-        {results.map((item, i) => <button className="quick-row" key={i} onClick={() => choose(item)}>
+        {results.map((item, i) => <button className="quick-row" aria-current={cursor === i} key={i} onClick={() => choose(item)}>
           {item.label}<small>{item.type}</small>
         </button>)}
+        {!expanded && count > results.length && <button className="btn" onClick={() => {
+          setExpanded(true);
+          setCursor(0);
+          dialog.current?.scrollTo(0, 0);
+          dialog.current?.querySelector("input")?.focus();
+        }}>查看全部（{count}）</button>}
+        {userStatus === "用户暂不可用" && <button className="btn" onClick={() => setRetry(n => n + 1)}>重试用户搜索</button>}
+        {expanded && users.length < userTotal && <button className="btn" disabled={!!userStatus}
+          onClick={() => setUserPage(p => p + 1)}>加载更多用户</button>}
         <p role="status">{planStatus || userStatus || (!results.length && "没有匹配结果")}</p>
       </>}
     </dialog>

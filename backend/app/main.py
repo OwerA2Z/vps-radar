@@ -119,6 +119,7 @@ from app.analyzer import (
     get_skus_compare,
     get_user_profile,
     list_skus,
+    market_offers,
     list_traders,
     mark_alert_read,
     mark_all_alerts_read,
@@ -165,6 +166,7 @@ from app.db import (
     init_db,
     mode_condition,
     raw_posts,
+    trade_records,
     sync_meta,
     watchlist,
 )
@@ -316,6 +318,11 @@ class NotifySettingsUpdateBody(BaseModel):
     enabled: bool = False
     channels: dict[str, Any] = Field(default_factory=dict)
     rules: dict[str, Any] = Field(default_factory=dict)
+
+
+class PriceTargetBody(BaseModel):
+    sku_key: str = Field(min_length=1, max_length=100, pattern=r"^[^\s]+$")
+    ceiling: float = Field(allow_inf_nan=False)
 
 
 class NotifyTestBody(BaseModel):
@@ -2337,6 +2344,17 @@ def api_admin_update_notify_settings(body: NotifySettingsUpdateBody) -> dict[str
         raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
+@app.put("/api/admin/settings/notify/target", dependencies=[Depends(_require_admin)])
+def api_admin_price_target(body: PriceTargetBody) -> dict[str, bool]:
+    try:
+        save_notify_settings({}, price_target=body.model_dump())
+        return {"ok": True}
+    except AdminValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AdminStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
 @app.post("/api/admin/settings/notify/test", dependencies=[Depends(_require_admin)])
 async def api_admin_test_notify_channel(body: NotifyTestBody) -> dict[str, Any]:
     try:
@@ -2805,6 +2823,48 @@ def api_admin_reset_trade_record(body: AdminTradeRecordResetBody) -> dict[str, A
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AdminStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+class WatchActivityQuery(BaseModel):
+    skus: list[str] = Field(max_length=5000)
+
+
+@app.post("/api/skus/activity")
+def api_watch_activity(body: WatchActivityQuery, response: Response,
+                       mode: str = Query("all", pattern="^(all|real|demo)$")) -> dict[str, Any]:
+    """只返回指定机型的帖子标识与方向，不存储客户端关注名单。"""
+    response.headers["Cache-Control"] = "no-store"
+    effective = "real" if is_public_mode() and mode == "all" else mode
+    keys = list(dict.fromkeys(body.skus))
+    result = {key: [] for key in keys}
+    t = trade_records.c
+    with get_conn() as conn:
+        # 限制单次 IN 参数量，兼容 SQLite。
+        for start in range(0, len(keys), 500):
+            rows = conn.execute(select(t.sku_key, t.post_id, t.direction)
+                .select_from(trade_records.join(raw_posts, t.post_id == raw_posts.c.post_id))
+                .where(mode_condition(effective, t.is_demo), t.asset_type == "vps",
+                       t.sku_key.in_(keys[start:start + 500])))
+            for key, post_id, direction in rows:
+                result[key].append((post_id, direction))
+    return {"items": result}
+
+
+@app.get("/api/skus/offers")
+def api_market_offers(mode: str = Query("all", pattern="^(all|real|demo)$"),
+                      sku: str | None = Query(None, min_length=1, max_length=128),
+                      exclude: str | None = Query(None, max_length=120)) -> dict[str, Any]:
+    effective = "real" if is_public_mode() and mode == "all" else mode
+    def load():
+        with get_conn() as conn:
+            return market_offers(conn, effective, sku, exclude if sku else None)
+
+    # 带入具体原帖的估价需排除自身，不缓存任意查询组合。
+    if sku:
+        return load()
+    key = (f"offers:{effective}:{datetime.now(timezone.utc).date()}:"
+           f"{get_persisted_catalog_revision()}:{get_persisted_trade_records_revision()}")
+    return api_cache.get_or_set(key, load)
 
 
 @app.get("/api/skus")

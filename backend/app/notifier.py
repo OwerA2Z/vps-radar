@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
+from statistics import median
+import math
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -723,20 +726,69 @@ def _load_real_sku_medians(db_path: Path | None = None) -> dict[str, tuple[float
         return {}
 
 
+def _valid_history(prices: list[float]) -> list[float]:
+    """至少五条才做稳健离群过滤；保留合理负溢价，避免单个误解析值长期压低基准。"""
+    valid = [p for p in prices if math.isfinite(p)]
+    if len(valid) < 5:
+        return valid
+    mid = median(valid)
+    limit = max(30, abs(mid) * 0.8, 6 * median(abs(p - mid) for p in valid))
+    return [p for p in valid if abs(p - mid) <= limit]
+
+
+def _historical_lows(trades: list[dict[str, Any]], db_path: Path | None, conn=None) -> dict[str, float]:
+    """仅在启用历史低价时查询本批机型。历史含完结卖单，不混入演示或同帖改价。"""
+    keys = {t["sku_key"] for t in trades if t.get("sku_key") and t.get("direction") == "sell"
+            and not t["sku_key"].endswith(":general") and t.get("net_premium_cny") is not None}
+    if not keys:
+        return {}
+    c = trade_records.c
+    history = {}
+    with (nullcontext(conn) if conn is not None else get_engine(db_path=db_path).connect()) as conn:
+        for key, pid, published, price in conn.execute(
+            select(c.sku_key, c.post_id, c.pub_date, c.net_premium_cny).where(
+                c.is_demo == 0, c.asset_type == "vps", c.direction == "sell",
+                c.sku_key.in_(keys), c.net_premium_cny.is_not(None))
+        ):
+            dt = _parse_utc_iso(published)
+            if dt:
+                history.setdefault(key, []).append((pid, dt, price))
+    lows = {}
+    for tr in trades:
+        published = _parse_utc_iso(tr.get("pub_date"))
+        if not published or not tr.get("post_id"):
+            continue
+        prices = [price for pid, dt, price in history.get(tr.get("sku_key"), [])
+                  if dt < published and pid != tr["post_id"]]
+        prices = _valid_history(prices)
+        if len(prices) >= 3:
+            lows[tr["post_id"]] = min(prices)
+    return lows
+
+
 def _match_custom_subscriptions(
     new_trades: list[dict[str, Any]],
     subscriptions: list[dict[str, Any]],
     *,
+    conn=None,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     active_subs = [s for s in subscriptions if s.get("enabled")]
     if not active_subs or not new_trades:
         return []
 
+    lows = _historical_lows(new_trades, db_path, conn) if any(s.get("historical_low") for s in active_subs) else {}
     need_watched = any(s.get("sku_key") == "watched" for s in active_subs)
     need_medians = any(s.get("min_discount_below_median_cny") is not None for s in active_subs)
-    watched_skus = _load_watched_skus(db_path=db_path) if need_watched else set()
-    sku_medians = _load_real_sku_medians(db_path=db_path) if need_medians else {}
+    if conn is None:
+        watched_skus = _load_watched_skus(db_path=db_path) if need_watched else set()
+        sku_medians = _load_real_sku_medians(db_path=db_path) if need_medians else {}
+    else:
+        # 重试使用认领事务的同一快照，避免在持有写锁时再次建立连接。
+        from app.analyzer import _compute_sku_sell_medians
+        watched_skus = set(conn.scalars(select(watchlist.c.target_value).where(
+            watchlist.c.target_type == "sku"))) if need_watched else set()
+        sku_medians = _compute_sku_sell_medians(conn, trade_records.c.is_demo == 0) if need_medians else {}
 
     matched: list[dict[str, Any]] = []
     for sub in active_subs:
@@ -767,6 +819,11 @@ def _match_custom_subscriptions(
             prem_raw = tr.get("net_premium_cny")
             prem = float(prem_raw) if prem_raw is not None else None
 
+            if prem is not None and not math.isfinite(prem):
+                continue
+            floor = lows.get(tr.get("post_id")) if sub.get("historical_low") else None
+            if sub.get("historical_low") and (tr_dir != "sell" or floor is None or prem is None or prem > floor):
+                continue
             if max_prem is not None:
                 if prem is None or prem > float(max_prem):
                     continue
@@ -791,8 +848,10 @@ def _match_custom_subscriptions(
             creator = str(tr.get("creator") or "unknown")
             dir_label = "卖单 Ask" if tr_dir == "sell" else ("求购 Bid" if tr_dir == "buy" else tr_dir)
             price_parts: list[str] = []
+            if floor is not None:
+                price_parts.append(f"触及历史低价（此前最低 ¥{floor:g}）")
             if prem is not None:
-                price_parts.append(f"净溢价 ¥{prem:.0f}")
+                price_parts.append(f"净溢价 ¥{prem:g}")
             if tr.get("ask_price_cny") is not None:
                 price_parts.append(f"一口价 ¥{float(tr['ask_price_cny']):.0f}")
             if discount_val is not None and median_val is not None:
@@ -883,6 +942,24 @@ def _extract_retry_post_id(item: dict[str, Any]) -> tuple[str | None, bool]:
     return None, is_price_alert
 
 
+def _refresh_subscription(conn, item: dict[str, Any], rules: dict[str, Any]) -> bool:
+    """用当前真实卖单或求购重新匹配原规则，并刷新出站正文，不重发失效报价。"""
+    key = item["alert_key"]
+    sub = [s for s in rules.get("custom_subscriptions", []) if key.startswith(f"sub:{s['id']}:post:")]
+    pid, _ = _extract_retry_post_id(item)
+    row = conn.execute(select(trade_records, raw_posts.c.title, raw_posts.c.link)
+                       .select_from(trade_records.join(raw_posts, raw_posts.c.post_id == trade_records.c.post_id))
+                       .where(trade_records.c.post_id == pid, trade_records.c.is_demo == 0,
+                              trade_records.c.asset_type == "vps")).mappings().first()
+    if not row or not sub:
+        return False
+    matches = _match_custom_subscriptions([dict(row)], sub, conn=conn)
+    if not matches or matches[0]["alert_key"] != key:
+        return False
+    item.update(matches[0])
+    return True
+
+
 def _check_retry_item_cancellation_reason(
     rconn: Any,
     item: dict[str, Any],
@@ -970,6 +1047,7 @@ def _recheck_and_claim_or_cancel_retry_row(
     expected_next_retry_at: str | None,
     item: dict[str, Any],
     *,
+    rules: dict[str, Any] | None = None,
     now_dt: datetime,
     db_path: Path | None = None,
 ) -> tuple[str, int | None]:
@@ -1039,6 +1117,9 @@ def _recheck_and_claim_or_cancel_retry_row(
 
         # 与认领/取消处于同一写事务内复核帖子生命周期，彻底消除 TOCTOU 竞态
         cancel_reason = _check_retry_item_cancellation_reason(conn, item)
+        if not cancel_reason and item["alert_key"].startswith("sub:") and rules is not None:
+            if not _refresh_subscription(conn, item, rules):
+                cancel_reason = "订阅已停用或当前报价不再符合条件"
         if cancel_reason is not None:
             res = conn.execute(
                 update(alert_deliveries)
@@ -1060,6 +1141,7 @@ def _recheck_and_claim_or_cancel_retry_row(
             .values(
                 status="pending",
                 attempt_count=next_attempts,
+                payload_json=_serialize_item_payload(item),
                 next_retry_at=None,
                 updated_at=now_iso,
             )
@@ -1927,6 +2009,7 @@ def retry_due_notifications(
                         cur_attempts,
                         row.get("next_retry_at"),
                         item,
+                        rules=rules,
                         now_dt=step_dt,
                         db_path=db_path,
                     )
