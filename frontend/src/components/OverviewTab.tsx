@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { LoadingRows, EmptyState } from "./PageFeedback";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -15,7 +16,8 @@ import {
 import { api, formatCny, formatShortDate, isAbortError } from "../api";
 import { ALERT_TYPE_LABELS, SEVERITY_LABELS } from "../constants";
 import { localPrefs } from "../storage";
-import type { AlertItem, AlertsReadCapability, DataMode, OverviewResponse } from "../types";
+import type { AlertItem, AlertsReadCapability, DataMode, OverviewResponse, TrendDays } from "../types";
+import { MarketInsights } from "./MarketInsights";
 import { MarketDigestCard } from "./MarketDigestCard";
 
 interface OverviewTabProps {
@@ -29,11 +31,13 @@ interface OverviewTabProps {
   showDigest?: boolean;
   refreshKey: number;
   prefsVersion?: number;
-  onNavigateSku: (vendor: string, skuKey?: string) => void;
+  onNavigateSku: (vendor: string, skuKey?: string, days?: TrendDays) => void;
   onNavigateUser: (creator: string) => void;
   onAlertsChanged: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
+
+const PAGE_SIZE = 10;
 
 function getAlertKey(item: AlertItem): string {
   return item.alert_key || String(item.id);
@@ -75,32 +79,68 @@ export function OverviewTab({
   const [readFilter, setReadFilter] = useState("all");
   const [loadingAlerts, setLoadingAlerts] = useState(false);
 
-  // 本地存储模式下 readFilter 仅前端过滤；服务端已读模式下透传服务端过滤
-  const serverReadParam = useLocalAlertRead ? "all" : readFilter;
-  const currentQueryKey = `${mode}|${alertType}|${severity}|${serverReadParam}|${useLocalAlertRead ? "local" : "server"}`;
-  const isListReady = !loadingAlerts && loadedQueryKey === currentQueryKey;
+  const center = useRef<HTMLDivElement>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const filterKey = `${mode}|${alertType}|${severity}|${readFilter}|${useLocalAlertRead}`;
+  const currentQueryKey = `${filterKey}|${page}`;
+  const isListReady = !loadingAlerts && !batchBusy && loadedQueryKey === currentQueryKey;
+  const hasActiveFilter = alertType !== "all" || severity !== "all" || readFilter !== "all";
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  useEffect(() => { setPage(1); }, [filterKey]);
 
   useEffect(() => {
+    // 本机还没有任何已读记录时，无需扫描历史页。
+    if (useLocalAlertRead && readFilter === "read" && readKeys.size === 0) {
+      setRawAlerts([]);
+      setLoadedQueryKey(currentQueryKey);
+      setAlertsError(null);
+      setLoadingAlerts(false);
+      setTotal(0);
+      return;
+    }
     const controller = new AbortController();
     setLoadingAlerts(true);
     setAlertsError(null);
+    const offset = (page - 1) * PAGE_SIZE;
 
-    api
-      .getAlerts(
-        mode,
-        {
-          alert_type: alertType,
-          severity,
-          is_read: serverReadParam,
-        },
-        controller.signal
-      )
-      .then((res) => {
-        setRawAlerts(res.items);
-        setLoadedQueryKey(currentQueryKey);
-      })
+    async function loadPage() {
+      const filters = { alert_type: alertType, severity, is_read: useLocalAlertRead ? "all" : readFilter };
+      // 公开模式的已读状态只在本机。按批查找足够填满本页的匹配项，不向服务器上传阅读记录。
+      const localFilter = useLocalAlertRead && readFilter !== "all";
+      const matches: AlertItem[] = [];
+      let cursor = localFilter ? 0 : offset;
+      let count = 0;
+      do {
+        const res = await api.getAlerts(mode, {
+          ...filters, offset: cursor, limit: localFilter ? 100 : PAGE_SIZE,
+        }, controller.signal);
+        if (controller.signal.aborted) return;
+        count = res.total ?? res.items.length;
+        if (!localFilter) {
+          matches.push(...res.items);
+          break;
+        }
+        matches.push(...res.items.filter(item => readKeys.has(getAlertKey(item)) === (readFilter === "read")));
+        cursor += res.items.length;
+        if (!res.items.length || cursor >= count) break;
+      } while (matches.length <= offset + PAGE_SIZE);
+
+      // 本地筛选未扫描完时只提供下一页，不把未筛选总数当作匹配数。
+      const size = localFilter ? matches.length : count;
+      if (offset >= size && page > 1) {
+        setPage(Math.max(1, Math.ceil(size / PAGE_SIZE)));
+        return;
+      }
+      setTotal(size);
+      setRawAlerts(localFilter ? matches.slice(offset, offset + PAGE_SIZE) : matches.slice(0, PAGE_SIZE));
+      setLoadedQueryKey(currentQueryKey);
+    }
+    void loadPage()
       .catch((err) => {
-        if (isAbortError(err)) return;
+        if (controller.signal.aborted || isAbortError(err)) return;
         const msg = err instanceof Error ? err.message : "加载预警列表失败";
         // 筛选请求失败时清空旧结果并失效 loadedQueryKey，杜绝拿旧列表冒充新筛选结果
         setRawAlerts([]);
@@ -117,7 +157,7 @@ export function OverviewTab({
     return () => {
       controller.abort();
     };
-  }, [mode, alertType, severity, serverReadParam, currentQueryKey, refreshKey, onNotify]);
+  }, [mode, alertType, severity, readFilter, useLocalAlertRead, readKeys, page, currentQueryKey, refreshKey, onNotify]);
 
   const effectiveAlerts = useMemo(() => {
     if (loadedQueryKey !== currentQueryKey) return [];
@@ -138,8 +178,10 @@ export function OverviewTab({
     [allPublicAlertKeys, readKeys]
   );
 
-  const hasActiveFilter = alertType !== "all" || severity !== "all" || readFilter !== "all";
-  const isScopedReadAll = useLocalAlertRead && hasActiveFilter;
+  const goToPage = (next: number) => {
+    setPage(next);
+    center.current?.scrollIntoView({ block: "start" });
+  };
 
   const handleMarkRead = useCallback(
     async (item: AlertItem) => {
@@ -175,52 +217,39 @@ export function OverviewTab({
 
   const isPublicTruncated = useLocalAlertRead && Boolean(overview?.alert_keys_truncated);
 
-  const handleReadAll = useCallback(async () => {
-    if (!isListReady) return;
-
+  const handleBatchRead = async (scope: "page" | "all") => {
+    if (!isListReady || (scope === "all" && hasActiveFilter)) return;
+    const unread = effectiveAlerts.filter(item => !item.is_read);
     if (useLocalAlertRead) {
       try {
-        // 服务端预警数组按创建时间降序（最新在前），批量写入本地已读集合前反转为「最旧在前、最新在后」，
-        // 与导出 256KB 裁剪从头部丢弃最旧记录、保留尾部最新记录的顺序严格一致。
-        const rawNewestFirst = isScopedReadAll
-          ? effectiveAlerts.map(getAlertKey)
-          : Array.from(new Set([...allPublicAlertKeys, ...effectiveAlerts.map(getAlertKey)]));
-        const keysOldestFirst = [...rawNewestFirst].reverse();
-        const updated = localPrefs.markAlertsRead(keysOldestFirst);
-        setReadKeys(new Set(updated));
-        if (!isScopedReadAll && isPublicTruncated) {
-          onNotify("已将最近 500 条预警标为已读（更早历史预警未计入本地统计）");
-        }
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : "批量保存已读状态失败，请检查浏览器存储权限", true);
+        // 存储按最旧到最新排列，确保裁剪时保留近期记录。
+        const keys = scope === "page" ? unread.map(getAlertKey) : [...allPublicAlertKeys];
+        setReadKeys(localPrefs.markAlertsRead(keys.reverse()));
+      } catch {
+        onNotify("无法保存已读状态，请检查浏览器存储权限", true);
       }
       return;
     }
 
-    if (!effectiveAlertsCap.can_mark_all_read) {
-      onNotify("暂时无法全部标为已读", true);
-      return;
-    }
-
+    if (!effectiveAlertsCap.can_mark_all_read || (scope === "page" && !effectiveAlertsCap.can_mark_read)) return;
+    setBatchBusy(true);
     try {
-      await api.markAllAlertsRead(mode);
-      setRawAlerts((prev) => prev.map((a) => ({ ...a, is_read: true })));
+      if (scope === "all") {
+        await api.markAllAlertsRead(mode);
+      } else {
+        // 全读接口只识别数据模式。对本页固定 ID 逐条写入，避免排序变化或筛选导致越界。
+        const results = await Promise.allSettled(unread.map(item => api.markAlertRead(item.id, true)));
+        const failed = results.filter(result => result.status === "rejected").length;
+        if (failed) onNotify(`${failed} 条预警未能标记，请重试`, true);
+        else onNotify(`已将本页 ${unread.length} 条预警标为已读`);
+      }
       onAlertsChanged();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "批量标记已读失败", true);
+    } finally {
+      setBatchBusy(false);
     }
-  }, [
-    isListReady,
-    useLocalAlertRead,
-    effectiveAlertsCap.can_mark_all_read,
-    isScopedReadAll,
-    isPublicTruncated,
-    allPublicAlertKeys,
-    effectiveAlerts,
-    mode,
-    onAlertsChanged,
-    onNotify,
-  ]);
+  };
 
   const handleAlertClick = (item: AlertItem) => {
     if (item.alert_type === "price_spike" || item.alert_type === "bargain_drop") {
@@ -243,14 +272,8 @@ export function OverviewTab({
     isPublicTruncated && displayUnread >= allPublicAlertKeys.length && displayUnread > 0;
   const readAllBlockedByCap = !useLocalAlertRead && !effectiveAlertsCap.can_mark_all_read;
   const markReadBlockedByCap = !useLocalAlertRead && !effectiveAlertsCap.can_mark_read;
-  const readAllDisabled =
-    !isListReady ||
-    readAllBlockedByCap ||
-    (useLocalAlertRead
-      ? isScopedReadAll
-        ? effectiveAlerts.every((a) => a.is_read)
-        : localUnreadCount === 0
-      : (stats?.unread_alerts ?? 0) === 0 && effectiveAlerts.every((a) => a.is_read));
+  const pageReadDisabled = !isListReady || readAllBlockedByCap || markReadBlockedByCap ||
+    effectiveAlerts.every(item => item.is_read);
 
   if (!overview) {
     if (overviewError) {
@@ -272,18 +295,7 @@ export function OverviewTab({
         </div>
       );
     }
-    if (overviewLoading) {
-      return (
-        <div className="boot-state-wrap">
-          <div className="panel boot-state-card">
-            <div className="boot-state-icon">
-              <Radar size={24} className="spin" />
-            </div>
-            <h2 className="boot-state-title">正在加载行情…</h2>
-          </div>
-        </div>
-      );
-    }
+    return <LoadingRows label={overviewLoading ? "正在加载行情" : "等待行情"} />;
   }
 
   return (
@@ -348,6 +360,8 @@ export function OverviewTab({
 
       </section>
 
+      {overview.pulse && <MarketInsights pulse={overview.pulse} onSelect={(vendor, sku) => onNavigateSku(vendor, sku, 7)} />}
+
       {!!overview?.featured_vendors?.length && (
         <h2 className="market-title">重点商家行情</h2>
       )}
@@ -406,13 +420,13 @@ export function OverviewTab({
       )}
 
       {/* 预警中心 */}
-      <div className="panel alert-center">
+      <div className="panel alert-center" ref={center}>
         <div className="panel-header">
           <div className="panel-title">
             <AlertTriangle size={16} color="var(--accent-amber)" />
             预警中心
             <span className="badge badge-neutral mono">
-              {isListReady ? `${effectiveAlerts.length} 条` : "—"}
+              {isListReady ? `${useLocalAlertRead && readFilter !== "all" ? "本页 " + effectiveAlerts.length : total} 条` : "—"}
             </span>
           </div>
 
@@ -453,34 +467,24 @@ export function OverviewTab({
               <option value="read">已读</option>
             </select>
 
-            <button
-              className="btn btn-sm"
-              onClick={() => void handleReadAll()}
-              disabled={readAllDisabled}
-              title={
-                readAllBlockedByCap
-                  ? "暂时无法全部标为已读"
-                  : undefined
-              }
-            >
-              <CheckCheck size={14} />
-              {isScopedReadAll
-                ? "当前列表全读"
-                : isPublicTruncated
-                  ? "最近 500 条全读"
-                  : "一键全读"}
+            <button className="btn btn-sm" onClick={() => void handleBatchRead("page")} disabled={pageReadDisabled}>
+              <CheckCheck size={14} />本页已读
             </button>
+            {!hasActiveFilter && (
+              <button className="btn btn-sm btn-ghost" onClick={() => void handleBatchRead("all")}
+                disabled={!isListReady || readAllBlockedByCap || displayUnread === 0}>
+                {isPublicTruncated ? "最近 500 条全读" : "全部已读"}
+              </button>
+            )}
           </div>
         </div>
 
         {loadingAlerts ? (
-          <div className="empty-state">加载预警数据中...</div>
+          <LoadingRows label="加载预警数据中" />
         ) : alertsError ? (
           <div className="empty-state">预警列表加载失败：{alertsError}</div>
         ) : effectiveAlerts.length === 0 ? (
-          <div className="empty-state">
-            暂无符合条件的预警。
-          </div>
+          <EmptyState>暂无符合条件的预警</EmptyState>
         ) : (
           <div className="alert-list">
             {effectiveAlerts.map((item) => (
@@ -542,6 +546,13 @@ export function OverviewTab({
                 </div>
               </div>
             ))}
+            {pageCount > 1 && (
+              <div className="alert-pages">
+                <button className="btn" disabled={!isListReady || page <= 1} onClick={() => goToPage(page - 1)}>上一页</button>
+                <span>第 {page} 页{useLocalAlertRead && readFilter !== "all" ? "" : ` / 共 ${pageCount} 页`}</span>
+                <button className="btn" disabled={!isListReady || page >= pageCount} onClick={() => goToPage(page + 1)}>下一页</button>
+              </div>
+            )}
           </div>
         )}
       </div>

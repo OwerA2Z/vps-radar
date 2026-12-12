@@ -6,6 +6,7 @@ from sqlalchemy import inspect, select, update
 
 from app.analyzer import (
     _compute_sku_sell_medians,
+    _market_pulse,
     compute_trader_scores,
     get_sku_trend,
     list_skus,
@@ -1839,3 +1840,32 @@ def test_min_year_0001_utc_date_never_raises_overflow_in_all_windows(tmp_path, m
 
 
 
+
+def test_market_pulse_local_calendar_and_mode(tmp_path):
+    path = tmp_path / "pulse.db"
+    init_db(path)
+    now = datetime(2026, 12, 11, 17, tzinfo=timezone.utc)
+    tz = timezone(timedelta(hours=8))
+    catalog = {"test:plan": {"vendor": "Test"}}
+    with get_conn(path) as conn:
+        # 本地 12 日 01:00，跨零点的两条挂单应分属两天。
+        for i, (hours, price) in enumerate([(0, 90), (2, 100), (3, 120), (168, 200), (-1, 1), (0, 400)]):
+            conn.execute(trade_records.insert().values(
+                post_id=str(i), creator="a", vendor="Test", sku_key="test:plan",
+                sku_label="Plan", asset_type="vps", direction="sell", net_premium_cny=price,
+                pub_date=(now - timedelta(hours=hours)).isoformat(), is_demo=int(i == 5),
+            ))
+        conn.execute(alerts.insert().values(
+            alert_key="low", alert_type="bargain_drop", severity="low", post_id="0",
+            title="low", summary="", created_at=now.isoformat(),
+        ))
+        pulse = _market_pulse(conn, "real", tz, now, catalog)
+        assert [d["count"] for d in pulse["days"]] == [0, 0, 0, 0, 0, 2, 1]
+        assert pulse["hot"][0]["value"] == 3
+        assert pulse["movers"][0]["value"] == -20
+        assert pulse["bargains"][0]["value"] == 90
+        conn.execute(update(trade_records).where(trade_records.c.post_id == "0").values(trade_status="closed"))
+        assert _market_pulse(conn, "real", tz, now, catalog)["bargains"] == []
+        demo = _market_pulse(conn, "demo", tz, now, catalog)
+        assert demo["hot"][0]["value"] == 1
+        assert not demo["movers"] and not demo["bargains"]

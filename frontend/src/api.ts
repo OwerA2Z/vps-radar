@@ -632,13 +632,15 @@ export const api = {
 
   getAlerts(
     mode: DataMode,
-    filters: { alert_type?: string; severity?: string; is_read?: string },
+    filters: { alert_type?: string; severity?: string; is_read?: string; offset?: number; limit?: number },
     signal?: AbortSignal
-  ): Promise<{ items: AlertItem[]; unread_count: number }> {
+  ): Promise<{ items: AlertItem[]; unread_count: number; total?: number }> {
     const qs = new URLSearchParams({ mode });
     if (filters.alert_type && filters.alert_type !== "all") qs.set("alert_type", filters.alert_type);
     if (filters.severity && filters.severity !== "all") qs.set("severity", filters.severity);
     if (filters.is_read && filters.is_read !== "all") qs.set("is_read", filters.is_read);
+    if (filters.offset) qs.set("offset", String(filters.offset));
+    if (filters.limit) qs.set("limit", String(filters.limit));
     return requestJson(`/api/alerts?${qs.toString()}`, { signal });
   },
 
@@ -1107,9 +1109,10 @@ export const api = {
 };
 
 export function formatCny(val: number | null | undefined, showSign = false): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
-  const rounded = Math.round(val * 10) / 10;
-  const sign = showSign && rounded > 0 ? "+" : "";
+  if (val == null || !Number.isFinite(val)) return "—";
+  // 先按绝对值取到角，再统一把符号放在币种之前，避免出现 -¥0。
+  const rounded = Math.round(Math.abs(val) * 10) / 10;
+  const sign = !rounded ? "" : val < 0 ? "-" : showSign ? "+" : "";
   return `${sign}¥${rounded}`;
 }
 

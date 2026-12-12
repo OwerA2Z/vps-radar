@@ -1815,8 +1815,10 @@ def api_overview(
     rt_cfg = get_effective_runtime_settings()
     mw_days = int(rt_cfg["median_window_days"])
     tz_name = str(rt_cfg["display_timezone"])
+    # 跨午夜即使缓存未过期，也应立即切换七日窗口。
+    day = datetime.now(rt_cfg["display_tz"]).date().isoformat()
     cache_key = (
-        f"overview:{effective_mode}:{public}:sa={int(use_server_alerts)}:"
+        f"overview:{effective_mode}:{public}:{day}:sa={int(use_server_alerts)}:"
         f"ar={alerts_rev}:rev={cat_rev}:tr={tr_rev}:mw={mw_days}:tz={tz_name}"
     )
 
@@ -3212,6 +3214,7 @@ def api_alerts(
     severity: str | None = Query(None, pattern="^(all|high|medium|low)$"),
     is_read: str | None = Query(None, pattern="^(all|0|1|true|false|read|unread)$"),
     limit: int = Query(100, ge=1, le=300),
+    offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
     public = is_public_mode()
     effective_mode = "real" if public and mode == "all" else mode
@@ -3229,7 +3232,7 @@ def api_alerts(
     server_is_read = is_read if use_server_alerts else None
     cache_key = (
         f"alerts:{effective_mode}:{alert_type or 'all'}:{severity or 'all'}:"
-        f"{server_is_read or 'all'}:{limit}:{public}:sa={int(use_server_alerts)}:ar={alerts_rev}:tr={tr_rev}"
+        f"{server_is_read or 'all'}:{limit}:{offset}:{public}:sa={int(use_server_alerts)}:ar={alerts_rev}:tr={tr_rev}"
     )
 
     def _load() -> dict[str, Any]:
@@ -3241,6 +3244,7 @@ def api_alerts(
                 severity=severity,
                 is_read=server_is_read,
                 limit=limit,
+                offset=offset,
                 public_mode=not use_server_alerts,
             )
 

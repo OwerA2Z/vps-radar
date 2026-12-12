@@ -33,7 +33,23 @@ export interface FeaturedVendorCard {
   } | null;
 }
 
+export interface MarketPulse {
+  days: { date: string; count: number }[];
+  hot: PulseEntry[];
+  movers: PulseEntry[];
+  bargains: PulseEntry[];
+}
+
+export interface PulseEntry {
+  sku_key: string;
+  sku_label: string;
+  vendor: string;
+  value: number;
+  posted?: string;
+}
+
 export interface OverviewResponse {
+  pulse?: MarketPulse;
   stats: {
     total_posts: number;
     vps_trades: number;
@@ -74,6 +90,7 @@ export interface SkuSummary {
   ask_count: number;
   bid_count: number;
   latest_premium_cny: number | null;
+  ask_change_cny?: number | null;
   median_ask_premium_cny: number | null;
   median_bid_premium_cny: number | null;
   median_ask_price_cny: number | null;
@@ -199,6 +216,9 @@ export interface SkuTrendResponse {
     ask_median: number | null;
     bid_median: number | null;
     latest_ask: number | null;
+    latest_bid?: number | null;
+    ask_low?: number | null;
+    ask_high?: number | null;
     delta_cny: number | null;
     baseline_median_cny?: number | null;
     baseline_window_days?: number | null;
@@ -227,6 +247,13 @@ export interface ScoreBreakdown {
 }
 
 export interface TraderItem {
+  latest_trade?: {
+    sku_label: string;
+    direction: string;
+    pub_date: string;
+    net_premium_cny: number | null;
+    trade_status: TradeStatus;
+  };
   creator: string;
   score: number;
   risk_level: "high" | "medium" | "low";

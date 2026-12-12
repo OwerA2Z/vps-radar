@@ -1,3 +1,4 @@
+import { LoadingRows, EmptyState } from "./PageFeedback";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -210,6 +211,12 @@ export function WatchlistTab({
     return () => controller.abort();
   }, [mode, watchedUsersKey, refreshKey]);
 
+  // 复用已加载的机型列表，不为每个推荐单独请求行情。
+  const recommendations = useMemo(() => allSkus
+    .filter(sku => sku.baseline_fallback !== "ineligible" && sku.total_count > 0)
+    .sort((a, b) => b.total_count - a.total_count).slice(0, 3), [allSkus]);
+  const [alertScope, setAlertScope] = useState<"all" | "sku" | "user">("all");
+
   const skuMap = useMemo(() => {
     const map = new Map<string, SkuSummary>();
     for (const s of allSkus) map.set(s.sku_key, s);
@@ -230,6 +237,10 @@ export function WatchlistTab({
       (a) => (a.sku_key && skuSet.has(a.sku_key)) || (a.creator && userSet.has(a.creator))
     );
   }, [allAlerts, watchedSkuKeys, watchedUserNames]);
+
+  const scopedAlerts = relatedAlerts.filter(item => alertScope === "all" || (alertScope === "sku"
+    ? item.sku_key && watchedSkuKeys.includes(item.sku_key)
+    : item.creator && watchedUserNames.includes(item.creator)));
 
   const handleUnwatchSku = async (skuKey: string) => {
     const k = `sku:${skuKey}`;
@@ -592,7 +603,7 @@ export function WatchlistTab({
       </div>
 
       {loading ? (
-        <div className="panel empty-state">正在加载关注列表…</div>
+        <LoadingRows label="正在加载关注列表" />
       ) : (
         <>
           {/* 1. 已关注机型卡片 */}
@@ -605,9 +616,21 @@ export function WatchlistTab({
             </div>
 
             {watchedSkuKeys.length === 0 ? (
-              <div className="empty-state">
-                尚未关注任何 VPS 机型，可在「VPS 价格趋势」点击「关注机型」加入追踪。
-              </div>
+              recommendations.length > 0 ? (
+                <>
+                  <p className="watch-hint">热门机型 · 选一个查看走势，再点「关注机型」</p>
+                  <div className="watchlist-card-grid">
+                    {recommendations.map(sku => (
+                      <button className="watchlist-card watch-recommend" key={sku.sku_key}
+                        onClick={() => onNavigateSku(sku.vendor, sku.sku_key)}>
+                        <strong>{sku.sku_label}</strong>
+                        <span>{sku.total_count} 条交易 · 挂单净溢价中位数 {formatCny(sku.median_ask_premium_cny, true)}</span>
+                        <b>查看走势 <ArrowRight size={14} /></b>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : <EmptyState>在价格趋势页关注机型后，可在这里追踪报价。</EmptyState>
             ) : (
               <div className="watchlist-card-grid">
                 {watchedSkuKeys.map((sk) => {
@@ -634,9 +657,9 @@ export function WatchlistTab({
                         </button>
                       </div>
 
-                      <div className="watchlist-card-metrics">
+                      <div className="watchlist-card-metrics sku-metrics">
                         <div>
-                          <div className="vendor-metric-label">卖盘基准净溢价</div>
+                          <div className="vendor-metric-label">挂单溢价中位数</div>
                           <div className="vendor-metric-val mono" style={{ color: "var(--accent-cyan)" }}>
                             {formatCny(info?.median_ask_premium_cny, true)}
                           </div>
@@ -657,6 +680,12 @@ export function WatchlistTab({
                         </div>
                       </div>
 
+                      <div className="watch-update">
+                        <span>最近两次挂单净溢价变化</span>
+                        <strong className={(info?.ask_change_cny ?? 0) > 0 ? "status-text-danger" : (info?.ask_change_cny ?? 0) < 0 ? "status-text-ok" : ""}>
+                          {info?.ask_change_cny == null ? "报价不足" : formatCny(info.ask_change_cny, true)}
+                        </strong>
+                      </div>
                       <div className="tag-row" style={{ marginTop: 10 }}>
                         <button
                           type="button"
@@ -692,13 +721,12 @@ export function WatchlistTab({
             )}
 
             {watchedUserNames.length === 0 ? (
-              <div className="empty-state">
-                尚未关注任何交易用户，可在「倒手雷达榜」或「查人时间线」点击关注。
-              </div>
+              <EmptyState>在倒手雷达榜或查人时间线关注用户后，可在这里查看动态。</EmptyState>
             ) : (
               <div className="watchlist-card-grid">
                 {watchedUserNames.map((creator) => {
                   const info = traderMap.get(creator);
+                  const trade = info?.latest_trade;
                   return (
                     <div key={creator} className="watchlist-card">
                       <div className="watchlist-card-head">
@@ -746,13 +774,25 @@ export function WatchlistTab({
                           </div>
                         </div>
                         <div>
-                          <div className="vendor-metric-label">30D 收 / 出</div>
+                          <div className="vendor-metric-label">30 天收 / 出</div>
                           <div className="vendor-metric-val mono">
                             {info ? `${info.recent_30d_buys} / ${info.recent_30d_sells}` : "—"}
                           </div>
                         </div>
                       </div>
 
+                      <div className="watch-update">
+                        <span>最近交易帖</span>
+                        <strong>{formatShortDate(trade?.pub_date ?? info?.latest_pub_date)}</strong>
+                        {trade && (
+                          <span className="watch-activity">
+                            {trade.direction === "sell" ? "挂单" : trade.direction === "buy" ? "求购" : "交易"}
+                            {" · "}{trade.sku_label}
+                            {trade.net_premium_cny != null && ` · 净溢价 ${formatCny(trade.net_premium_cny, true)}`}
+                            {trade.trade_status === "closed" && "（已完结）"}
+                          </span>
+                        )}
+                      </div>
                       <div className="tag-row" style={{ marginTop: 10 }}>
                         <button
                           type="button"
@@ -775,21 +815,25 @@ export function WatchlistTab({
             <div className="panel-header">
               <div className="panel-title">
                 <AlertTriangle size={16} color="var(--accent-amber)" />
-                与我关注相关的预警流
-                <span className="badge badge-neutral mono">{relatedAlerts.length} 条</span>
+                关注预警
+                <span className="badge badge-neutral mono">{scopedAlerts.length} 条</span>
               </div>
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                基于最新 100 条全站预警筛选
+                从全站前 100 条预警中筛选
               </span>
             </div>
 
-            {relatedAlerts.length === 0 ? (
-              <div className="empty-state">
-                当前关注机型与用户暂无命中的雷达预警。
-              </div>
+            <div className="segmented" role="group" aria-label="关注预警范围">
+              {([["all", "全部"], ["sku", "关注机型"], ["user", "关注用户"]] as const).map(([key, label]) => (
+                <button key={key} aria-pressed={alertScope === key} className={alertScope === key ? "active" : ""}
+                  onClick={() => setAlertScope(key)}>{label}</button>
+              ))}
+            </div>
+            {scopedAlerts.length === 0 ? (
+              <EmptyState>暂无相关预警</EmptyState>
             ) : (
               <div className="alert-list">
-                {relatedAlerts.map((item) => (
+                {scopedAlerts.map((item) => (
                   <div key={item.id} className={`alert-item sev-${item.severity}`}>
                     <div className="alert-main">
                       <div className="tag-row">

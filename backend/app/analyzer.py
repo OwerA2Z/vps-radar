@@ -12,6 +12,7 @@ from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.engine import Connection
 
 from app.admin_store import (
+    build_sku_catalog_map,
     get_catalog_from_conn,
     get_effective_median_window_days,
     get_effective_runtime_settings_from_conn,
@@ -1202,6 +1203,29 @@ def list_traders(
             continue
         items.append(_row_to_trader_dict(r, watched_users))
 
+    # 关注页按用户名批查：一次查询取各人的最近交易，避免逐个加载整条时间线。
+    if creators and items:
+        t = trade_records.c
+        ranked = select(
+            t.creator, t.sku_label, t.direction, t.pub_date, t.net_premium_cny, t.trade_status,
+            func.row_number().over(
+                partition_by=t.creator, order_by=(desc(t.pub_date), desc(t.post_id))
+            ).label("rn"),
+        ).where(
+            mode_condition(mode, t.is_demo), t.asset_type == "vps",
+            t.creator.in_([item["creator"] for item in items]), t.pub_date != "",
+        ).subquery()
+        latest = {
+            row["creator"]: dict(row)
+            for row in conn.execute(select(ranked).where(ranked.c.rn == 1)).mappings()
+        }
+        for item in items:
+            trade = latest.get(item["creator"])
+            if trade:
+                trade.pop("rn")
+                trade.pop("creator")
+                item["latest_trade"] = trade
+
     eff_sort = sort if sort in VALID_TRADER_SORTS else "score_desc"
     items.sort(key=lambda it: _trader_sort_key(it, eff_sort))
 
@@ -1368,6 +1392,11 @@ def list_skus(
                 "latest_premium_cny": (
                     all_sell_prems[0][1] if all_sell_prems else (buy_prems[0][1] if buy_prems else None)
                 ),
+                # 最近两次有日期的挂单净溢价，不能使用回退到求购的 latest_premium_cny。
+                "ask_change_cny": (
+                    round(all_sell_prems[0][1] - all_sell_prems[1][1], 2)
+                    if len(all_sell_prems) >= 2 and all_sell_prems[1][0] is not None else None
+                ),
                 "median_ask_premium_cny": median_ask_prem,
                 "median_bid_premium_cny": buy_baseline["median"],
                 "median_ask_price_cny": price_baseline["median"],
@@ -1450,6 +1479,9 @@ def get_sku_trend(
                 "ask_median": None,
                 "bid_median": None,
                 "latest_ask": None,
+                "latest_bid": None,
+                "ask_low": None,
+                "ask_high": None,
                 "delta_cny": None,
                 "baseline_median_cny": None,
                 "baseline_window_days": None,
@@ -1649,6 +1681,10 @@ def get_sku_trend(
             "ask_median": round(float(median(all_ask_vals)), 2) if all_ask_vals else None,
             "bid_median": round(float(median(all_bid_vals)), 2) if all_bid_vals else None,
             "latest_ask": all_ask_vals[-1] if all_ask_vals else None,
+            # 使用完整时间窗口，避免旧报价被明细条数上限截断。
+            "latest_bid": all_bid_vals[-1] if all_bid_vals else None,
+            "ask_low": min(all_ask_vals, default=None),
+            "ask_high": max(all_ask_vals, default=None),
             "delta_cny": delta_cny,
             "baseline_median_cny": baseline_median,
             "baseline_window_days": baseline_window_days,
@@ -2030,6 +2066,69 @@ def get_user_profile(
     }
 
 
+def _market_pulse(
+    conn: Connection, mode: str, display_tz: tzinfo, now: datetime,
+    catalog: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """近七个自然日按发帖时间统计，不把求购或挂单当成成交。"""
+    today = now.astimezone(display_tz).date()
+    dates = [(today - timedelta(days=n)).isoformat() for n in range(6, -1, -1)]
+    counts = dict.fromkeys(dates, 0)
+    activity: Counter[str] = Counter()
+    names: dict[str, dict[str, str]] = {}
+    prices: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    bargains = []
+    t = trade_records.c
+    # RSS 记录为 UTC ISO；先宽取候选，再按展示时区精确切日，兼容历史带偏移的时间。
+    # 预警表按帖子去重，避免同一挂单有多条预警时重复计数。
+    low_posts = select(alerts.c.post_id).where(
+        alerts.c.alert_type == "bargain_drop", mode_condition(mode, alerts.c.is_demo)
+    )
+    rows = conn.execute(
+        select(t.sku_key, t.sku_label, t.vendor, t.pub_date, t.direction, t.net_premium_cny,
+               t.trade_status, t.post_id.in_(low_posts).label("bargain"))
+        .where(mode_condition(mode, t.is_demo), t.asset_type == "vps",
+               t.pub_date >= (today - timedelta(days=8)).isoformat())
+        .order_by(desc(t.pub_date), desc(t.post_id))
+    ).mappings()
+    for row in rows:
+        dt = _try_parse_utc_datetime(row["pub_date"])
+        if dt is None or dt > now:
+            continue
+        day = _format_local_day(dt, display_tz)
+        if day not in counts:
+            continue
+        counts[day] += 1
+        key = row["sku_key"]
+        if not _is_concrete_sku(key, row["vendor"], sku_catalog=catalog):
+            continue
+        names.setdefault(key, {field: row[field] for field in ("sku_key", "sku_label", "vendor")})
+        activity[key] += 1
+        price = row["net_premium_cny"]
+        if row["direction"] != "sell" or price is None:
+            continue
+        prices[key][day].append(price)
+        # 低价只展示现有规则命中的在售记录，不自行推断折扣。
+        if row["bargain"] and row["trade_status"] == "active":
+            bargains.append((dt, {**names[key], "value": price, "posted": row["pub_date"]}))
+
+    movers = []
+    for key, daily in prices.items():
+        if len(daily) < 2:
+            continue
+        delta = round(median(daily[max(daily)]) - median(daily[min(daily)]), 2)
+        if delta:
+            movers.append({**names[key], "value": delta})
+    movers.sort(key=lambda item: (-abs(item["value"]), item["sku_key"]))
+    bargains.sort(key=lambda pair: pair[0], reverse=True)
+    return {
+        "days": [{"date": day, "count": count} for day, count in counts.items()],
+        "hot": [{**names[key], "value": count} for key, count in activity.most_common(5)],
+        "movers": movers[:5],
+        "bargains": [item for _, item in bargains[:5]],
+    }
+
+
 def get_overview(
     conn: Connection,
     mode: str = "all",
@@ -2196,6 +2295,9 @@ def get_overview(
     }
 
     return {
+        "pulse": _market_pulse(
+            conn, mode, rt_cfg["display_tz"], datetime.now(timezone.utc), build_sku_catalog_map(catalog)
+        ),
         "stats": {
             "total_posts": total_posts,
             "vps_trades": vps_trades,
@@ -2221,6 +2323,7 @@ def query_alerts(
     is_read: str | None = None,
     limit: int = 100,
     public_mode: bool = False,
+    offset: int = 0,
 ) -> dict[str, Any]:
     conditions = [mode_condition(mode, alerts.c.is_demo)]
     if alert_type and alert_type != "all":
@@ -2242,12 +2345,15 @@ def query_alerts(
     if public_mode:
         order_clauses = (desc(alerts.c.created_at), desc(alerts.c.id))
     else:
-        order_clauses = (alerts.c.is_read.asc(), sev_rank.asc(), desc(alerts.c.created_at))
+        order_clauses = (alerts.c.is_read.asc(), sev_rank.asc(), desc(alerts.c.created_at), desc(alerts.c.id))
 
+    # 同一秒可能写入多条预警，按 ID 打破并列；筛选总数与全局未读数分别计算。
+    total = conn.execute(select(func.count()).select_from(alerts).where(and_(*conditions))).scalar_one()
     rows = conn.execute(
         select(alerts)
         .where(and_(*conditions))
         .order_by(*order_clauses)
+        .offset(offset)
         .limit(limit)
     ).mappings().all()
 
@@ -2283,7 +2389,7 @@ def query_alerts(
                 "is_demo": bool(r["is_demo"]),
             }
         )
-    return {"items": items, "unread_count": unread_total}
+    return {"items": items, "unread_count": unread_total, "total": total}
 
 
 def mark_alert_read(conn: Connection, alert_id: int, is_read: bool) -> int:

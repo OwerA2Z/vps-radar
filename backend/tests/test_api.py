@@ -72,11 +72,24 @@ def test_real_demo_isolation_and_core_apis(tmp_path, monkeypatch):
         trend = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=demo&metric=net_premium").json()
         assert len(trend["ask_points"]) >= 4
         assert len(trend["ask_daily_median"]) >= 3
+        # 仅返回最后一条明细时，统计仍覆盖整个区间。
+        short = client.get("/api/skus/dmit:lax-eb-wee/trend?mode=demo&limit=1").json()
+        assert len(short["records"]) == 1
+        values = [point["value"] for point in trend["ask_points"]]
+        assert short["sku"]["ask_low"] == min(values)
+        assert short["sku"]["ask_high"] == max(values)
+        assert short["sku"]["latest_bid"] == trend["bid_points"][-1]["value"]
 
         traders = client.get("/api/traders?mode=demo").json()["items"]
         assert traders[0]["creator"] == "FlipMaster_LA"
         assert traders[0]["score"] >= 65
         assert traders[0]["flip_count"] >= 2
+        watched = client.get("/api/traders?mode=demo&creator=FlipMaster_LA").json()["items"][0]
+        assert watched["latest_trade"]["pub_date"] == watched["latest_pub_date"]
+        assert watched["latest_trade"]["sku_label"]
+        assert len(ov_all["pulse"]["days"]) == 7
+        assert len(ov_demo["pulse"]["hot"]) <= 5
+        assert next(s for s in skus if s["sku_key"] == "dmit:lax-eb-wee")["ask_change_cny"] is not None
 
         profile = client.get("/api/users/FlipMaster_LA?mode=demo").json()
         assert len(profile["flip_pairs"]) >= 2
@@ -94,8 +107,15 @@ def test_real_demo_isolation_and_core_apis(tmp_path, monkeypatch):
 
         alerts = client.get("/api/alerts?mode=demo").json()
         assert len(alerts["items"]) > 0
+        page = client.get("/api/alerts?mode=demo&offset=2&limit=2").json()
+        assert page["items"] == alerts["items"][2:4]
+        assert page["total"] == len(alerts["items"])
+        assert client.get("/api/alerts?offset=-1").status_code == 422
         first_id = alerts["items"][0]["id"]
         assert client.post(f"/api/alerts/{first_id}/read").status_code == 200
+        remaining = client.get("/api/alerts?mode=demo&is_read=unread&limit=1").json()
+        assert remaining["total"] == alerts["total"] - 1
+        assert remaining["items"][0]["id"] != first_id
         assert client.post("/api/alerts/read-all?mode=demo").status_code == 200
         alerts_after = client.get("/api/alerts?mode=demo").json()
         assert alerts_after["unread_count"] == 0

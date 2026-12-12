@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, clearAdminToken, getAdminToken, setAdminToken } from "./api";
+import { ApiError, api, formatCny, clearAdminToken, getAdminToken, setAdminToken } from "./api";
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>();
@@ -450,4 +450,11 @@ describe("api auth requests, credentials and CSRF headers", () => {
       expect(resetInit.body).toBe(JSON.stringify({ post_id: pid }));
     }
   });
+});
+
+it("金额在币种前标注正负号，不把缺失报价显示为零", () => {
+  expect(formatCny(-85, true)).toBe("-¥85");
+  expect(formatCny(100, true)).toBe("+¥100");
+  expect(formatCny(-0.01, true)).toBe("¥0");
+  expect(formatCny(null)).toBe("—");
 });

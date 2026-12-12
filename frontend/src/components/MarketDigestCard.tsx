@@ -1,3 +1,4 @@
+import { LoadingRows } from "./PageFeedback";
 import React, { useEffect, useState } from "react";
 import {
   ChevronDown,
@@ -191,9 +192,7 @@ export const MarketDigestCard: React.FC<MarketDigestCardProps> = ({
       </div>
 
       {loading ? (
-        <div className="empty-box" style={{ padding: "18px 12px" }}>
-          正在加载行情简报...
-        </div>
+        <LoadingRows label="正在加载行情简报" />
       ) : errorMsg ? (
         <div className="empty-box" style={{ padding: "18px 12px" }}>
           {errorMsg}

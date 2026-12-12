@@ -1,3 +1,4 @@
+import { LoadingRows, EmptyState } from "./PageFeedback";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Calculator,
@@ -121,7 +122,7 @@ export function TrendRecordsTable({
   const showActions = Boolean(onOpenCalculator || isAdmin);
   return (
     <div className="table-wrap">
-      <table className="data-table">
+      <table className="data-table record-cards">
         <thead>
           <tr>
             <th>时间</th>
@@ -188,19 +189,19 @@ export function TrendRecordsTable({
                     )}
                   </div>
                 </td>
-                <td>
+                <td data-label="作者">
                   <button className="link-btn" onClick={() => onNavigateUser(rec.creator)}>
                     {rec.creator}
                   </button>
                 </td>
-                <td>
+                <td data-label="计价方式">
                   <span className="badge badge-neutral">{priceModeLabel(rec.price_mode)}</span>
                 </td>
-                <td className="mono" style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
+                <td data-label="净溢价" className="mono" style={{ fontWeight: 600, color: "var(--accent-cyan)" }}>
                   {formatCny(rec.net_premium_cny, true)}
                 </td>
-                <td className="mono">{formatCny(rec.ask_price_cny)}</td>
-                <td style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                <td data-label="一口价" className="mono">{formatCny(rec.ask_price_cny)}</td>
+                <td data-label="到期 / 交割" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                   {rec.expire_date || "—"} {rec.transfer_type ? `· ${rec.transfer_type}` : ""}
                 </td>
                 {showActions && (
@@ -298,6 +299,17 @@ export function TrendTab({
     use_server_storage: !publicMode,
   };
   const useLocalWatchlist = !effectiveWatchlistCap.use_server_storage;
+
+  // 小屏用原生对话框管理焦点和 Escape；两种布局共享选择和对比状态。
+  const picker = useRef<HTMLDialogElement>(null);
+  const [compact, setCompact] = useState(() => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 1024px)").matches));
+  useEffect(() => {
+    const media = window.matchMedia?.("(max-width: 1024px)");
+    if (!media) return;
+    const resize = () => setCompact(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
 
   const [vendors, setVendors] = useState<VendorMeta[]>([]);
   const [selectedVendor, setSelectedVendor] = useState<string>(initialVendor || "ALL");
@@ -674,6 +686,7 @@ export function TrendTab({
     if (!isSkuListReady) return;
     setCompareMode(false);
     compareModeRef.current = false;
+    picker.current?.close();
     setSelectedSku(skuKey);
     selectedSkuRef.current = skuKey;
     onRouteChange?.({ vendor: selectedVendor, sku: skuKey, days, compare: [] }, "push");
@@ -707,6 +720,7 @@ export function TrendTab({
       onNotify("请至少勾选 2 款机型再开启同屏对比", true);
       return;
     }
+    picker.current?.close();
     setCompareMode(true);
     compareModeRef.current = true;
     onRouteChange?.(
@@ -726,6 +740,8 @@ export function TrendTab({
   };
 
   const handleExitCompareToSku = (skuKey: string, vendorName?: string) => {
+    // 从较长的对比明细返回时，直接展示选中机型的报价和图表。
+    window.scrollTo(0, 0);
     const nextVendor = vendorName || selectedVendor;
     setCompareMode(false);
     compareModeRef.current = false;
@@ -827,6 +843,8 @@ export function TrendTab({
     return {
       backgroundColor: "transparent",
       tooltip: {
+        confine: true,
+        extraCssText: "max-width:min(300px,65vw);white-space:normal;overflow-wrap:anywhere;",
         trigger: "item",
         backgroundColor: pal.tooltipBg,
         borderColor: pal.tooltipBorder,
@@ -862,7 +880,7 @@ export function TrendTab({
             return [
               `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(p.seriesName)}</div>`,
               `日期：${escapeHtml(dateText)}<br/>`,
-              `日中位数：<b style="color:${pal.accentCyan}">¥${escapeHtml(v)}</b>（${escapeHtml(p.data.count ?? 0)} 条）`,
+              `日中位数：<b style="color:${pal.accentCyan}">${formatCny(v)}</b>（${escapeHtml(p.data.count ?? 0)} 条）`,
             ].join("");
           }
           const raw = p.data.raw;
@@ -889,10 +907,16 @@ export function TrendTab({
         },
       },
       legend: {
+        type: "scroll",
+        itemWidth: 14,
+        itemHeight: 9,
         top: 0,
-        textStyle: { color: pal.legendText, fontSize: 12 },
+        // 手机上缩短图例，浮层仍使用完整系列名。
+        formatter: (name: string) => compact ? name.replace("日中位数", "中位") : name,
+        itemGap: compact ? 6 : 10,
+        textStyle: { color: pal.legendText, fontSize: compact ? 11 : 12 },
       },
-      grid: { left: 56, right: 24, top: 42, bottom: 66 },
+      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: 42 },
       dataZoom: [
         {
           type: "inside",
@@ -930,7 +954,7 @@ export function TrendTab({
         type: "value",
         name: metricLabel,
         nameTextStyle: { color: pal.axisLabel, fontSize: 11 },
-        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: "¥{value}" },
+        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: (value: number) => formatCny(value) },
         splitLine: { lineStyle: { color: pal.splitLine, type: "dashed" } },
       },
       series: [
@@ -962,7 +986,7 @@ export function TrendTab({
         {
           name: "挂单日中位数",
           type: "line",
-          smooth: 0.25,
+          smooth: false,
           symbol: "circle",
           symbolSize: 6,
           lineStyle: { color: pal.askLine, width: 2.2 },
@@ -978,7 +1002,7 @@ export function TrendTab({
         {
           name: "求购日中位数",
           type: "line",
-          smooth: 0.25,
+          smooth: false,
           symbol: "diamond",
           symbolSize: 6,
           lineStyle: { color: pal.bidLine, width: 2.2, type: "dashed" },
@@ -993,7 +1017,7 @@ export function TrendTab({
         },
       ],
     };
-  }, [activeTrend, metric, chartPalette]);
+  }, [activeTrend, metric, chartPalette, compact]);
 
   const compareChartOption: RadarChartOption = useMemo(() => {
     if (!activeCompare) return {};
@@ -1016,7 +1040,7 @@ export function TrendTab({
       seriesList.push({
         name: `${displayLabel}（挂单）`,
         type: "line",
-        smooth: 0.25,
+        smooth: false,
         symbol: "circle",
         symbolSize: 6,
         lineStyle: { color, width: 2.3 },
@@ -1038,7 +1062,7 @@ export function TrendTab({
         seriesList.push({
           name: `${displayLabel}（求购）`,
           type: "line",
-          smooth: 0.25,
+          smooth: false,
           symbol: "diamond",
           symbolSize: 5,
           lineStyle: { color, width: 1.6, type: "dashed", opacity: 0.78 },
@@ -1062,6 +1086,8 @@ export function TrendTab({
     return {
       backgroundColor: "transparent",
       tooltip: {
+        confine: true,
+        extraCssText: "max-width:min(300px,65vw);white-space:normal;overflow-wrap:anywhere;",
         trigger: "item",
         backgroundColor: pal.tooltipBg,
         borderColor: pal.tooltipBorder,
@@ -1085,16 +1111,18 @@ export function TrendTab({
             `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(skuLabel)}</div>`,
             sideLabel ? `方向：${escapeHtml(sideLabel)}<br/>` : "",
             `日期：${escapeHtml(dateText)}<br/>`,
-            `日中位数：<b style="color:${pal.accentCyan}">¥${escapeHtml(val)}</b>（${escapeHtml(p.data?.count ?? 0)} 条）`,
+            `日中位数：<b style="color:${pal.accentCyan}">${formatCny(val)}</b>（${escapeHtml(p.data?.count ?? 0)} 条）`,
           ].join("");
         },
       },
       legend: {
-        top: 0,
         type: "scroll",
+        itemWidth: 14,
+        itemHeight: 9,
+        top: 0,
         textStyle: { color: pal.legendText, fontSize: 11 },
       },
-      grid: { left: 56, right: 24, top: 44, bottom: 66 },
+      grid: { left: 8, right: 18, containLabel: true, top: 58, bottom: 42 },
       dataZoom: [
         { type: "inside", xAxisIndex: 0, filterMode: "none" },
         {
@@ -1124,7 +1152,7 @@ export function TrendTab({
         type: "value",
         name: metricLabel,
         nameTextStyle: { color: pal.axisLabel, fontSize: 11 },
-        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: "¥{value}" },
+        axisLabel: { color: pal.axisLabel, fontSize: 11, formatter: (value: number) => formatCny(value) },
         splitLine: { lineStyle: { color: pal.splitLine, type: "dashed" } },
       },
       series: seriesList,
@@ -1204,13 +1232,20 @@ export function TrendTab({
     });
   }, []);
 
-  return (
-    <div className="trend-layout">
-      {/* 左侧商家与 SKU 选择器 */}
-      <div className="panel">
+  // 首日中位数为零或负值时，百分比容易误导，只显示金额变化。
+  // 趋势窗口以机型最新记录为准，标出实际参与比较的两个报价日。
+  const daily = activeTrend?.ask_daily_median ?? [];
+  const firstMedian = daily[0]?.median;
+  const change = activeTrend?.sku.delta_cny;
+  const percent = firstMedian != null && firstMedian > 0 && change != null
+    ? ((change / firstMedian) * 100).toFixed(1) + "%" : null;
+
+  const selector = (
+    <div className="panel">
         <div className="panel-title" style={{ marginBottom: 10 }}>
           <TrendingUp size={15} color="var(--accent-cyan)" />
           商家与机型
+          {compact && <button className="btn picker-close" aria-label="关闭" onClick={() => picker.current?.close()}><X size={18} /></button>}
         </div>
 
         <div className="vendor-pills">
@@ -1311,7 +1346,7 @@ export function TrendTab({
             {skusError ? `机型列表加载失败：${skusError}` : "正在加载机型列表..."}
           </div>
         ) : skus.length === 0 ? (
-          <div className="empty-state">暂无相关行情</div>
+          <EmptyState>暂无相关行情</EmptyState>
         ) : visibleSkus.length === 0 ? (
           <div className="empty-state">
             <div>未找到匹配机型</div>
@@ -1378,7 +1413,20 @@ export function TrendTab({
             })}
           </div>
         )}
-      </div>
+    </div>
+  );
+
+  return (
+    <div className="trend-layout">
+      {compact ? (
+        <>
+          <button className="btn picker-open" onClick={() => picker.current?.showModal()}>
+            <Search size={16} /> 切换机型 / 对比
+            <span>{compareMode ? `对比 ${compareSkus.length} 款` : selectedVendor === "ALL" ? "全部商家" : selectedVendor}</span>
+          </button>
+          <dialog ref={picker} className="trend-picker" aria-label="商家与机型">{selector}</dialog>
+        </>
+      ) : selector}
 
       {/* 右侧趋势图 + 原始交易表（或同屏多 SKU 对比视图） */}
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1431,7 +1479,7 @@ export function TrendTab({
               </div>
 
               {loadingCompare ? (
-                <div className="empty-state">加载多机型对比趋势中...</div>
+                <LoadingRows label="加载多机型对比趋势中" />
               ) : compareError ? (
                 <div className="empty-state">对比趋势加载失败：{compareError}</div>
               ) : !hasCompareChartData ? (
@@ -1443,19 +1491,19 @@ export function TrendTab({
 
             <div className="panel">
               <div className="panel-header">
-                <div className="panel-title">对比机型横向指标汇总</div>
+                <div className="panel-title">机型对比</div>
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   点击机型查看交易明细
                 </span>
               </div>
 
               {loadingCompare ? (
-                <div className="empty-state">加载汇总指标中...</div>
+                <LoadingRows label="加载汇总指标中" />
               ) : !activeCompare || activeCompare.series.length === 0 ? (
-                <div className="empty-state">暂无对比数据</div>
+                <EmptyState>暂无对比数据</EmptyState>
               ) : (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table compare-cards">
                     <thead>
                       <tr>
                         <th>机型</th>
@@ -1495,19 +1543,19 @@ export function TrendTab({
                             {s.vendor}
                             {s.region ? ` · ${s.region}` : ""}
                           </td>
-                          <td className="mono">
+                          <td data-label="期间记录数" className="mono">
                             {s.total_count}（出 {s.ask_count} / 收 {s.bid_count}）
                           </td>
-                          <td className="mono" style={{ color: "var(--status-ask-text)", fontWeight: 600 }}>
+                          <td data-label="挂单中位数" className="mono" style={{ color: "var(--status-ask-text)", fontWeight: 600 }}>
                             {formatCny(s.ask_median, metric === "net_premium")}
                           </td>
-                          <td className="mono" style={{ color: "var(--status-bid-text)" }}>
+                          <td data-label="求购中位数" className="mono" style={{ color: "var(--status-bid-text)" }}>
                             {formatCny(s.bid_median, metric === "net_premium")}
                           </td>
-                          <td className="mono">
+                          <td data-label="最新挂单" className="mono">
                             {formatCny(s.latest_ask, metric === "net_premium")}
                           </td>
-                          <td
+                          <td data-label="中位数变化"
                             className="mono"
                             style={{
                               color:
@@ -1520,7 +1568,7 @@ export function TrendTab({
                           >
                             {formatCny(s.delta_cny, true)}
                           </td>
-                          <td className="mono" style={{ color: "var(--accent-cyan)" }}>
+                          <td data-label="挂单基准中位数" className="mono" style={{ color: "var(--accent-cyan)" }}>
                             <div>{formatCny(s.baseline_median_cny, metric === "net_premium")}</div>
                             <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               {s.baseline_fallback === "ineligible"
@@ -1595,7 +1643,7 @@ export function TrendTab({
                 )}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                红点为挂单，绿点为求购，折线为每日中位价。点击红点或绿点查看原帖。
+                红色为挂单，绿色为求购。点选报价查看原帖。
               </div>
             </div>
 
@@ -1650,40 +1698,32 @@ export function TrendTab({
           </div>
 
           {activeTrend && (
-            <div className="stat-strip">
-              <div className="stat-mini">
-                <div className="stat-mini-label">挂单中位数</div>
-                <div className="stat-mini-value mono" style={{ color: "var(--status-ask-text)" }}>
-                  {formatCny(activeTrend.sku.ask_median, metric === "net_premium")}
+            <div className="stat-strip price-strip">
+              {([
+                ["最新挂单", activeTrend.sku.latest_ask, "ask"],
+                ["最新求购", activeTrend.sku.latest_bid, "bid"],
+                ["挂单中位数", activeTrend.sku.ask_median, ""],
+                ["求购中位数", activeTrend.sku.bid_median, ""],
+                ["挂单最低", activeTrend.sku.ask_low, ""],
+                ["挂单最高", activeTrend.sku.ask_high, ""],
+              ] as const).map(([label, value, side]) => (
+                <div className={`stat-mini ${side}`} key={label}>
+                  <div className="stat-mini-label">{label}</div>
+                  <div className="stat-mini-value mono">{formatCny(value ?? null, metric === "net_premium")}</div>
                 </div>
-              </div>
-              <div className="stat-mini">
-                <div className="stat-mini-label">求购中位数</div>
-                <div className="stat-mini-value mono" style={{ color: "var(--status-bid-text)" }}>
-                  {formatCny(activeTrend.sku.bid_median, metric === "net_premium")}
-                </div>
-              </div>
-              <div className="stat-mini">
-                <div className="stat-mini-label">最新 挂单</div>
-                <div className="stat-mini-value mono">
-                  {formatCny(activeTrend.sku.latest_ask, metric === "net_premium")}
-                </div>
-              </div>
-              <div className="stat-mini">
-                <div className="stat-mini-label">区间中位变化</div>
-                <div
-                  className="stat-mini-value mono"
-                  style={{
-                    color:
-                      (activeTrend.sku.delta_cny ?? 0) > 0
-                        ? "var(--status-danger-text)"
-                        : (activeTrend.sku.delta_cny ?? 0) < 0
-                        ? "var(--status-ok-text)"
-                        : undefined,
-                  }}
-                >
-                  {formatCny(activeTrend.sku.delta_cny, true)}
-                </div>
+              ))}
+              <div className="price-change">
+                <span>
+                  挂单日中位数变化
+                  {daily.length >= 2 && (
+                    <span style={{ display: "block", fontSize: 12 }}>
+                      {daily[0].date} 至 {daily[daily.length - 1].date}
+                    </span>
+                  )}
+                </span>
+                <strong className="mono" style={{ color: (change ?? 0) > 0 ? "var(--status-ask-text)" : (change ?? 0) < 0 ? "var(--status-bid-text)" : undefined }}>
+                  {formatCny(change ?? null, true)}{percent && `（${percent}）`}
+                </strong>
               </div>
             </div>
           )}
@@ -1703,7 +1743,7 @@ export function TrendTab({
           )}
 
           {loadingTrend ? (
-            <div className="empty-state">加载行情趋势中...</div>
+            <LoadingRows label="加载行情趋势中" />
           ) : trendError ? (
             <div className="empty-state">行情趋势加载失败：{trendError}</div>
           ) : !hasChartData ? (
@@ -1769,7 +1809,7 @@ export function TrendTab({
           )}
 
           {loadingTrend ? (
-            <div className="empty-state">加载交易记录中...</div>
+            <LoadingRows label="加载交易记录中" />
           ) : !activeTrend || visibleRecords.length === 0 ? (
             <div className="empty-state">
               {hideClosedRecords && (activeTrend?.records.length ?? 0) > 0

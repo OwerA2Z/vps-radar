@@ -21,6 +21,7 @@ import {
   UserSearch,
 } from "lucide-react";
 import { ApiError, api, formatShortDate, generateOperationId, isAbortError } from "./api";
+import { LoadingRows, BackToTop } from "./components/PageFeedback";
 import { OverviewTab } from "./components/OverviewTab";
 import { TabErrorBoundary } from "./components/TabErrorBoundary";
 import { applyTheme, readStoredTheme, resolveTheme, subscribeSystemTheme, type ThemePreference } from "./theme";
@@ -210,7 +211,7 @@ export default function App() {
   // DOM 与图表使用同一份实际配色，固定主题不随系统变化。
   const theme = useSyncExternalStore(subscribeSystemTheme, () => resolveTheme(preference), () => resolveTheme(preference));
   const [activeTab, setActiveTab] = useState<TabId>(initialRouteRef.current.tab);
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [snapshot, setSnapshot] = useState<{ mode: DataMode; data: OverviewResponse } | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [servicesStatus, setServicesStatus] = useState<ServicesStatusResponse | null>(null);
@@ -248,7 +249,7 @@ export default function App() {
   syncPendingOpIdRef.current = syncPendingOpId;
 
   const overviewLoadedRef = useRef(false);
-  overviewLoadedRef.current = overview !== null;
+
 
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
@@ -287,9 +288,12 @@ export default function App() {
   });
 
   // 壳层以受保护核心探针 GET /api/services/status 就绪为准，绝不因总览接口临时 503 卡死其他可用 Tab
-  const isBootReady = servicesLoaded || overview !== null || activeTab === "admin";
-  const publicMode = Boolean(servicesStatus?.public_mode ?? overview?.public_mode);
+  const isBootReady = servicesLoaded || snapshot !== null || activeTab === "admin";
+  const publicMode = Boolean(servicesStatus?.public_mode ?? snapshot?.data.public_mode);
   const effectiveMode: DataMode = publicMode ? "real" : mode;
+  // 切换真实/演示行情时，不能把上一模式的榜单短暂展示在新筛选下。
+  const overview = snapshot?.mode === effectiveMode ? snapshot.data : null;
+  overviewLoadedRef.current = overview !== null;
   const watchlistCap = resolveWatchlistCapability(publicMode, servicesStatus);
   const alertsReadCap = resolveAlertsReadCapability(publicMode, servicesStatus);
   const digestCardVisible = resolveDigestCardVisible(servicesStatus);
@@ -409,7 +413,8 @@ export default function App() {
     api
       .getOverview(effectiveMode, controller.signal)
       .then((data) => {
-        setOverview(data);
+        if (controller.signal.aborted) return;
+        setSnapshot({ mode: effectiveMode, data });
         setOverviewError(null);
       })
       .catch((err) => {
@@ -683,16 +688,19 @@ export default function App() {
   );
 
   const navigateToSku = useCallback(
-    (vendor: string, skuKey?: string) => {
+    (vendor: string, skuKey?: string, days: TrendDays = trendDaysRef.current) => {
       const nextVendor = vendor || "ALL";
       const nextSku = skuKey ?? null;
+      // 首页周榜指定七天，其他入口沿用上次查看的周期。
+      setTrendDays(days);
+      trendDaysRef.current = days;
       setTrendVendor(nextVendor);
       setTrendSku(nextSku);
       setTrendCompareSkus([]);
       trendCompareRef.current = [];
       setActiveTab("trends");
       syncBrowserUrl(
-        buildCurrentRoute({ tab: "trends", vendor: nextVendor, sku: nextSku, compare: [] }),
+        buildCurrentRoute({ tab: "trends", vendor: nextVendor, sku: nextSku, days, compare: [] }),
         "push"
       );
     },
@@ -1069,14 +1077,7 @@ export default function App() {
         )}
 
         {activeRenderMode === "booting" ? (
-          <div className="boot-state-wrap">
-            <div className="panel boot-state-card">
-              <div className="boot-state-icon">
-                <Radar size={24} className="spin" />
-              </div>
-              <h2 className="boot-state-title">正在加载行情…</h2>
-            </div>
-          </div>
+          <LoadingRows label="正在加载行情" />
         ) : activeRenderMode === "blocked_disabled" || activeRenderMode === "blocked_admin_only" ? (
           <div className="boot-state-wrap">
             <div className="panel boot-state-card svc-blocked-card">
@@ -1144,7 +1145,7 @@ export default function App() {
 
             {activeTab !== "overview" && (
               <TabErrorBoundary resetKey={activeTab}>
-                <Suspense fallback={<div className="panel empty-state">加载中…</div>}>
+                <Suspense fallback={<LoadingRows />}>
                   {activeTab === "trends" && (
                     <TrendTab
                       mode={effectiveMode}
@@ -1247,6 +1248,7 @@ export default function App() {
         )}
       </main>
 
+      <BackToTop />
       <footer className="site-footer">
         <div className="site-footer-inner">
           <span>

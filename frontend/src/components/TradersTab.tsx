@@ -1,3 +1,4 @@
+import { LoadingRows, EmptyState } from "./PageFeedback";
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Search, ShieldAlert, Star, UserSearch } from "lucide-react";
 import { api, formatCny, isAbortError, queryTradersByCreatorsBatched } from "../api";
@@ -296,19 +297,19 @@ export function TradersTab({
       </div>
 
       {loading ? (
-        <div className="empty-state">正在加载榜单…</div>
+        <LoadingRows label="正在加载榜单" />
       ) : visibleTraders.length === 0 ? (
-        <div className="empty-state">
+        <EmptyState>
           {onlyWatched
             ? useLocalWatchlist
               ? "当前浏览器尚未关注任何用户。"
               : "暂无已关注的用户。"
             : "暂无符合条件的用户。"}
-        </div>
+        </EmptyState>
       ) : (
         <>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table trader-cards">
               <thead>
                 <tr>
                   <th>#</th>
@@ -334,11 +335,11 @@ export function TradersTab({
                       </button>
                       {t.top_vendors.length > 0 && (
                         <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          主攻：{t.top_vendors.join(" · ")}
+                          常见商家：{t.top_vendors.join(" · ")}
                         </div>
                       )}
                     </td>
-                    <td>
+                    <td data-label="特征分">
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <span
                           className="mono"
@@ -353,32 +354,32 @@ export function TradersTab({
                         <span className={`badge badge-${t.risk_level}`}>{RISK_LABEL[t.risk_level]}</span>
                       </div>
                     </td>
-                    <td className="mono">
+                    <td data-label="低买高卖 / 估差" className="mono">
                       {t.flip_count > 0 ? (
                         <div>
                           <span style={{ color: "var(--status-danger-text)", fontWeight: 700 }}>
                             {t.flip_count} 次
                           </span>
                           <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>
-                            +{formatCny(t.est_profit_cny)}
+                            {formatCny(t.est_profit_cny, true)}
                           </span>
                         </div>
                       ) : (
                         <span style={{ color: "var(--text-muted)" }}>0 次</span>
                       )}
                     </td>
-                    <td className="mono">
+                    <td data-label="交易帖占比" className="mono">
                       {Math.round(t.trade_ratio * 100)}%
                       <span style={{ color: "var(--text-muted)", fontSize: 11, marginLeft: 5 }}>
                         ({t.vps_trade_posts}/{t.total_posts})
                       </span>
                     </td>
-                    <td className="mono">
+                    <td data-label="近 30 天收 / 出" className="mono">
                       <span style={{ color: "var(--status-bid-text)" }}>{t.recent_30d_buys}</span>
                       <span style={{ color: "var(--text-muted)" }}> / </span>
                       <span style={{ color: "var(--status-ask-text)" }}>{t.recent_30d_sells}</span>
                     </td>
-                    <td
+                    <td data-label="溢价偏离"
                       className="mono"
                       style={{
                         color:
@@ -404,6 +405,7 @@ export function TradersTab({
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           className="btn btn-sm"
+                          aria-label={t.is_watched ? "取消关注" : "关注用户"}
                           onClick={() => void toggleWatch(t)}
                           disabled={
                             watchBusyCreator === t.creator ||

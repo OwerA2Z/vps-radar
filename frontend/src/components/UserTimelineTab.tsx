@@ -1,3 +1,4 @@
+import { LoadingRows, EmptyState } from "./PageFeedback";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ExternalLink, Repeat, Search, Star, User } from "lucide-react";
 import { api, formatCny, formatDateTime, formatShortDate, isAbortError, priceModeLabel } from "../api";
@@ -297,11 +298,11 @@ export function UserTimelineTab({
       </div>
 
       {loading ? (
-        <div className="panel empty-state">正在加载交易记录…</div>
+        <LoadingRows label="正在加载交易记录" />
       ) : profileError ? (
         <div className="panel empty-state">加载用户档案失败：{profileError}</div>
       ) : !activeData || !profile ? (
-        <div className="panel empty-state">请输入或选择一名用户查看详细档案。</div>
+        <div className="panel"><EmptyState>输入用户名，查看交易记录与报价变化。</EmptyState></div>
       ) : (
         <>
           {/* 双栏用户画像 + 板块成分环形图 */}
@@ -354,13 +355,13 @@ export function UserTimelineTab({
                 </div>
               </div>
 
-              {/* 四维可解释拆解条 */}
+              {/* 按每项满分分别展示得分，避免把分数当成概率 */}
               <div className="breakdown-list">
                 {[
                   { label: "同款低买高卖", val: profile.breakdown.flip_score, max: 40 },
-                  { label: "交易帖占全站发帖比", val: profile.breakdown.ratio_score, max: 20 },
+                  { label: "交易帖占比", val: profile.breakdown.ratio_score, max: 20 },
                   { label: "近 30 天出货频次", val: profile.breakdown.freq_score, max: 20 },
-                  { label: "与同款溢价的差距", val: profile.breakdown.premium_score, max: 20 },
+                  { label: "同款溢价偏离", val: profile.breakdown.premium_score, max: 20 },
                 ].map((dim) => (
                   <div key={dim.label}>
                     <div className="breakdown-item-head">
@@ -382,13 +383,13 @@ export function UserTimelineTab({
 
             <div className="panel">
               <div className="panel-title" style={{ marginBottom: 8 }}>
-                全站板块发帖成分
+                发帖分布
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 6 }}>
                 展示该账号在交易区与技术/测评/日常板块的活跃分布
               </div>
               {activeData.category_breakdown.length === 0 ? (
-                <div className="empty-state">暂无发帖成分数据</div>
+                <EmptyState>暂无发帖成分数据</EmptyState>
               ) : (
                 <EChartBox option={donutOption} height={240} />
               )}
@@ -405,13 +406,13 @@ export function UserTimelineTab({
               </div>
               {profile.est_profit_cny > 0 && (
                 <span className="mono" style={{ fontSize: 13, color: "var(--status-danger-text)", fontWeight: 700 }}>
-                  累计估算净价差：+{formatCny(profile.est_profit_cny)}
+                  累计估算净价差：{formatCny(profile.est_profit_cny, true)}
                 </span>
               )}
             </div>
 
             {activeData.flip_pairs.length === 0 ? (
-              <div className="empty-state">近 30 天暂无同款低买高卖记录。</div>
+              <EmptyState>近 30 天暂无同款低买高卖记录。</EmptyState>
             ) : (
               <div className="flip-grid">
                 {activeData.flip_pairs.map((fp) => {
@@ -427,14 +428,14 @@ export function UserTimelineTab({
                           {fp.sku_label}
                         </button>
                         <span className="badge badge-high mono">
-                          间隔 {fp.hold_days} 天 · 差价 {formatCny(fp.profit_cny, true)}
+                          {fp.hold_days} 天 · 估算差价 {formatCny(fp.profit_cny, true)}
                         </span>
                       </div>
 
                       <div className="flip-legs">
                         <div>
                           <span className="badge badge-buy" style={{ marginRight: 6 }}>
-                            收 {formatCny(fp.buy_premium_cny ?? fp.buy_price_cny, fp.buy_premium_cny !== null)}
+                            求购{fp.buy_premium_cny != null ? "溢价" : "总价"} {formatCny(fp.buy_premium_cny ?? fp.buy_price_cny, fp.buy_premium_cny !== null)}
                           </span>
                           <span className="mono" style={{ color: "var(--text-muted)", marginRight: 6 }}>
                             {formatShortDate(fp.buy_date)}
@@ -452,7 +453,7 @@ export function UserTimelineTab({
                         </div>
                         <div>
                           <span className="badge badge-sell" style={{ marginRight: 6 }}>
-                            出 {formatCny(fp.sell_premium_cny ?? fp.sell_price_cny, fp.sell_premium_cny !== null)}
+                            挂单{fp.sell_premium_cny != null ? "溢价" : "总价"} {formatCny(fp.sell_premium_cny ?? fp.sell_price_cny, fp.sell_premium_cny !== null)}
                           </span>
                           <span className="mono" style={{ color: "var(--text-muted)", marginRight: 6 }}>
                             {formatShortDate(fp.sell_date)}
@@ -483,13 +484,13 @@ export function UserTimelineTab({
             </div>
 
             {activeData.timeline.length === 0 ? (
-              <div className="empty-state">暂无该用户的帖子记录</div>
+              <EmptyState>暂无该用户的帖子记录</EmptyState>
             ) : (
               <div className="timeline-list">
                 {activeData.timeline.map((item) => {
                   const safeItemHref = safeHttpUrl(item.link);
                   return (
-                    <div key={item.post_id} className="timeline-node">
+                    <div key={item.post_id} className={`timeline-node ${item.direction || ""}`}>
                       <div className="tag-row" style={{ marginBottom: 6 }}>
                         <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                           {formatDateTime(item.pub_date)}
